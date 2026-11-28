@@ -1,0 +1,556 @@
+--- AMC RaceCam — opt-in NATIVE SPECTATE tracking (EXPERIMENTAL / UNVERIFIED).
+---
+--- This module deliberately wraps only reflected MotorTownPlayerController
+--- spectate RPCs. It does NOT move the operator character, does not change
+--- possession, does not reposition the world, does not call the generic
+--- RGWatch RPCs and does not call the Client* spectate RPCs to impersonate
+--- server behaviour. The native RPC bodies were never reversed: camera,
+--- possession, cleanup and replication-rate effects are UNVERIFIED. A
+--- successful Lua pcall means only "the RPC call was accepted by UE4SS", not
+--- that the server acted on it. See status()/warning and operator notes.
+---
+--- Lifetime discipline (binding):
+---  * Every UObject lookup, field read and RPC happens in the caller's existing
+---    game-thread tick. No LoopAsync / ExecuteWithDelay / ExecuteInGameThread
+---    closure is created here.
+---  * Across ticks we keep ONLY plain booleans, numbers and strings (plus flat
+---    plain tables of them). No PC, pawn, PlayerState, FVector, FGuid or other
+---    userdata is ever cached on S.
+---  * The controller is re-resolved fresh and reduced to a plain identity
+---    string. A native stop is sent ONLY when we previously sent a start on
+---    that same identity; a replacement controller never receives our stop.
+---
+--- Verified limits (offline/mocked only — NOT live-tested):
+---  * RPC pcall acceptance != server confirmation. "Observed" is a best-effort
+---    identity match on SpectatingTargetActor, not a replication-rate claim.
+---  * Actor-only fallback was REMOVED: seated_vehicle is a plain local function
+---    in shot_engine.lua, not a public engine method. Only a freshly resolved
+---    PlayerState is ever passed to ServerStartSpectatingPlayer. A distant
+---    racer is still reachable because PlayerStates are listed server-wide.
+---  * Controller identity prefers GetFullName, but a reconnect producing an
+---    identical name cannot be distinguished from the old controller. We
+---    mitigate by failing closed on identity/read errors and by never sending
+---    a delayed stop to a changed controller identity.
+---  * Native stop is asynchronous. A BOUNDED transition window treats a
+---    lingering spectate actor that matches our just-released target as our
+---    own in-flight stop (so rapid switches work); a different actor still
+---    refuses activation as an unverifiable external session.
+
+local M = {}
+
+local STATE = {
+    OFF = "off", IDLE = "idle", REQUESTED = "requested",
+    PENDING = "pending", OBSERVED = "observed", FAILED = "failed",
+}
+M.STATE = STATE
+
+-- Bounded retry / timeout policy. No per-frame RPC spam: dispatch happens
+-- only on explicit enable, target change or a throttled retry after failure.
+local RETRY_INTERVAL_S = 1.0
+local MAX_ATTEMPTS = 3
+local PENDING_TIMEOUT_S = 5.0
+local POST_RELEASE_GUARD_S = 1.5
+local CALL_LOG_MAX = 32
+
+local clock_fn = os.clock
+
+local function clock()
+    local ok, t = pcall(clock_fn)
+    local v = ok and tonumber(t) or 0
+    if v ~= v then return 0 end             -- NaN guard
+    return v
+end
+
+-- Plain state. Never store a UObject here. All fields are boolean/number/
+-- string/nil or flat plain tables of those types.
+local S = {
+    enabled = false,
+    state = STATE.OFF,
+    reason = "disabled",
+    target_name = nil,        -- plain string
+    target_kind = nil,        -- "player_state" | nil (actor fallback removed)
+    target_identity = nil,    -- plain player-name string used for observation
+    owner_key = nil,          -- plain controller identity that received our start
+    attempts = 0,
+    last_error = nil,
+    pending_since = 0,
+    next_attempt_at = 0,
+    needs_dispatch = false,
+    suppressed = false,       -- active session suppressed by rehearsal/disarm
+    guard_until = 0,
+    transition_identity = nil,-- plain identity of the session we just released
+    transition_until = 0,     -- bounded window for our own async native stop
+    rpc = { start_ps = 0, start_actor = 0, stop = 0, errors = 0 },
+    calls = {},               -- bounded plain-string call log (test/diagnostic)
+}
+
+local function log_call(s)
+    S.calls[#S.calls + 1] = tostring(s)
+    if #S.calls > CALL_LOG_MAX then table.remove(S.calls, 1) end
+end
+
+local function is_callable(v)
+    local t = type(v)
+    return t == "function" or t == "userdata"
+end
+
+local function valid(obj)
+    if not obj then return false end
+    local ok, v = pcall(function() return obj:IsValid() end)
+    return ok and v and true or false
+end
+
+--- Plain name for a freshly-resolved UObject. Never stored.
+local function name_of(obj)
+    if not obj then return nil end
+    local ok, n = pcall(function()
+        if obj.IsValid ~= nil and obj:IsValid() == false then return nil end
+        if obj.GetFName then
+            local fn = obj:GetFName()
+            if fn and fn.ToString then return fn:ToString() end
+        end
+        if obj.GetName then return obj:GetName() end
+        return nil
+    end)
+    if ok and type(n) == "string" and n ~= "" then return n end
+    return nil
+end
+
+--- Compare a freshly resolved actor against a plain identity. The native
+--- SpectatingTargetActor is often the driven PawnPrivate, whose UObject name
+--- (e.g. "Duro_C_1") does NOT equal the player name we passed as the target.
+--- Check BOTH the UObject name and the actor's PlayerState player name.
+local function actor_matches(actor, identity)
+    if not actor or not identity then return false end
+    if name_of(actor) == identity then return true end
+    local ok, pn = pcall(function()
+        local ps = actor.PlayerState
+        if not ps then return nil end
+        if ps.IsValid ~= nil and ps:IsValid() == false then return nil end
+        if not ps.GetPlayerName then return nil end
+        local v = ps:GetPlayerName()
+        if type(v) == "string" then return v end
+        if v and v.ToString then return v:ToString() end
+        return nil
+    end)
+    return ok and pn == identity
+end
+
+--- Fresh controller lookup. The returned userdata is used only inside the
+--- current call and discarded before returning to the caller's tick.
+local function get_pc()
+    if type(FindFirstOf) == "function" then
+        local ok, pc = pcall(FindFirstOf, "MotorTownPlayerController")
+        if ok and valid(pc) then return pc end
+    end
+    if type(GetMyPlayerController) == "function" then
+        local ok, pc = pcall(GetMyPlayerController)
+        if ok and valid(pc) then return pc end
+    end
+    return nil
+end
+
+--- A plain, stable string for the controller we are talking to. Respawn of
+--- the local pawn does not replace the controller; a new controller (map
+--- change / reconnect) normally does. GetFullName reduces FName collisions.
+--- Returning nil fails closed.
+local function controller_identity(pc)
+    local n = name_of(pc)
+    if not n then return nil end
+    local ok, full = pcall(function()
+        if pc.GetFullName then
+            local v = pc:GetFullName()
+            if type(v) == "string" then return v end
+            if v and v.ToString then return v:ToString() end
+        end
+        return nil
+    end)
+    if ok and type(full) == "string" and full ~= "" and full ~= n then
+        return n .. "|" .. full
+    end
+    return n
+end
+
+--- Tri-state preexisting-session read. nil means the READ FAILED and the
+--- caller MUST fail closed (never infer "no session" from a thrown read).
+local function preexisting_state(pc)
+    local ok, res = pcall(function()
+        local st = pc.SpectatingTargetActor
+        if st and (st.IsValid == nil or st:IsValid() ~= false) then return true end
+        local sp = pc.Server_SpectatingPC
+        if sp and (sp.IsValid == nil or sp:IsValid() ~= false) then return true end
+        return false
+    end)
+    if not ok then return nil end
+    return res == true
+end
+
+--- Best-effort observation: identity of the freshly read SpectatingTargetActor
+--- (UObject name OR its player name) must equal our requested target identity.
+local function observed_target_matches(pc, identity)
+    if not identity then return false end
+    local ok, res = pcall(function()
+        local st = pc.SpectatingTargetActor
+        if not st or (st.IsValid ~= nil and st:IsValid() == false) then return false end
+        return actor_matches(st, identity)
+    end)
+    return ok and res == true
+end
+
+--- Fresh PlayerState lookup by name. The userdata is handed straight to the
+--- RPC in the same call and is never stored on S. e:player_states() is the
+--- server-wide list, so a distant racer with no local pawn is still found.
+local function find_player_state(e, name)
+    if not e or type(name) ~= "string" or name == "" then return nil, nil end
+    local ok, list = pcall(function() return e:player_states() end)
+    if ok and type(list) == "table" then
+        for _, ps in ipairs(list) do
+            local okname, pn = pcall(function() return e:ps_name(ps) end)
+            if okname and pn == name and valid(ps) then return ps, pn end
+        end
+    end
+    return nil, nil
+end
+
+local function failure(reason, err)
+    S.state = STATE.FAILED
+    S.reason = reason
+    if err then
+        S.last_error = tostring(err)
+        S.rpc.errors = S.rpc.errors + 1
+    end
+    S.attempts = S.attempts + 1
+    if S.attempts >= MAX_ATTEMPTS then
+        S.needs_dispatch = false
+        S.next_attempt_at = 0
+    else
+        S.needs_dispatch = true
+        S.next_attempt_at = clock() + RETRY_INTERVAL_S
+    end
+end
+
+local function dispatch_start(pc, e, now)
+    local pre = preexisting_state(pc)
+    if pre == nil then
+        S.state = STATE.FAILED
+        S.reason = "preexisting session read failed (refused; fail closed)"
+        S.attempts = MAX_ATTEMPTS
+        S.needs_dispatch = false
+        return
+    end
+    if pre then
+        -- A bounded transition from OUR OWN recent native stop is safe: the
+        -- actor still visible is our old target winding down asynchronously.
+        -- Any other actor is an external session we must not take over.
+        local in_transition = now < (S.transition_until or 0)
+            and S.transition_identity ~= nil
+            and observed_target_matches(pc, S.transition_identity)
+        if not in_transition then
+            S.state = STATE.FAILED
+            S.reason = "preexisting native spectate; ownership unverifiable (refused)"
+            S.attempts = MAX_ATTEMPTS
+            S.needs_dispatch = false
+            return
+        end
+    end
+
+    local ps, ident = find_player_state(e, S.target_name)
+    if ps and is_callable(pc.ServerStartSpectatingPlayer) then
+        local called, err = pcall(function() return pc:ServerStartSpectatingPlayer(ps) end)
+        if called then
+            S.rpc.start_ps = S.rpc.start_ps + 1
+            S.owner_key = controller_identity(pc)
+            S.target_kind = "player_state"
+            S.target_identity = ident
+            S.state = STATE.PENDING
+            S.reason = "start requested (Lua accepted; server unconfirmed)"
+            S.pending_since = now
+            S.attempts = S.attempts + 1
+            S.last_error = nil
+            S.needs_dispatch = false
+            S.suppressed = false
+            S.transition_identity = nil
+            S.transition_until = 0
+            log_call("start_ps:" .. tostring(S.target_name))
+            return
+        end
+        failure("ServerStartSpectatingPlayer RPC error", err)
+        return
+    end
+
+    failure("no resolvable player state for target")
+end
+
+--- Send a native stop ONLY for a session this module requested on this exact
+--- controller identity. Idempotent: a second call sends nothing.
+---@param reason string
+---@return boolean sent
+function M.release(reason)
+    if S.owner_key == nil then return false end
+    local why = reason or "release"
+    local pc = get_pc()
+    local identity = pc and controller_identity(pc) or nil
+    local sent = false
+    if pc and identity and identity == S.owner_key and is_callable(pc.ServerStopSpectatingPlayer) then
+        local ok, err = pcall(function() return pc:ServerStopSpectatingPlayer() end)
+        if ok then
+            S.rpc.stop = S.rpc.stop + 1
+            log_call("stop")
+            sent = true
+            S.reason = why .. "; native stop requested (server unconfirmed)"
+        else
+            S.rpc.errors = S.rpc.errors + 1
+            S.reason = why .. "; native stop RPC error"
+            S.last_error = tostring(err)
+        end
+    else
+        -- Never send a stop to a replacement/unknown controller.
+        S.reason = why .. "; stop not sent (controller identity changed or unavailable)"
+    end
+    -- Remember what we just released so a rapid switch can tolerate the
+    -- asynchronous native stop (see dispatch_start's bounded transition).
+    if S.target_identity then
+        S.transition_identity = S.target_identity
+        S.transition_until = clock() + POST_RELEASE_GUARD_S
+    end
+    S.owner_key = nil
+    S.needs_dispatch = false
+    S.state = S.enabled and STATE.IDLE or STATE.OFF
+    S.guard_until = clock() + POST_RELEASE_GUARD_S
+    return sent
+end
+
+local function suppress(reason, newstate)
+    if S.owner_key then M.release(reason) end
+    S.state = newstate
+    S.reason = reason .. " (native spectate suppressed)"
+    S.needs_dispatch = false
+    S.suppressed = true
+end
+
+--- Requeue a suppressed session once the camera is ours again.
+local function requeue_after_suppression()
+    S.suppressed = false
+    if S.target_name and not S.owner_key then
+        S.attempts = 0
+        S.last_error = nil
+        S.needs_dispatch = true
+        S.next_attempt_at = 0
+        S.state = STATE.REQUESTED
+        S.reason = "re-armed (experimental; native effects unverified)"
+    end
+end
+
+--- Called from the existing per-frame init tick. All UE4SS work is synchronous
+--- on that game thread; nothing is queued or deferred.
+---@param e table? shot engine
+---@param core table? RaceCam core
+---@param armed boolean|nil
+function M.tick(e, core, armed)
+    local now = clock()
+    if not S.enabled then
+        if S.state ~= STATE.OFF then S.state = STATE.OFF S.reason = "disabled" end
+        S.suppressed = false
+        return
+    end
+
+    local pc = get_pc()
+    if not pc then
+        if S.owner_key then S.owner_key = nil end   -- controller gone: no RPC possible
+        S.state = STATE.FAILED
+        S.reason = "controller unavailable"
+        S.needs_dispatch = false
+        return
+    end
+    local identity = controller_identity(pc)
+    if not identity then
+        if S.owner_key then S.owner_key = nil end
+        S.state = STATE.FAILED
+        S.reason = "controller identity unavailable (refused)"
+        S.needs_dispatch = false
+        return
+    end
+    if S.owner_key and S.owner_key ~= identity then
+        -- Replacement controller: do NOT send a delayed stop here.
+        S.owner_key = nil
+        S.state = STATE.FAILED
+        S.reason = "controller replaced; native stop not sent (re-arm required)"
+        S.needs_dispatch = false
+        S.guard_until = now + POST_RELEASE_GUARD_S
+        return
+    end
+
+    if core and core.rehearsal then
+        suppress("rehearsal", STATE.IDLE)
+        return
+    end
+
+    local is_armed = armed == true or (core and core.running == true)
+    if not is_armed then
+        suppress("disarmed", STATE.IDLE)
+        return
+    end
+
+    if S.suppressed then requeue_after_suppression() end
+
+    if e and e.target_lost then
+        suppress("target_lost", STATE.FAILED)
+        return
+    end
+
+    if type(S.target_name) ~= "string" or S.target_name == "" then
+        S.state = STATE.IDLE
+        S.reason = "no target"
+        S.needs_dispatch = false
+        return
+    end
+
+    if S.needs_dispatch and now >= (S.next_attempt_at or 0) then
+        dispatch_start(pc, e, now)
+    end
+
+    if S.state == STATE.PENDING then
+        if observed_target_matches(pc, S.target_identity) then
+            S.state = STATE.OBSERVED
+            S.reason = "native target observed (best-effort; not a rate guarantee)"
+        elseif now - S.pending_since > PENDING_TIMEOUT_S then
+            S.state = STATE.FAILED
+            S.reason = "unconfirmed: no native acknowledgement observed (timeout)"
+            S.needs_dispatch = false
+        end
+    end
+end
+
+--- Explicit enable / disable. Enabling alone never issues an RPC; the armed
+--- tick does. Disabling always releases only our own owned session.
+--- Re-enabling with the SAME name, or enabling after a target was notified
+--- while OFF, ALWAYS (re)queues a dispatch — this is the lifecycle fix.
+---@param on boolean
+---@param target_name string?
+---@return table status (plain)
+function M.set_enabled(on, target_name)
+    if on then
+        if target_name ~= nil and (type(target_name) ~= "string" or target_name == "") then
+            target_name = nil
+        end
+        if target_name and target_name ~= S.target_name then
+            if S.owner_key then M.release("target_changed") end
+            S.target_name = target_name
+            S.attempts = 0
+            S.last_error = nil
+            S.needs_dispatch = true
+            S.next_attempt_at = 0
+            S.state = STATE.REQUESTED
+            S.reason = "enabled (experimental; native effects unverified)"
+        elseif S.target_name and not S.owner_key then
+            -- Same-name OFF->ON, or target set while OFF then enabled: queue.
+            S.attempts = 0
+            S.last_error = nil
+            S.needs_dispatch = true
+            S.next_attempt_at = 0
+            S.state = STATE.REQUESTED
+            S.reason = "enabled (experimental; native effects unverified)"
+        elseif S.state == STATE.OFF or S.state == STATE.IDLE then
+            S.state = S.target_name and STATE.REQUESTED or STATE.IDLE
+            S.reason = "enabled (experimental; native effects unverified)"
+        end
+        S.enabled = true
+        S.suppressed = false
+    else
+        S.enabled = false
+        S.suppressed = false
+        M.release("disabled")
+        S.state = STATE.OFF
+        S.reason = "disabled"
+        S.needs_dispatch = false
+    end
+    return M.status()
+end
+
+--- Called by every target-cut path (HTTP /api/target, Follow Leader, Auto
+--- Director, numeric index) through init.lua's wire_engine wrapper.
+---@param name string?
+---@return boolean ok
+---@return string message
+function M.set_target(name)
+    if type(name) ~= "string" or name == "" then name = nil end
+    if name == S.target_name then
+        if S.enabled and not S.owner_key and S.target_name then
+            S.attempts = 0
+            S.needs_dispatch = true
+            S.next_attempt_at = 0
+            S.state = STATE.REQUESTED
+        end
+        return true, "unchanged"
+    end
+    if S.owner_key then M.release("target_changed") end
+    S.target_name = name
+    S.attempts = 0
+    S.last_error = nil
+    S.suppressed = false
+    S.needs_dispatch = name ~= nil and S.enabled
+    S.next_attempt_at = 0
+    S.state = name and STATE.REQUESTED or STATE.IDLE
+    S.reason = name and "target queued (unverified)" or "no target"
+    return true, S.reason
+end
+
+--- Bounded, best-effort camera guard after releasing an owned session. Runs
+--- from http.lua's existing 100 ms game-thread tick, only while disarmed and
+--- only for POST_RELEASE_GUARD_S. It never writes the camera while armed:
+--- Core.apply_pose remains the single cinematic camera writer.
+---@return boolean reclaimed
+function M.guard_tick()
+    local now = clock()
+    if not S.guard_until or now >= S.guard_until then return false end
+    local core = _G.RACECAM_CORE
+    if not core or core.running == true then return false end
+    if type(core.reclaim_view) ~= "function" then return false end
+    local ok, res = pcall(function() return core:reclaim_view() end)
+    return ok and res == true
+end
+
+local WARNING = "EXPERIMENTAL: native spectate effects are unverified; no guaranteed " ..
+    "replication rate; camera/possession/cleanup must be checked live."
+
+--- Plain status for /api/state and the operator panel. No UObject escapes.
+---@return table
+function M.status()
+    local age = 0
+    if S.state == STATE.PENDING then age = math.max(0, clock() - S.pending_since) end
+    return {
+        enabled = S.enabled and true or false,
+        state = S.state,
+        reason = S.reason or "",
+        target_name = S.target_name,
+        target_kind = S.target_kind,
+        owned = S.owner_key ~= nil,
+        attempts = S.attempts or 0,
+        suppressed = S.suppressed and true or false,
+        pending_age_s = age,
+        start_player_calls = S.rpc.start_ps,
+        start_actor_calls = S.rpc.start_actor,
+        stop_calls = S.rpc.stop,
+        rpc_errors = S.rpc.errors,
+        experimental = true,
+        warning = WARNING,
+    }
+end
+
+-- Test seams. Harmless in production; they expose only plain values.
+M._state = S
+M._calls = function() local out = {} for _, v in ipairs(S.calls) do out[#out + 1] = v end return out end
+M._set_clock = function(fn) clock_fn = fn end
+M._reset = function()
+    S.enabled = false S.state = STATE.OFF S.reason = "disabled"
+    S.target_name = nil S.target_kind = nil S.target_identity = nil
+    S.owner_key = nil S.attempts = 0 S.last_error = nil
+    S.pending_since = 0 S.next_attempt_at = 0 S.needs_dispatch = false
+    S.suppressed = false S.guard_until = 0
+    S.transition_identity = nil S.transition_until = 0 S.calls = {}
+    S.rpc.start_ps, S.rpc.start_actor, S.rpc.stop, S.rpc.errors = 0, 0, 0, 0
+end
+
+_G.RACECAM_NATIVE_SPECTATE = M
+
+return M
