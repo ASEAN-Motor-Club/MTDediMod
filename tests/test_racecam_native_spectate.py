@@ -520,6 +520,157 @@ check(repins == 1, "post-hook must not touch camera when disarmed")
 _G.RegisterHook = nil
 _G.UnregisterHook = nil
 
+-- 23+. Late ClientStopSpectatingPlayer reclaim regressions. The stop hook is
+--     now distinct from the start hook; re-install the hook mocks after the
+--     previous scenario tore them down.
+local START_PATH = "/Script/MotorTown.MotorTownPlayerController:ClientStartSpectatingActor"
+local STOP_PATH  = "/Script/MotorTown.MotorTownPlayerController:ClientStopSpectatingPlayer"
+_G.RegisterHook = function(path, pre, post)
+  hooked[path] = { pre = pre, post = post }
+  return 1, 2
+end
+_G.UnregisterHook = function(path) hooked[path] = nil end
+local function stop_post()
+  local h = hooked[STOP_PATH]
+  check(h ~= nil and type(h.post) == "function", "stop hook must be registered")
+  return h.post
+end
+local function start_post()
+  local h = hooked[START_PATH]
+  check(h ~= nil and type(h.post) == "function", "start hook must be registered")
+  return h.post
+end
+local hook_reclaims, hook_pins = 0, 0
+local core = { running = true, rehearsal = false,
+  pin_camera = function() hook_pins = hook_pins + 1 return true end,
+  reclaim_view = function() hook_reclaims = hook_reclaims + 1 return true end }
+
+-- 23. A disarmed stop post-hook reclaims the camera synchronously (the exact
+--     bug: the old single hook returned early when core.running == false).
+NS = reset()
+hook_reclaims, hook_pins = 0, 0
+core.running, core.rehearsal = true, false
+_G.RACECAM_CORE = core
+NS.set_enabled(true, "Alice")
+NS.tick(engine, core, true)
+NS.release("core_stop")
+core.running = false
+local sp = stop_post()
+sp({ get = function() return pc_a end })
+check(hook_reclaims == 1 and hook_pins == 0,
+      "disarmed stop hook must reclaim camera synchronously")
+sp(nil)  -- identity fallback through get_pc() when ctx has no get()
+check(hook_reclaims == 2, "stop hook must also work via the get_pc() fallback")
+
+-- 24. The stated regression: Native Spectate OFF at T=0 (owner cleared, 1.5s
+--     guard armed), Core.stop() at T=2 (guard expired), THEN a late native
+--     stop RPC arrives. The bounded last-owned window must still cover it.
+NS = reset()
+hook_reclaims, hook_pins = 0, 0
+core.running, core.rehearsal = true, false
+_G.RACECAM_CORE = core
+NS.set_enabled(true, "Alice")
+NS.tick(engine, core, true)
+NS.set_enabled(false)                 -- successful stop at T=0
+check(NS.status().owned == false, "OFF must clear ownership")
+T = 2.0
+NS.release("core_stop")               -- Core.stop-style release with no owner
+core.running = false
+check(NS._state.guard_until < T, "short guard window must have expired")
+check(NS._state.last_owned_identity ~= nil and NS._state.last_owned_until >= T,
+      "last-owned identity/window must survive past the guard")
+sp = stop_post()
+sp({ get = function() return pc_a end })
+check(hook_reclaims == 1, "late stop RPC after Core.stop must reclaim past guard window")
+
+-- 25. A replacement / different controller identity must never be reclaimed.
+NS = reset()
+hook_reclaims = 0
+core.running, core.rehearsal = true, false
+_G.RACECAM_CORE = core
+NS.set_enabled(true, "Alice")
+NS.tick(engine, core, true)
+NS.release("core_stop")
+core.running = false
+sp = stop_post()
+sp({ get = function() return pc_b end })
+check(hook_reclaims == 0, "stop on another controller must not reclaim")
+
+-- 26. Hook registered but no session we ever owned: unrelated manual native
+--     spectating must be left completely alone. The start hook stays a no-op
+--     while disarmed (no camera write of any kind).
+NS = reset()
+hook_reclaims, hook_pins = 0, 0
+core.running, core.rehearsal = false, false
+_G.RACECAM_CORE = core
+NS.set_enabled(true)                  -- registers hooks, no target/session
+NS.set_enabled(false)
+check(NS._state.last_owned_identity == nil, "no session must not arm the reclaim window")
+sp = stop_post()
+sp({ get = function() return pc_a end })
+check(hook_reclaims == 0, "unrelated manual spectate stop must not touch camera")
+local st = start_post()
+st({ get = function() return pc_a end })
+check(hook_reclaims == 0 and hook_pins == 0, "disarmed start hook must stay a no-op")
+
+-- 27. Rehearsal must never touch the camera from either hook.
+NS = reset()
+hook_reclaims, hook_pins = 0, 0
+core.running, core.rehearsal = true, false
+_G.RACECAM_CORE = core
+NS.set_enabled(true, "Alice")
+NS.tick(engine, core, true)
+NS.release("core_stop")
+core.running, core.rehearsal = false, true
+sp = stop_post()
+st = start_post()
+sp({ get = function() return pc_a end })
+st({ get = function() return pc_a end })
+check(hook_reclaims == 0 and hook_pins == 0, "rehearsal must never touch the camera")
+core.rehearsal = false
+
+-- 28. While armed the stop hook keeps its unchanged re-pin behaviour.
+NS = reset()
+hook_reclaims, hook_pins = 0, 0
+core.running, core.rehearsal = true, false
+_G.RACECAM_CORE = core
+NS.set_enabled(true, "Alice")
+NS.tick(engine, core, true)
+sp = stop_post()
+sp({ get = function() return pc_a end })
+check(hook_pins == 1 and hook_reclaims == 0, "armed stop hook must re-pin, not reclaim")
+
+-- 29. The reclaim window is bounded: a very late RPC past it is ignored.
+NS = reset()
+hook_reclaims = 0
+core.running, core.rehearsal = true, false
+_G.RACECAM_CORE = core
+NS.set_enabled(true, "Alice")
+NS.tick(engine, core, true)
+NS.release("core_stop")
+T = 6.0
+core.running = false
+sp = stop_post()
+sp({ get = function() return pc_a end })
+check(hook_reclaims == 0, "reclaim window must be bounded")
+
+-- 30. A failed stop retains ownership; the late stop RPC still reclaims on
+--     that exact controller identity via stop_identity.
+NS = reset()
+hook_reclaims = 0
+core.running, core.rehearsal = true, false
+_G.RACECAM_CORE = core
+NS.set_enabled(true, "Alice")
+NS.tick(engine, core, true)
+pc_a.ServerStopSpectatingPlayer = function() error("stop boom") end
+NS.release("core_stop")
+check(NS.status().owned == true and NS.status().stop_pending == true,
+      "failed stop must retain ownership")
+core.running = false
+sp = stop_post()
+sp({ get = function() return pc_a end })
+check(hook_reclaims == 1, "failed stop still owns controller -> reclaim")
+
 print("NATIVE_SPECTATE_OK")
 '''
 
@@ -576,6 +727,8 @@ class NativeSpectateTests(unittest.TestCase):
             "suppress", "requeue_after_suppression", "transition_until",
             "stop_pending", "stop_attempt", "maybe_retry_stop",
             "guard_identity", "observed_state",
+            "owns_or_recently_released", "last_owned_identity",
+            "reclaim_camera_on_native_stop",
         ):
             with self.subTest(needle=needle):
                 self.assertIn(needle, src, f"native_spectate.lua missing {needle}")

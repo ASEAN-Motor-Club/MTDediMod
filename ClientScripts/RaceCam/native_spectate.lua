@@ -62,6 +62,12 @@ local RETRY_INTERVAL_S = 1.0
 local MAX_ATTEMPTS = 3          -- used for BOTH dispatch and stop cleanup
 local PENDING_TIMEOUT_S = 5.0
 local POST_RELEASE_GUARD_S = 1.5
+-- A native ClientStopSpectatingPlayer RPC can arrive well after the short
+-- guard_tick window (Core.stop() may itself run seconds after the release).
+-- Keep a second, still bounded, identity-bound window so a late stop can be
+-- reclaimed synchronously in the hook instead of snapping back to the parked
+-- CameraActor. It never arms on a controller we did not own.
+local POST_STOP_RECLAIM_S = 5.0
 local CALL_LOG_MAX = 32
 
 -- Wall time, never CPU os.clock (which does not advance while the process is
@@ -112,6 +118,8 @@ local S = {
     stop_last_error = nil,
     transition_identity = nil,-- plain identity of the session we just released
     transition_until = 0,     -- bounded window for our own async native stop
+    last_owned_identity = nil,-- plain controller identity we last released a session on
+    last_owned_until = 0,     -- bounded window for a late native stop RPC reclaim
     view_hooks_registered = false,
     rpc = { start_ps = 0, start_actor = 0, stop = 0, errors = 0 },
     calls = {},               -- bounded plain-string call log (test/diagnostic)
@@ -274,6 +282,32 @@ local function failure(reason, err)
     end
 end
 
+--- Resolve the controller carried by a native spectate hook context. The
+--- userdata is used only inside this call; only the plain identity string may
+--- escape (lifetime discipline: never cache UObjects across ticks/callbacks).
+local function hook_controller(ctx)
+    local pc = nil
+    if ctx and type(ctx.get) == "function" then
+        local ok, v = pcall(function() return ctx:get() end)
+        if ok and valid(v) then pc = v end
+    end
+    if not pc then pc = get_pc() end
+    if not valid(pc) then return nil, nil end
+    return pc, controller_identity(pc)
+end
+
+--- True ONLY when THIS controller identity is one this adapter currently owns
+--- or has recently released/guarded. Never matches a replacement controller or
+--- an unrelated manual spectate session. Every input is a plain value.
+local function owns_or_recently_released(identity, now)
+    if not identity then return false end
+    if S.owner_key == identity then return true end
+    if S.guard_identity == identity and now < (S.guard_until or 0) then return true end
+    if S.last_owned_identity == identity and now < (S.last_owned_until or 0) then return true end
+    if S.stop_pending and S.stop_identity == identity then return true end
+    return false
+end
+
 --- Post-hook for ClientStartSpectatingActor / ClientStopSpectatingPlayer.
 --- The server re-sends ClientStartSpectatingActor (~9 Hz) while spectating,
 --- and native ClientStartSpectatingActor calls SetViewTargetWithBlend(Target).
@@ -286,19 +320,33 @@ local function repin_camera_on_native_callback(ctx)
     local active = S.enabled or S.owner_key ~= nil
         or (S.transition_until and clock() < S.transition_until)
     if not active then return end
-    local pc = nil
-    if ctx and type(ctx.get) == "function" then
-        local ok, v = pcall(function() return ctx:get() end)
-        if ok and valid(v) then pc = v end
-    end
-    if not pc then pc = get_pc() end
-    if not valid(pc) then return end
+    local pc, identity = hook_controller(ctx)
+    if not pc then return end
     if S.owner_key then
-        local ident = controller_identity(pc)
-        if not ident or ident ~= S.owner_key then return end
+        if not identity or identity ~= S.owner_key then return end
     end
     if type(core.pin_camera) ~= "function" then return end
     pcall(function() core.pin_camera(pc) end)
+end
+
+--- ClientStopSpectatingPlayer post-hook. While armed this is the unchanged
+--- re-pin path. While disarmed, the native stop restores
+--- LC_SpectatingOldViewTarget (our parked CameraActor) asynchronously — even
+--- after Core.stop() already reclaimed once — so reclaim it synchronously here
+--- too, but ONLY for a controller identity we own or recently released/guarded.
+--- Rehearsal never touches the camera; unrelated manual spectate stops and
+--- replacement controllers are left completely alone.
+local function reclaim_camera_on_native_stop(ctx)
+    local core = _G.RACECAM_CORE
+    if not core or core.rehearsal == true then return end
+    if core.running == true then
+        repin_camera_on_native_callback(ctx)
+        return
+    end
+    if type(core.reclaim_view) ~= "function" then return end
+    local _, identity = hook_controller(ctx)
+    if not owns_or_recently_released(identity, clock()) then return end
+    pcall(function() core.reclaim_view() end)
 end
 
 local function noop_pre() end
@@ -308,11 +356,15 @@ local function noop_pre() end
 local function ensure_view_hooks()
     if S.view_hooks_registered then return end
     if type(RegisterHook) ~= "function" then return end
+    local posts = {
+        { CLIENT_START_HOOK, repin_camera_on_native_callback },
+        { CLIENT_STOP_HOOK, reclaim_camera_on_native_stop },
+    }
     local installed = 0
-    for _, path in ipairs({ CLIENT_START_HOOK, CLIENT_STOP_HOOK }) do
-        local ok, pre, post = pcall(RegisterHook, path, noop_pre, repin_camera_on_native_callback)
+    for _, entry in ipairs(posts) do
+        local ok, pre, post = pcall(RegisterHook, entry[1], noop_pre, entry[2])
         if ok and pre ~= nil then
-            view_hooks[#view_hooks + 1] = { path = path, pre = pre, post = post }
+            view_hooks[#view_hooks + 1] = { path = entry[1], pre = pre, post = post }
             installed = installed + 1
         end
     end
@@ -372,6 +424,10 @@ local function dispatch_start(pc, e, now)
             S.suppressed = false
             S.transition_identity = nil
             S.transition_until = 0
+            -- A new accepted session supersedes any late-stop reclaim for the
+            -- previous one; a fresh release will re-arm this window.
+            S.last_owned_identity = nil
+            S.last_owned_until = 0
             log_call("start_ps:" .. tostring(S.target_name))
             return
         end
@@ -442,6 +498,11 @@ local function stop_attempt(why, now)
         -- Guard only arms on a SUCCESSFUL stop, bound to THIS controller.
         S.guard_until = now + POST_RELEASE_GUARD_S
         S.guard_identity = identity
+        -- Remember the controller we just released for a longer, still bounded
+        -- window: a late ClientStopSpectatingPlayer RPC may arrive after the
+        -- short guard expired (or after Core.stop() has already reclaimed).
+        S.last_owned_identity = identity
+        S.last_owned_until = now + POST_STOP_RECLAIM_S
         -- Stop cancels the frame loop, so no disarmed tick is guaranteed.
         -- Also resume a target switch once deferred cleanup finally succeeds.
         S.suppressed = S.enabled
@@ -804,6 +865,7 @@ M._reset = function()
     S.stop_pending = false S.stop_attempts = 0 S.stop_next_at = 0
     S.stop_identity = nil S.stop_reason = nil S.stop_last_error = nil
     S.transition_identity = nil S.transition_until = 0 S.calls = {}
+    S.last_owned_identity = nil S.last_owned_until = 0
     if type(UnregisterHook) == "function" then
         for _, h in ipairs(view_hooks) do
             pcall(UnregisterHook, h.path, h.pre, h.post)
