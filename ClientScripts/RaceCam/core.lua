@@ -18,14 +18,43 @@ local function safe(fn, tag)
   return ok
 end
 
+local function is_valid(obj)
+  if not obj then return false end
+  if type(obj.IsValid) ~= "function" then return true end
+  local ok, v = pcall(function() return obj:IsValid() end)
+  return ok and v == true
+end
+
+-- O(1) local controller via GameInstance.LocalPlayers. Never cached here:
+-- the caller uses the userdata only inside its current tick.
+local function my_pc()
+  if type(GetMyPlayerController) ~= "function" then return nil end
+  local ok, pc = pcall(GetMyPlayerController)
+  if ok and is_valid(pc) then return pc end
+  return nil
+end
+
 function Core.acquire()
-  local pcs = FindAllOf("PlayerController") or {}
-  if #pcs < 1 then return "NOPC" end
-  local cams = FindAllOf("CameraActor") or {}
-  if #cams < 1 then return "NOCAM" end
-  Core.pc = pcs[1]
-  Core.cam = cams[1]
-  Core.pawn = Core.pc:K2_GetPawn()
+  -- O(1) controller + its StationaryCamera first; FindAllOf scans the whole
+  -- GUObjectArray (16-22 ms with many streaming levels) and is a fallback only.
+  local pc = my_pc()
+  if not pc then
+    local ok, pcs = pcall(function() return FindAllOf("PlayerController") or {} end)
+    if ok and type(pcs) == "table" and #pcs > 0 and is_valid(pcs[1]) then pc = pcs[1] end
+  end
+  if not is_valid(pc) then return "NOPC" end
+  local cam = nil
+  local ok_cam, station = pcall(function() return pc.StationaryCamera end)
+  if ok_cam and is_valid(station) then cam = station end
+  if not cam then
+    local ok, cams = pcall(function() return FindAllOf("CameraActor") or {} end)
+    if ok and type(cams) == "table" and #cams > 0 and is_valid(cams[1]) then cam = cams[1] end
+  end
+  if not is_valid(cam) then return "NOCAM" end
+  Core.pc = pc
+  Core.cam = cam
+  local ok_pawn, pawn = pcall(function() return pc:K2_GetPawn() end)
+  Core.pawn = ok_pawn and pawn or nil
   if not Core.pawn then return "NOPAWN" end
   return nil
 end
@@ -68,12 +97,15 @@ end
 function Core.reclaim_view()
   if Core.rehearsal then return false end
   local ok, did = pcall(function()
-    local pc = nil
-    if type(FindFirstOf) == "function" then pc = FindFirstOf("MotorTownPlayerController") end
-    if not pc and type(GetMyPlayerController) == "function" then pc = GetMyPlayerController() end
-    if not pc or (pc.IsValid ~= nil and pc:IsValid() == false) then return false end
+    -- O(1) first: GetMyPlayerController via GameInstance.LocalPlayers.
+    local pc = my_pc()
+    if not pc and type(FindFirstOf) == "function" then
+      local ok_f, p = pcall(FindFirstOf, "MotorTownPlayerController")
+      if ok_f and is_valid(p) then pc = p end
+    end
+    if not is_valid(pc) then return false end
     local pawn = pc.K2_GetPawn and pc:K2_GetPawn() or nil
-    if not pawn or (pawn.IsValid ~= nil and pawn:IsValid() == false) then return false end
+    if not is_valid(pawn) then return false end
     if pc.GetViewTarget and pc:GetViewTarget() ~= pawn then
       pc:SetViewTargetWithBlend(pawn, 0, 0, 0, false)
     end

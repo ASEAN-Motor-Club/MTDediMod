@@ -38,12 +38,14 @@ end
 
 --- Fresh controller lookup on every RPC. Never store the result.
 local function get_pc()
-  if type(FindFirstOf) == "function" then
-    local ok, pc = pcall(FindFirstOf, "MotorTownPlayerController")
-    if ok and valid(pc) then return pc end
-  end
+  -- O(1) first: GetMyPlayerController resolves through GameInstance.LocalPlayers
+  -- without a GUObjectArray scan. FindFirstOf is the slow fallback.
   if type(GetMyPlayerController) == "function" then
     local ok, pc = pcall(GetMyPlayerController)
+    if ok and valid(pc) then return pc end
+  end
+  if type(FindFirstOf) == "function" then
+    local ok, pc = pcall(FindFirstOf, "MotorTownPlayerController")
     if ok and valid(pc) then return pc end
   end
   return nil

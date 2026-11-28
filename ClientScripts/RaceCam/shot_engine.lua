@@ -1071,10 +1071,110 @@ function E.pawn_name(self, pawn)
   return nil
 end
 
+-- O(1) GameState resolution: walk from the cached World (GameInstance:GetWorld)
+-- or the local PlayerController's world. Nothing is cached here: the returned
+-- UObject is used only inside the caller's current call.
+local function o1_game_state()
+  local ok_world, world = pcall(function()
+    if type(GetCachedWorld) ~= "function" then return nil end
+    return GetCachedWorld()
+  end)
+  if ok_world and world and (type(world.IsValid) ~= "function" or world:IsValid()) then
+    local ok_gs, gs = pcall(function() return world.GameState end)
+    if ok_gs and gs and (type(gs.IsValid) ~= "function" or gs:IsValid()) then return gs end
+  end
+  local ok_pc, pc = pcall(function()
+    if type(GetMyPlayerController) ~= "function" then return nil end
+    return GetMyPlayerController()
+  end)
+  if ok_pc and pc and (type(pc.IsValid) ~= "function" or pc:IsValid()) then
+    local ok_w, w = pcall(function() return pc:GetWorld() end)
+    if ok_w and w and (type(w.IsValid) ~= "function" or w:IsValid()) then
+      local ok_gs2, gs2 = pcall(function() return w.GameState end)
+      if ok_gs2 and gs2 and (type(gs2.IsValid) ~= "function" or gs2:IsValid()) then return gs2 end
+    end
+  end
+  return nil
+end
+
+-- Copy GameState.PlayerArray (UE TArray or plain Lua table) into `out`.
+-- Returns true when the array was readable, even if it contained no entries.
+local function collect_player_array(gs, out)
+  if not gs then return false end
+  local ok_arr, arr = pcall(function() return gs.PlayerArray end)
+  if not ok_arr or not arr then return false end
+  if type(arr) == "table" then
+    for i = 1, #arr do
+      if arr[i] then out[#out + 1] = arr[i] end
+    end
+    return true
+  end
+  local ok_fe = pcall(function()
+    arr:ForEach(function(_, elem)
+      local ps = elem and elem.get and elem:get() or elem
+      if ps then out[#out + 1] = ps end
+    end)
+  end)
+  if ok_fe then return true end
+  return pcall(function()
+    local n = #arr
+    for i = 1, n do
+      if arr[i] then out[#out + 1] = arr[i] end
+    end
+  end)
+end
+
+-- Streamed-in pawn for a PlayerState. Culled remote players (>150 m) have a
+-- nil/invalid PawnPrivate and are skipped here but remain in player_states().
+local function streamed_pawn(ps)
+  if not ps then return nil end
+  local ok, pawn = pcall(function()
+    if ps.IsValid ~= nil and not ps:IsValid() then return nil end
+    local p = nil
+    local gp = ps.GetPawn
+    if type(gp) == "function" or type(gp) == "userdata" then
+      local ok_gp, res = pcall(function() return ps:GetPawn() end)
+      if ok_gp then p = res end
+    end
+    if not p or (p.IsValid ~= nil and not p:IsValid()) then p = ps.PawnPrivate end
+    if not p or (p.IsValid ~= nil and not p:IsValid()) then return nil end
+    return p
+  end)
+  return ok and pawn or nil
+end
+
+local function obj_key(obj)
+  if obj and obj.GetAddress ~= nil then
+    local ok, addr = pcall(function() return obj:GetAddress() end)
+    if ok and addr ~= nil and addr ~= 0 then return addr end
+  end
+  return obj
+end
+
 function E.pawns(self)
   -- Never cache raw UE4SS UObject arrays across ticks: a remote player
   -- streaming out or disconnecting frees the C++ UObject and any subsequent
   -- property/method call on the stale userdata triggers EXCEPTION_ACCESS_VIOLATION.
+  -- O(1) first: derive streamed-in pawns from GameState.PlayerState.PawnPrivate.
+  local gs = o1_game_state()
+  local pss = {}
+  local have_array = gs and collect_player_array(gs, pss) or false
+  if have_array and #pss > 0 then
+    local out, seen = {}, {}
+    for _, ps in ipairs(pss) do
+      local pawn = streamed_pawn(ps)
+      if pawn then
+        local key = obj_key(pawn)
+        if not seen[key] then
+          seen[key] = true
+          out[#out + 1] = pawn
+        end
+      end
+    end
+    return out
+  end
+  -- Fallback only when the O(1) GameState.PlayerArray was unavailable/empty
+  -- (offline tests/mocks that only stub FindAllOf still work).
   local ok, found = pcall(function() return FindAllOf("MTPlayerCharacter_C") end)
   return (ok and type(found) == "table") and found or {}
 end
@@ -1096,8 +1196,12 @@ end
 function E.player_states(self)
   -- Fresh lookup only (never cache raw GameState or PlayerState UObjects
   -- across ticks to avoid UAF access violations on map/player transitions).
+  -- O(1) GameState from the cached World first; GUObjectArray scans are
+  -- fallbacks only when that seam is unavailable.
   local out = {}
-  local gs = nil
+  local gs = o1_game_state()
+  if gs and collect_player_array(gs, out) and #out > 0 then return out end
+  out, gs = {}, nil
   local ok_gs, found_gs = pcall(function()
     if FindFirstOf then
       local g = FindFirstOf("MotorTownGameState")
@@ -1210,8 +1314,8 @@ function E.set_target_by_name(self, name)
 end
 
 function E.set_target_by_index(self, i)
-  local ok, pawns = pcall(function() return FindAllOf("MTPlayerCharacter_C") end)
-  if not ok or not pawns or not pawns[i] then return "no pawn " .. tostring(i) end
+  local pawns = self:pawns()
+  if not pawns[i] then return "no pawn " .. tostring(i) end
   if self.target ~= pawns[i] then self:reset_smoothing() end
   self.target = pawns[i]
   self.target_index = i

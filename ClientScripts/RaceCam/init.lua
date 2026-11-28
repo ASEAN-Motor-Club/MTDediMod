@@ -362,9 +362,20 @@ M.init = function(core)
     M.engine = e
     core.shots = e
     core.last_mode = M
-    local pcs = FindAllOf("PlayerController") or {}
-    if pcs[1] then
-        local ok, pawn = pcall(function() return pcs[1]:K2_GetPawn() end)
+    -- O(1) local controller first; FindAllOf("PlayerController") scans the
+    -- whole GUObjectArray and is only a fallback when both O(1) seams fail.
+    local pc = nil
+    if core.pc and (type(core.pc.IsValid) ~= "function" or core.pc:IsValid()) then pc = core.pc end
+    if not pc and type(GetMyPlayerController) == "function" then
+        local ok_pc, p = pcall(GetMyPlayerController)
+        if ok_pc and p and (type(p.IsValid) ~= "function" or p:IsValid()) then pc = p end
+    end
+    if not pc then
+        local ok_all, pcs = pcall(function() return FindAllOf("PlayerController") or {} end)
+        if ok_all and type(pcs) == "table" and pcs[1] then pc = pcs[1] end
+    end
+    if pc then
+        local ok, pawn = pcall(function() return pc:K2_GetPawn() end)
         if ok and pawn then e.target = pawn end
     end
     add_plan_index(pid)
@@ -640,8 +651,14 @@ local function apply_hud_mode(mode)
         -- Never cache a raw PlayerController UObject across ticks (UAF risk on reconnect/map change).
         local pc = (Core and Core.pc) or nil
         if pc and pc.IsValid and not pc:IsValid() then pc = nil end
-        if not pc and FindFirstOf then
-            pc = FindFirstOf("MotorTownPlayerController")
+        -- O(1) local controller before the slow FindFirstOf GUObjectArray scan.
+        if not pc and type(GetMyPlayerController) == "function" then
+            local ok_pc, p = pcall(GetMyPlayerController)
+            if ok_pc and p and (p.IsValid == nil or p:IsValid()) then pc = p end
+        end
+        if not pc and type(FindFirstOf) == "function" then
+            local ok_f, p = pcall(FindFirstOf, "MotorTownPlayerController")
+            if ok_f and p then pc = p end
         end
         if not pc or not pc:IsValid() then return end
         local hud = pc:GetHUD()
