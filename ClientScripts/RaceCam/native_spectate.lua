@@ -112,9 +112,14 @@ local S = {
     stop_last_error = nil,
     transition_identity = nil,-- plain identity of the session we just released
     transition_until = 0,     -- bounded window for our own async native stop
+    view_hooks_registered = false,
     rpc = { start_ps = 0, start_actor = 0, stop = 0, errors = 0 },
     calls = {},               -- bounded plain-string call log (test/diagnostic)
 }
+
+local view_hooks = {}
+local CLIENT_START_HOOK = "/Script/MotorTown.MotorTownPlayerController:ClientStartSpectatingActor"
+local CLIENT_STOP_HOOK = "/Script/MotorTown.MotorTownPlayerController:ClientStopSpectatingPlayer"
 
 local function log_call(s)
     S.calls[#S.calls + 1] = tostring(s)
@@ -269,7 +274,53 @@ local function failure(reason, err)
     end
 end
 
+--- Post-hook for ClientStartSpectatingActor / ClientStopSpectatingPlayer.
+--- The server re-sends ClientStartSpectatingActor (~9 Hz) while spectating,
+--- and native ClientStartSpectatingActor calls SetViewTargetWithBlend(Target).
+--- Re-pinning RaceCam's CameraActor synchronously in the post-hook prevents
+--- single-frame flickers back to the native spectate camera without altering
+--- SpectatingTargetActor or interfering when RaceCam is disarmed/rehearsing.
+local function repin_camera_on_native_callback(ctx)
+    local core = _G.RACECAM_CORE
+    if not core or core.running ~= true or core.rehearsal == true then return end
+    local active = S.enabled or S.owner_key ~= nil
+        or (S.transition_until and clock() < S.transition_until)
+    if not active then return end
+    local pc = nil
+    if ctx and type(ctx.get) == "function" then
+        local ok, v = pcall(function() return ctx:get() end)
+        if ok and valid(v) then pc = v end
+    end
+    if not pc then pc = get_pc() end
+    if not valid(pc) then return end
+    if S.owner_key then
+        local ident = controller_identity(pc)
+        if not ident or ident ~= S.owner_key then return end
+    end
+    if type(core.pin_camera) ~= "function" then return end
+    pcall(function() core.pin_camera(pc) end)
+end
+
+local function noop_pre() end
+
+--- Lazily register post-hooks once Native Spectate is explicitly enabled.
+--- Never registers hooks while Native Spectate remains OFF.
+local function ensure_view_hooks()
+    if S.view_hooks_registered then return end
+    if type(RegisterHook) ~= "function" then return end
+    local installed = 0
+    for _, path in ipairs({ CLIENT_START_HOOK, CLIENT_STOP_HOOK }) do
+        local ok, pre, post = pcall(RegisterHook, path, noop_pre, repin_camera_on_native_callback)
+        if ok and pre ~= nil then
+            view_hooks[#view_hooks + 1] = { path = path, pre = pre, post = post }
+            installed = installed + 1
+        end
+    end
+    if installed > 0 then S.view_hooks_registered = true end
+end
+
 local function dispatch_start(pc, e, now)
+    ensure_view_hooks()
     -- Cleanup gate: never start a new session while we still own (or owe a
     -- stop for) an old one. This blocks re-arm after a failed stop and after a
     -- pending timeout, until OFF/Stop cleanup actually succeeds.
@@ -605,6 +656,7 @@ end
 ---@return table status (plain)
 function M.set_enabled(on, target_name)
     if on then
+        ensure_view_hooks()
         if target_name ~= nil and (type(target_name) ~= "string" or target_name == "") then
             target_name = nil
         end
@@ -752,6 +804,13 @@ M._reset = function()
     S.stop_pending = false S.stop_attempts = 0 S.stop_next_at = 0
     S.stop_identity = nil S.stop_reason = nil S.stop_last_error = nil
     S.transition_identity = nil S.transition_until = 0 S.calls = {}
+    if type(UnregisterHook) == "function" then
+        for _, h in ipairs(view_hooks) do
+            pcall(UnregisterHook, h.path, h.pre, h.post)
+        end
+    end
+    view_hooks = {}
+    S.view_hooks_registered = false
     S.rpc.start_ps, S.rpc.start_actor, S.rpc.stop, S.rpc.errors = 0, 0, 0, 0
 end
 

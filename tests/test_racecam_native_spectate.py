@@ -479,6 +479,47 @@ check(NS.guard_tick() == false and reclaims == 0,
       "guard must not reclaim on a replacement controller")
 check(NS._state.guard_until == 0, "replacement must cancel the guard window")
 
+-- 22. Post-hook re-pins RaceCam camera synchronously on ClientStartSpectatingActor
+--     / ClientStopSpectatingPlayer while armed, and is a no-op when disarmed,
+--     rehearsing, OFF, or on a different controller.
+local hooked = {}
+local next_hid = 1
+_G.RegisterHook = function(path, pre, post)
+  local id = next_hid
+  next_hid = next_hid + 1
+  hooked[path] = { pre = pre, post = post, id = id }
+  return id, id + 100
+end
+_G.UnregisterHook = function(path) hooked[path] = nil end
+NS = reset()
+check(hooked["/Script/MotorTown.MotorTownPlayerController:ClientStartSpectatingActor"] == nil,
+      "hooks must stay unregistered while OFF")
+local repins = 0
+local repin_pc = nil
+_G.RACECAM_CORE = {
+  running = true, rehearsal = false,
+  pin_camera = function(pc) repins = repins + 1 repin_pc = pc return true end,
+}
+NS.set_enabled(true, "Alice")
+NS.tick(engine, _G.RACECAM_CORE, true)
+local h_start = hooked["/Script/MotorTown.MotorTownPlayerController:ClientStartSpectatingActor"]
+local h_stop = hooked["/Script/MotorTown.MotorTownPlayerController:ClientStopSpectatingPlayer"]
+check(h_start ~= nil and type(h_start.post) == "function", "ClientStart post-hook must register")
+check(h_stop ~= nil and type(h_stop.post) == "function", "ClientStop post-hook must register")
+h_start.post({ get = function() return pc_a end })
+check(repins == 1 and repin_pc == pc_a, "ClientStart post-hook must re-pin RaceCam camera while armed")
+h_start.post({ get = function() return pc_b end })
+check(repins == 1, "post-hook must ignore non-owning controller")
+_G.RACECAM_CORE.rehearsal = true
+h_start.post({ get = function() return pc_a end })
+check(repins == 1, "post-hook must not touch camera in rehearsal")
+_G.RACECAM_CORE.rehearsal = false
+_G.RACECAM_CORE.running = false
+h_stop.post({ get = function() return pc_a end })
+check(repins == 1, "post-hook must not touch camera when disarmed")
+_G.RegisterHook = nil
+_G.UnregisterHook = nil
+
 print("NATIVE_SPECTATE_OK")
 '''
 
@@ -541,7 +582,9 @@ class NativeSpectateTests(unittest.TestCase):
         for forbidden in (
             "ServerStartSpectatingActor", "ServerAddRGWatchActor",
             "ServerRemoveRGWatchActor", "Server_RGWatchActorsBySpectating",
-            "ClientStartSpectating", "ClientStopSpectating", "seated_vehicle",
+            "pc:ClientStartSpectating", "pc.ClientStartSpectating",
+            "pc:ClientStopSpectating", "pc.ClientStopSpectating",
+            "seated_vehicle",
             "ExecuteInGameThread", "LoopInGameThreadWithDelay",
             "K2_SetActorLocation", "SetActorLocation", "SetViewTargetWithBlend",
             "Teleport", "SetWorldGravity", "MoveComponentTo",

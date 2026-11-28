@@ -44,6 +44,22 @@ function Core.apply_pose(pos, rot, fov)
   if cc and fov then safe(function() cc:SetFieldOfView(fov) end, "fov") end
 end
 
+--- Synchronously re-pin RaceCam's active CameraActor while armed. Used by the
+--- native spectate post-hook so server-resent ClientStartSpectatingActor RPCs
+--- cannot flash a frame from the native spectate camera.
+function Core.pin_camera(pc)
+  if Core.rehearsal or not Core.running then return false end
+  local ok, did = pcall(function()
+    local target_pc = pc or Core.pc
+    local cam = Core.cam
+    if not target_pc or (target_pc.IsValid ~= nil and target_pc:IsValid() == false) then return false end
+    if not cam or (cam.IsValid ~= nil and cam:IsValid() == false) then return false end
+    target_pc:SetViewTargetWithBlend(cam, 0, 0, 0, false)
+    return true
+  end)
+  return ok and did == true
+end
+
 --- Bounded post-release camera reclaim for the opt-in native spectate path.
 --- This is NOT a second cinematic camera writer: apply_pose() above remains the
 --- only writer while armed. This runs only from native_spectate.guard_tick()
