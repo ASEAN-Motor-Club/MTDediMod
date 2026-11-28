@@ -58,6 +58,52 @@ Double-click **`Install-AMCAdminMod.bat`** inside the Admin Mod zip. The install
 
 ---
 
+## Experimental Native Spectate (opt-in builds only)
+
+Builds containing `RaceCam/native_spectate.lua` add **Native Spectate** to the
+Switching Desk. It is **OFF on startup** and is not required for normal RaceCam.
+It requests the game's native spectating of the selected named racer while
+RaceCam continues using its cinematic camera. Follow Leader and Auto Director
+use the same selected-target path.
+
+**This integration is offline-tested only.** A successful command/RPC call is
+not server acknowledgement, and `observed` is only a best-effort read of local
+native target fields. Replication improvement, native possession/pawn movement,
+and native cleanup behavior are **not verified**. The adapter itself never
+teleports, changes gravity, flies the character or calls generic watch RPCs;
+that does not prove the game's native Spectate implementation leaves the pawn
+unchanged. Leave it OFF until a controlled validation succeeds.
+
+- `requested`: opt-in queued; `pending`: native start call returned without a
+  Lua exception; `observed`: local native target matched the selected racer.
+- `failed`: inspect the reason. It may indicate unavailable controller or
+  PlayerState, an existing unrelated spectate session, an RPC exception, or
+  missing native observation. None of these states proves a replication rate.
+- **OFF / Stop / Panic / rehearsal** request cleanup of this module's session
+  only. Cleanup RPC acceptance is not proof of native completion. Controller
+  identity is best-effort; reconnects reusing the same object name remain a
+  limitation. Do not use this experimental toggle across reconnects.
+
+### Later controlled game-PC validation (not performed by the offline tests)
+
+1. Start in a safe stationary location. Record the operator pawn's position,
+   possessed pawn identity and view target. With Native Spectate OFF, sample a
+   distant racer's actor availability and actual position-change intervals;
+   count stalls and record distance, sample duration and sample frequency.
+2. Arm RaceCam, select that named racer, then explicitly enable Native Spectate.
+   Record requested/pending/observed/failed transitions; independently compare
+   operator position/possession and verify cinematic view remains selected.
+   **If the native game moves or re-possesses the operator unexpectedly, disable
+   it and abort the test. There is no teleport workaround.**
+3. Repeat the same availability/interval measurement while ON. Compare measured
+   stalls and intervals, not FPS, SDK defaults or the status badge. Do not claim
+   full-rate replication without measured evidence.
+4. Switch targets manually and through Follow Leader/Auto Director. Test OFF,
+   Stop, Panic, rehearsal and re-arm. Independently verify native cleanup,
+   restored local camera and unchanged pawn position. A failure or unconfirmed
+   cleanup blocks rollout; retain the OFF baseline and restart the game if
+   necessary. Never UE4SS-hot-reload a live Motor Town client.
+
 ## 2. Prerequisites
 
 | Requirement | Detail |

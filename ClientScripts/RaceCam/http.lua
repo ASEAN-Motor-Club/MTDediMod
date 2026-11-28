@@ -6,6 +6,8 @@ local Paths = require("RaceCam/paths")
 local LiveEvents = require("RaceCam/live_events")
 local ok_ec, EventControl = pcall(require, "RaceCam/event_control")
 if not ok_ec or type(EventControl) ~= "table" then EventControl = nil end
+local ok_ns, NativeSpectate = pcall(require, "RaceCam/native_spectate")
+if not ok_ns or type(NativeSpectate) ~= "table" then NativeSpectate = nil end
 local H = {}
 local D = Paths.data_dir()
 
@@ -259,6 +261,37 @@ local standings_payload_cache = { key = nil, t = -math.huge, value = nil }
 
 --- Test seam for the Lua 5.4 harness; production uses the required module.
 H._event_control = EventControl
+H._native_spectate = NativeSpectate
+
+--- Plain native spectate status for /api/state. Never a UObject.
+local function native_spectate_state()
+  if not NativeSpectate or type(NativeSpectate.status) ~= "function" then
+    return '{"enabled":false,"state":"off","reason":"module unavailable","target_name":null,"target_kind":null,"owned":false,"attempts":0,"pending_age_s":0,"start_player_calls":0,"start_actor_calls":0,"stop_calls":0,"rpc_errors":0,"experimental":true,"warning":"Native spectate unavailable"}'
+  end
+  local ok, st = pcall(function() return NativeSpectate.status() end)
+  if not ok or type(st) ~= "table" then
+    return '{"enabled":false,"state":"off","reason":"status unavailable","target_name":null,"target_kind":null,"owned":false,"attempts":0,"pending_age_s":0,"start_player_calls":0,"start_actor_calls":0,"stop_calls":0,"rpc_errors":0,"experimental":true,"warning":"Native spectate status unavailable"}'
+  end
+  local tn = st.target_name
+  local tk = st.target_kind
+  return '{"enabled":' .. tostring(st.enabled and true or false) ..
+    ',"state":"' .. jstr(st.state or "off") .. '"' ..
+    ',"reason":"' .. jstr(st.reason or "") .. '"' ..
+    ',"target_name":' .. (type(tn) == "string" and ('"' .. jstr(tn) .. '"') or "null") ..
+    ',"target_kind":' .. (type(tk) == "string" and ('"' .. jstr(tk) .. '"') or "null") ..
+    ',"owned":' .. tostring(st.owned and true or false) ..
+    ',"attempts":' .. tostring(tonumber(st.attempts) or 0) ..
+    ',"pending_age_s":' .. string.format("%.1f", tonumber(st.pending_age_s) or 0) ..
+    ',"start_player_calls":' .. tostring(tonumber(st.start_player_calls) or 0) ..
+    ',"start_actor_calls":' .. tostring(tonumber(st.start_actor_calls) or 0) ..
+    ',"stop_calls":' .. tostring(tonumber(st.stop_calls) or 0) ..
+    ',"rpc_errors":' .. tostring(tonumber(st.rpc_errors) or 0) ..
+    ',"suppressed":' .. tostring(st.suppressed and true or false) ..
+    ',"stop_pending":' .. tostring(st.stop_pending and true or false) ..
+    ',"stop_attempts":' .. tostring(tonumber(st.stop_attempts) or 0) ..
+    ',"experimental":' .. tostring(st.experimental and true or false) ..
+    ',"warning":"' .. jstr(st.warning or "") .. '"}'
+end
 
 --- Best-effort ServerRemoveEvent acknowledgement, plain values only.
 local function remove_response_json()
@@ -365,6 +398,7 @@ local function state_json()
     tostring(tonumber((init and init.director_override_s) or 0) or 0)
   parts[#parts + 1] = '"hud_mode":"' .. jstr((init and init.hud_mode) or "full") .. '"'
   parts[#parts + 1] = '"overlay_visible":' .. tostring(overlay_visible)
+  parts[#parts + 1] = '"native_spectate":' .. native_spectate_state()
   local smoothing = (e and e.smoothing_mode) or (init and init.smoothing_mode) or "normal"
   if type(smoothing) ~= "string" or smoothing == "" then smoothing = "normal" end
   parts[#parts + 1] = '"smoothing":"' .. jstr(smoothing) .. '"'
@@ -484,6 +518,9 @@ local function dispatch(item)
     return "ERR " .. tostring(r)
   elseif cmd == "rehearsal" then
     core.rehearsal = (args == "on" or args == "true" or args == "1")
+    if core.rehearsal and NativeSpectate and type(NativeSpectate.release) == "function" then
+      pcall(function() NativeSpectate.release("rehearsal") end)
+    end
     e:log("REHEARSAL " .. (core.rehearsal and "on" or "off"))
     return core.rehearsal and "rehearsal on" or "rehearsal off"
   elseif cmd == "trigger" or cmd == "shot" or cmd == "cue" then return e:manual(args)
@@ -913,6 +950,33 @@ local function make_response(req)
         log("CMD hud " .. applied .. " -> " .. last_result)
         audit("command", cmd, last_result)
       end
+    elseif cmd == "native_spectate" then
+      -- EXPERIMENTAL opt-in native spectate. Token-gated (we are inside
+      -- /api/command after the auth gate) and audited like every write. No
+      -- rate effect is promised; the warning is mirrored into /api/state.
+      local mode = tostring(args or ""):lower()
+      if mode ~= "on" and mode ~= "off" and mode ~= "toggle" then
+        code, body = 400, '{"ok":false,"error":"invalid mode"}'
+        last_result = "ERR invalid native_spectate mode"
+        audit("command", cmd, last_result)
+      else
+        local init = get_init()
+        local ok, accepted, applied, st = false, false, nil, nil
+        if init and type(init.set_native_spectate) == "function" then
+          ok, accepted, applied, st = pcall(function() return init.set_native_spectate(mode) end)
+        end
+        if not ok or accepted ~= true or type(st) ~= "table" then
+          code, body = 400, '{"ok":false,"error":"native spectate unavailable"}'
+          last_result = "ERR native spectate unavailable"
+          audit("command", cmd, last_result)
+        else
+          last_result = "native_spectate:" .. tostring(applied)
+          code, body = 200, '{"ok":true,"status":"' .. jstr(last_result) ..
+            '","native_spectate_state":"' .. jstr(applied) .. '"}'
+          audit("command", cmd, last_result)
+        end
+      end
+      log("CMD " .. cmd .. " " .. args .. " -> " .. last_result)
     elseif cmd == "director" then
       -- Off | Shots | Full. init validates case-insensitively; anything else
       -- is rejected here so the operator can never leave a stale mode behind.
@@ -1078,6 +1142,10 @@ local function pump(conn)
 end
 
 function H.tick()
+  -- The existing game-thread loop also handles bounded late native callbacks.
+  if NativeSpectate and type(NativeSpectate.guard_tick) == "function" then
+    pcall(NativeSpectate.guard_tick)
+  end
   if not server then return false end
   for _ = 1, 8 do
     local skt = server:accept()

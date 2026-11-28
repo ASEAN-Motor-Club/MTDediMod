@@ -20,6 +20,12 @@ local LiveEvents = require("RaceCam/live_events")
 local okdir, DirectorLib = pcall(require, "RaceCam/director")
 local Director = (okdir and type(DirectorLib) == "table" and DirectorLib) or nil
 
+-- Opt-in native spectate adapter is optional: the rest of RaceCam keeps
+-- working when the file is not installed. It is OFF by default and never
+-- issues an RPC until the operator explicitly enables it while armed.
+local okns, NativeSpectateLib = pcall(require, "RaceCam/native_spectate")
+local NativeSpectate = (okns and type(NativeSpectateLib) == "table" and NativeSpectateLib) or nil
+
 local okj, JsonLib = pcall(require, "JsonParser")
 local Json = (okj and type(JsonLib) == "table" and JsonLib) or nil
 
@@ -38,6 +44,9 @@ local M = {
     director_override_s = 0,
     director = nil,          -- created lazily via Director.new()
     armed = false,           -- M.tick() also observes Core.running
+    -- Native Spectate is strictly opt-in and OFF by default. It is an
+    -- experimental adapter; no replication-rate effect is claimed.
+    native_spectate = NativeSpectate,
     -- Broadcast HUD visibility: "full" (default), "tags_only" (hides HUDWidget,
     -- keeps sibling NameTagWidgets visible), or "clean" (hides both).
     hud_mode = "full",
@@ -74,12 +83,33 @@ local function wire_engine(e)
         e.set_target_by_name = function(self, name, ...)
             local prev = self.target_name
             local ok, msg, extra = original(self, name, ...)
-            if ok and self.target_name ~= prev and type(self.reset_smoothing) == "function" then
-                pcall(function() self:reset_smoothing() end)
+            if ok and self.target_name ~= prev then
+                if type(self.reset_smoothing) == "function" then
+                    pcall(function() self:reset_smoothing() end)
+                end
+                -- Every named target cut (HTTP /api/target, Follow Leader,
+                -- Auto Director, panel buttons) goes through here. Notify the
+                -- native adapter so it releases its old owned session and
+                -- re-resolves the new racer exactly once.
+                if NativeSpectate and type(NativeSpectate.set_target) == "function" then
+                    pcall(function() NativeSpectate.set_target(self.target_name) end)
+                end
             end
             return ok, msg, extra
         end
         e._racecam_target_wired = true
+    end
+    if type(e.set_target_by_index) == "function" and not e._racecam_index_wired then
+        local original_index = e.set_target_by_index
+        e.set_target_by_index = function(self, idx, ...)
+            local prev = self.target_name
+            local result = table.pack(original_index(self, idx, ...))
+            if self.target_name ~= prev and NativeSpectate and type(NativeSpectate.set_target) == "function" then
+                pcall(function() NativeSpectate.set_target(self.target_name) end)
+            end
+            return table.unpack(result, 1, result.n)
+        end
+        e._racecam_index_wired = true
     end
     apply_smoothing_mode(e)
     if M.smoothing_cfg and type(e.set_smoothing_config) == "function" then
@@ -87,6 +117,9 @@ local function wire_engine(e)
     end
     return e
 end
+
+-- Test seam for the Lua harness; production never calls it directly.
+M._wire_engine = wire_engine
 
 --- Operator API used by the panel via POST /api/smoothing.
 function M.set_smoothing_config(cfg)
@@ -691,6 +724,11 @@ local director_tick = { last = -math.huge }
 function M.tick()
     automation_tick()
     local armed = (M.armed == true) or (Core and Core.running == true)
+    -- Native Spectate lives on this existing game-thread tick. It is cheap
+    -- while OFF (an immediate return) and throttled internally while ON.
+    if NativeSpectate and type(NativeSpectate.tick) == "function" then
+        pcall(function() NativeSpectate.tick(M.engine, Core, armed) end)
+    end
     local now = clock_s()
     if now - director_tick.last < 0.5 then return nil end
     director_tick.last = now
@@ -840,7 +878,44 @@ end
 
 --- Immediate camera release, callable from the admin overlay hotkey.
 function M.panic_stop()
+    -- Release an owned native session before Core.stop() restores the camera.
+    -- Core.stop() also releases (idempotent), so either path is safe.
+    if NativeSpectate and type(NativeSpectate.release) == "function" then
+        pcall(function() NativeSpectate.release("panic") end)
+    end
     return pcall(function() return Core.stop() end) == true
+end
+
+--- Token-gated operator switch used by POST /api/command.
+---@param args string "on" | "off" | "toggle"
+---@return boolean ok
+---@return string state_or_error
+---@return table? plain status
+function M.set_native_spectate(args)
+    if not NativeSpectate then return false, "native spectate unavailable", nil end
+    local mode = tostring(args or ""):lower()
+    if mode == "toggle" then
+        mode = NativeSpectate.status().enabled and "off" or "on"
+    end
+    if mode ~= "on" and mode ~= "off" then
+        return false, "invalid mode (on|off|toggle)", nil
+    end
+    local st = NativeSpectate.set_enabled(mode == "on", M.engine and M.engine.target_name or nil)
+    return true, st.state, st
+end
+
+--- Plain status snapshot for /api/state.
+---@return table
+function M.native_spectate_status()
+    if NativeSpectate and type(NativeSpectate.status) == "function" then
+        local ok, st = pcall(function() return NativeSpectate.status() end)
+        if ok and type(st) == "table" then return st end
+    end
+    return {
+        enabled = false, state = "off", reason = "module unavailable",
+        target_name = nil, owned = false, attempts = 0,
+        experimental = true, warning = "Native spectate unavailable",
+    }
 end
 
 --- Stop Follow Race Leader after the producer manually selects a driver.

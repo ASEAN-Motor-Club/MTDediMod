@@ -7,7 +7,8 @@
 --- server behaviour. The native RPC bodies were never reversed: camera,
 --- possession, cleanup and replication-rate effects are UNVERIFIED. A
 --- successful Lua pcall means only "the RPC call was accepted by UE4SS", not
---- that the server acted on it. See status()/warning and operator notes.
+--- that the server acted on it. We CANNOT guarantee the native game code will
+--- not move or possess the operator pawn — check this live. See status()/warning.
 ---
 --- Lifetime discipline (binding):
 ---  * Every UObject lookup, field read and RPC happens in the caller's existing
@@ -22,7 +23,9 @@
 ---
 --- Verified limits (offline/mocked only — NOT live-tested):
 ---  * RPC pcall acceptance != server confirmation. "Observed" is a best-effort
----    identity match on SpectatingTargetActor, not a replication-rate claim.
+---    identity match on SpectatingTargetActor, not a replication-rate claim;
+---    it is rechecked each tick and invalidated when the actor no longer
+---    matches (fail once, never a per-frame error stream).
 ---  * Actor-only fallback was REMOVED: seated_vehicle is a plain local function
 ---    in shot_engine.lua, not a public engine method. Only a freshly resolved
 ---    PlayerState is ever passed to ServerStartSpectatingPlayer. A distant
@@ -31,10 +34,18 @@
 ---    identical name cannot be distinguished from the old controller. We
 ---    mitigate by failing closed on identity/read errors and by never sending
 ---    a delayed stop to a changed controller identity.
----  * Native stop is asynchronous. A BOUNDED transition window treats a
----    lingering spectate actor that matches our just-released target as our
----    own in-flight stop (so rapid switches work); a different actor still
----    refuses activation as an unverifiable external session.
+---  * Native stop is asynchronous and may fail. Ownership is KEPT until a stop
+---    is actually accepted; a failed stop sets an explicit stop_pending failure
+---    with bounded retries (3 attempts total) and BLOCKS all new starts. The
+---    bounded camera guard is armed ONLY on a successfully requested stop and
+---    is bound to that controller's plain identity; it is cancelled when the
+---    controller is missing or replaced.
+---  * Single accepted-start policy: at most ONE accepted start RPC per session.
+---    A pending timeout retains ownership for OFF/Stop cleanup and fails; it
+---    never triggers a second start. Dispatch retries apply only to failures
+---    that happened BEFORE an RPC was accepted (no resolvable target / RPC
+---    error). "pending" means awaiting LOCAL native observation, never a
+---    server acknowledgement.
 
 local M = {}
 
@@ -45,14 +56,28 @@ local STATE = {
 M.STATE = STATE
 
 -- Bounded retry / timeout policy. No per-frame RPC spam: dispatch happens
--- only on explicit enable, target change or a throttled retry after failure.
+-- only on explicit enable, target change or a throttled retry after a PRE-RPC
+-- failure. Stop cleanup has its own bounded retry budget.
 local RETRY_INTERVAL_S = 1.0
-local MAX_ATTEMPTS = 3
+local MAX_ATTEMPTS = 3          -- used for BOTH dispatch and stop cleanup
 local PENDING_TIMEOUT_S = 5.0
 local POST_RELEASE_GUARD_S = 1.5
 local CALL_LOG_MAX = 32
 
-local clock_fn = os.clock
+-- Wall time, never CPU os.clock (which does not advance while the process is
+-- idle). LuaSocket is already a RaceCam dependency; fall back to os.time.
+local wall_clock
+do
+    local ok, sock = pcall(require, "socket")
+    if ok and type(sock) == "table" and type(sock.gettime) == "function" then
+        wall_clock = sock.gettime
+    elseif type(os.time) == "function" then
+        wall_clock = os.time
+    else
+        wall_clock = os.clock
+    end
+end
+local clock_fn = wall_clock
 
 local function clock()
     local ok, t = pcall(clock_fn)
@@ -77,7 +102,14 @@ local S = {
     next_attempt_at = 0,
     needs_dispatch = false,
     suppressed = false,       -- active session suppressed by rehearsal/disarm
-    guard_until = 0,
+    guard_until = 0,          -- bounded camera reclaim window (successful stop only)
+    guard_identity = nil,     -- plain controller identity the guard is bound to
+    stop_pending = false,     -- a native stop must still be delivered/verified
+    stop_attempts = 0,        -- bounded stop retry budget
+    stop_next_at = 0,
+    stop_identity = nil,      -- plain identity the stop must go to
+    stop_reason = nil,
+    stop_last_error = nil,
     transition_identity = nil,-- plain identity of the session we just released
     transition_until = 0,     -- bounded window for our own async native stop
     rpc = { start_ps = 0, start_actor = 0, stop = 0, errors = 0 },
@@ -185,16 +217,22 @@ local function preexisting_state(pc)
     return res == true
 end
 
---- Best-effort observation: identity of the freshly read SpectatingTargetActor
---- (UObject name OR its player name) must equal our requested target identity.
-local function observed_target_matches(pc, identity)
+--- Tri-state observation: true = actor matches our target, false = a clean
+--- read that does NOT match (stale/gone), nil = the READ FAILED. Callers fail
+--- closed on nil and invalidate once on false (no per-frame error spam).
+local function observed_state(pc, identity)
     if not identity then return false end
     local ok, res = pcall(function()
         local st = pc.SpectatingTargetActor
         if not st or (st.IsValid ~= nil and st:IsValid() == false) then return false end
         return actor_matches(st, identity)
     end)
-    return ok and res == true
+    if not ok then return nil end
+    return res == true
+end
+
+local function observed_target_matches(pc, identity)
+    return observed_state(pc, identity) == true
 end
 
 --- Fresh PlayerState lookup by name. The userdata is handed straight to the
@@ -212,6 +250,8 @@ local function find_player_state(e, name)
     return nil, nil
 end
 
+--- Retryable failure BEFORE an RPC was accepted. Once a start is accepted the
+--- session owns S.owner_key and never re-dispatches automatically.
 local function failure(reason, err)
     S.state = STATE.FAILED
     S.reason = reason
@@ -230,6 +270,16 @@ local function failure(reason, err)
 end
 
 local function dispatch_start(pc, e, now)
+    -- Cleanup gate: never start a new session while we still own (or owe a
+    -- stop for) an old one. This blocks re-arm after a failed stop and after a
+    -- pending timeout, until OFF/Stop cleanup actually succeeds.
+    if S.owner_key or S.stop_pending then
+        S.state = STATE.FAILED
+        S.reason = "native stop pending / ownership retained; new starts blocked until cleanup"
+        S.needs_dispatch = false
+        return
+    end
+
     local pre = preexisting_state(pc)
     if pre == nil then
         S.state = STATE.FAILED
@@ -263,7 +313,7 @@ local function dispatch_start(pc, e, now)
             S.target_kind = "player_state"
             S.target_identity = ident
             S.state = STATE.PENDING
-            S.reason = "start requested (Lua accepted; server unconfirmed)"
+            S.reason = "start requested (Lua accepted; awaiting local native observation)"
             S.pending_since = now
             S.attempts = S.attempts + 1
             S.last_error = nil
@@ -281,57 +331,143 @@ local function dispatch_start(pc, e, now)
     failure("no resolvable player state for target")
 end
 
+--- Attempt one bounded native stop on the owning controller. A failed RPC
+--- KEEPS ownership and records an explicit stop_pending failure; the camera
+--- guard is NOT armed unless the stop was actually requested successfully.
+---@param why string
+---@param now number
+---@return boolean sent
+local function stop_attempt(why, now)
+    if not S.owner_key or not S.stop_pending then return false end
+    if S.stop_attempts >= MAX_ATTEMPTS then
+        S.stop_next_at = 0
+        S.state = STATE.FAILED
+        S.reason = why .. "; native stop cleanup exhausted (new starts blocked; manual intervention required)"
+        S.needs_dispatch = false
+        return false
+    end
+    if now < (S.stop_next_at or 0) then return false end
+
+    local pc = get_pc()
+    local identity = pc and controller_identity(pc) or nil
+    local cannot = not pc or not identity or identity ~= S.owner_key
+    if not cannot and not is_callable(pc.ServerStopSpectatingPlayer) then cannot = true end
+    if cannot then
+        -- Never send a stop to a replacement/unknown controller. Keep the old
+        -- identity as owner so no new start can be sent; throttle the check.
+        S.stop_identity = S.owner_key
+        S.stop_next_at = now + RETRY_INTERVAL_S
+        S.state = STATE.FAILED
+        S.reason = (pc and identity and identity ~= S.owner_key)
+            and (why .. "; controller replaced; native stop not sent (new starts blocked)")
+            or (why .. "; controller unavailable; native stop not sent (new starts blocked)")
+        S.needs_dispatch = false
+        S.guard_until = 0
+        S.guard_identity = nil
+        return false
+    end
+
+    local ok, err = pcall(function() return pc:ServerStopSpectatingPlayer() end)
+    if ok then
+        S.rpc.stop = S.rpc.stop + 1
+        log_call("stop")
+        S.owner_key = nil
+        S.stop_pending = false
+        S.stop_attempts = 0
+        S.stop_next_at = 0
+        S.stop_identity = nil
+        S.stop_reason = nil
+        S.stop_last_error = nil
+        S.last_error = nil
+        S.reason = why .. "; native stop requested (server unconfirmed)"
+        S.needs_dispatch = false
+        S.state = S.enabled and STATE.IDLE or STATE.OFF
+        -- Remember what we just released so a rapid switch can tolerate the
+        -- asynchronous native stop (see dispatch_start's bounded transition).
+        if S.target_identity then
+            S.transition_identity = S.target_identity
+            S.transition_until = now + POST_RELEASE_GUARD_S
+        end
+        -- Guard only arms on a SUCCESSFUL stop, bound to THIS controller.
+        S.guard_until = now + POST_RELEASE_GUARD_S
+        S.guard_identity = identity
+        -- Stop cancels the frame loop, so no disarmed tick is guaranteed.
+        -- Also resume a target switch once deferred cleanup finally succeeds.
+        S.suppressed = S.enabled
+        return true
+    end
+
+    -- Stop RPC threw: keep ownership, surface the failure, bounded retry.
+    S.rpc.errors = S.rpc.errors + 1
+    S.stop_attempts = S.stop_attempts + 1
+    S.stop_identity = S.owner_key
+    S.stop_last_error = tostring(err)
+    S.last_error = S.stop_last_error
+    S.state = STATE.FAILED
+    S.needs_dispatch = false
+    S.guard_until = 0
+    S.guard_identity = nil
+    if S.stop_attempts >= MAX_ATTEMPTS then
+        S.stop_next_at = 0
+        S.reason = why .. "; native stop RPC failed " .. tostring(MAX_ATTEMPTS) ..
+            "x (cleanup exhausted; new starts blocked; manual intervention required)"
+    else
+        S.stop_next_at = now + RETRY_INTERVAL_S
+        S.reason = why .. "; native stop RPC failed (retry " ..
+            tostring(S.stop_attempts) .. "/" .. tostring(MAX_ATTEMPTS) ..
+            "; new starts blocked)"
+    end
+    return false
+end
+
+--- Bounded stop retry, called from both the enabled tick and H.tick's guard
+--- tick (which runs while disarmed/OFF). Never exceeds the retry budget.
+local function maybe_retry_stop(now)
+    if not S.stop_pending or not S.owner_key then return false end
+    if S.stop_attempts >= MAX_ATTEMPTS then return false end
+    if now < (S.stop_next_at or 0) then return false end
+    return stop_attempt("stop_retry", now)
+end
+
 --- Send a native stop ONLY for a session this module requested on this exact
---- controller identity. Idempotent: a second call sends nothing.
+--- controller identity. Idempotent on success: once ownership is cleared a
+--- second call sends nothing. A failed stop keeps ownership for bounded retry.
 ---@param reason string
 ---@return boolean sent
 function M.release(reason)
-    if S.owner_key == nil then return false end
+    if not S.owner_key then
+        S.stop_pending = false
+        return false
+    end
     local why = reason or "release"
-    local pc = get_pc()
-    local identity = pc and controller_identity(pc) or nil
-    local sent = false
-    if pc and identity and identity == S.owner_key and is_callable(pc.ServerStopSpectatingPlayer) then
-        local ok, err = pcall(function() return pc:ServerStopSpectatingPlayer() end)
-        if ok then
-            S.rpc.stop = S.rpc.stop + 1
-            log_call("stop")
-            sent = true
-            S.reason = why .. "; native stop requested (server unconfirmed)"
-        else
-            S.rpc.errors = S.rpc.errors + 1
-            S.reason = why .. "; native stop RPC error"
-            S.last_error = tostring(err)
-        end
-    else
-        -- Never send a stop to a replacement/unknown controller.
-        S.reason = why .. "; stop not sent (controller identity changed or unavailable)"
-    end
-    -- Remember what we just released so a rapid switch can tolerate the
-    -- asynchronous native stop (see dispatch_start's bounded transition).
-    if S.target_identity then
-        S.transition_identity = S.target_identity
-        S.transition_until = clock() + POST_RELEASE_GUARD_S
-    end
-    S.owner_key = nil
-    S.needs_dispatch = false
-    S.state = S.enabled and STATE.IDLE or STATE.OFF
-    S.guard_until = clock() + POST_RELEASE_GUARD_S
-    return sent
+    S.stop_pending = true
+    S.stop_reason = why
+    S.stop_next_at = 0             -- explicit release attempts now (budget still caps)
+    return stop_attempt(why, clock())
 end
 
 local function suppress(reason, newstate)
-    if S.owner_key then M.release(reason) end
-    S.state = newstate
-    S.reason = reason .. " (native spectate suppressed)"
+    local had_owner = S.owner_key ~= nil
+    local sent = true
+    if had_owner then sent = M.release(reason) end
     S.needs_dispatch = false
     S.suppressed = true
+    if had_owner and not sent then
+        -- Cleanup failed: keep FAILED and release's explicit error; do not
+        -- present a clean "suppressed" state while we still owe a stop.
+        return
+    end
+    S.state = newstate
+    S.reason = reason .. " (native spectate suppressed)"
 end
 
---- Requeue a suppressed session once the camera is ours again.
+--- Requeue a suppressed session once the camera is ours again. Never while
+--- ownership or a stop cleanup is outstanding (that would start a second
+--- native session on top of an unconfirmed one).
 local function requeue_after_suppression()
     S.suppressed = false
-    if S.target_name and not S.owner_key then
+    if S.owner_key or S.stop_pending then return end
+    if S.target_name then
         S.attempts = 0
         S.last_error = nil
         S.needs_dispatch = true
@@ -349,34 +485,57 @@ end
 function M.tick(e, core, armed)
     local now = clock()
     if not S.enabled then
-        if S.state ~= STATE.OFF then S.state = STATE.OFF S.reason = "disabled" end
+        if S.state ~= STATE.OFF and not S.stop_pending then
+            S.state = STATE.OFF
+            S.reason = "disabled"
+        end
+        maybe_retry_stop(now)       -- OFF still drains a failed stop, bounded
         S.suppressed = false
         return
     end
 
+    maybe_retry_stop(now)           -- bounded cleanup while enabled too
+
     local pc = get_pc()
     if not pc then
-        if S.owner_key then S.owner_key = nil end   -- controller gone: no RPC possible
+        -- Keep ownership: we cannot stop a controller we cannot see, and no
+        -- new start may be sent until the old session is cleaned up.
+        S.stop_pending = S.owner_key ~= nil or S.stop_pending
         S.state = STATE.FAILED
-        S.reason = "controller unavailable"
+        S.reason = "controller unavailable (native stop not sent; new starts blocked)"
         S.needs_dispatch = false
+        S.guard_until = 0
+        S.guard_identity = nil
+        S.suppressed = false
         return
     end
     local identity = controller_identity(pc)
     if not identity then
-        if S.owner_key then S.owner_key = nil end
+        S.stop_pending = S.owner_key ~= nil or S.stop_pending
         S.state = STATE.FAILED
-        S.reason = "controller identity unavailable (refused)"
+        S.reason = "controller identity unavailable (refused; new starts blocked)"
         S.needs_dispatch = false
+        S.guard_until = 0
+        S.guard_identity = nil
+        S.suppressed = false
         return
     end
     if S.owner_key and S.owner_key ~= identity then
-        -- Replacement controller: do NOT send a delayed stop here.
-        S.owner_key = nil
+        -- Replacement controller: do NOT send a delayed stop and do NOT arm
+        -- the camera guard on the new controller. Keep the old owner so no
+        -- new start goes out on this identity either.
+        S.stop_pending = true
         S.state = STATE.FAILED
-        S.reason = "controller replaced; native stop not sent (re-arm required)"
+        S.reason = "controller replaced; native stop not sent (new starts blocked)"
         S.needs_dispatch = false
-        S.guard_until = now + POST_RELEASE_GUARD_S
+        S.guard_until = 0
+        S.guard_identity = nil
+        S.suppressed = false
+        return
+    end
+    if S.stop_pending then
+        S.state = STATE.FAILED
+        S.needs_dispatch = false
         return
     end
 
@@ -410,21 +569,37 @@ function M.tick(e, core, armed)
     end
 
     if S.state == STATE.PENDING then
-        if observed_target_matches(pc, S.target_identity) then
+        local obs = observed_state(pc, S.target_identity)
+        if obs == true then
             S.state = STATE.OBSERVED
             S.reason = "native target observed (best-effort; not a rate guarantee)"
         elseif now - S.pending_since > PENDING_TIMEOUT_S then
+            -- Single accepted-start timeout: ownership is retained ONLY so
+            -- OFF/Stop can clean up the accepted native session. No repeat
+            -- start is ever issued for this session after a timeout.
             S.state = STATE.FAILED
-            S.reason = "unconfirmed: no native acknowledgement observed (timeout)"
+            S.reason = "unconfirmed: no local native observation before timeout (ownership retained for OFF/Stop cleanup; no repeat start)"
+            S.needs_dispatch = false
+        end
+    elseif S.state == STATE.OBSERVED and S.owner_key then
+        -- Previously observed sessions are rechecked: a stale actor that no
+        -- longer matches our target invalidates the state once (no spam).
+        local obs = observed_state(pc, S.target_identity)
+        if obs == false then
+            S.state = STATE.FAILED
+            S.reason = "native target no longer observed (stale session; ownership retained for OFF/Stop cleanup)"
+            S.needs_dispatch = false
+        elseif obs == nil then
+            S.state = STATE.FAILED
+            S.reason = "native target read failed (fail closed; ownership retained for cleanup)"
             S.needs_dispatch = false
         end
     end
 end
 
 --- Explicit enable / disable. Enabling alone never issues an RPC; the armed
---- tick does. Disabling always releases only our own owned session.
---- Re-enabling with the SAME name, or enabling after a target was notified
---- while OFF, ALWAYS (re)queues a dispatch — this is the lifecycle fix.
+--- tick does. Disabling always releases only our own owned session and never
+--- overwrites an explicit stop failure with a clean "disabled" reason.
 ---@param on boolean
 ---@param target_name string?
 ---@return table status (plain)
@@ -442,8 +617,9 @@ function M.set_enabled(on, target_name)
             S.next_attempt_at = 0
             S.state = STATE.REQUESTED
             S.reason = "enabled (experimental; native effects unverified)"
-        elseif S.target_name and not S.owner_key then
+        elseif S.target_name and not S.owner_key and not S.stop_pending then
             -- Same-name OFF->ON, or target set while OFF then enabled: queue.
+            -- A core.stop()/panic release (enabled=true) reaches this branch.
             S.attempts = 0
             S.last_error = nil
             S.needs_dispatch = true
@@ -457,12 +633,19 @@ function M.set_enabled(on, target_name)
         S.enabled = true
         S.suppressed = false
     else
+        local had_owner = S.owner_key ~= nil
         S.enabled = false
         S.suppressed = false
-        M.release("disabled")
-        S.state = STATE.OFF
-        S.reason = "disabled"
+        local sent = M.release("disabled")
         S.needs_dispatch = false
+        if had_owner and not sent then
+            -- Keep failed state + release's explicit stop error. Do NOT
+            -- silently overwrite the stop error with "disabled".
+            S.state = STATE.FAILED
+        else
+            S.state = STATE.OFF
+            S.reason = "disabled"
+        end
     end
     return M.status()
 end
@@ -475,8 +658,15 @@ end
 function M.set_target(name)
     if type(name) ~= "string" or name == "" then name = nil end
     if name == S.target_name then
-        if S.enabled and not S.owner_key and S.target_name then
+        -- Re-arm only after a genuine OFF/idle/clean-failure state and only
+        -- inside the retry budget. Repeated same-target notifications from a
+        -- per-tick director must NOT reset exhaustion or spam new starts.
+        local now = clock()
+        if S.enabled and not S.owner_key and not S.stop_pending
+            and S.attempts < MAX_ATTEMPTS and now >= (S.next_attempt_at or 0)
+            and (S.state == STATE.OFF or S.state == STATE.IDLE) then
             S.attempts = 0
+            S.last_error = nil
             S.needs_dispatch = true
             S.next_attempt_at = 0
             S.state = STATE.REQUESTED
@@ -495,14 +685,24 @@ function M.set_target(name)
     return true, S.reason
 end
 
---- Bounded, best-effort camera guard after releasing an owned session. Runs
+--- Bounded, best-effort camera guard after a SUCCESSFUL native stop. Runs
 --- from http.lua's existing 100 ms game-thread tick, only while disarmed and
---- only for POST_RELEASE_GUARD_S. It never writes the camera while armed:
---- Core.apply_pose remains the single cinematic camera writer.
+--- only for POST_RELEASE_GUARD_S, and only on the controller identity the
+--- stop went to. It never writes the camera while armed: Core.apply_pose
+--- remains the single cinematic camera writer.
 ---@return boolean reclaimed
 function M.guard_tick()
     local now = clock()
+    maybe_retry_stop(now)       -- bounded stop retry also runs while OFF/disarmed
     if not S.guard_until or now >= S.guard_until then return false end
+    local pc = get_pc()
+    local identity = pc and controller_identity(pc) or nil
+    if not pc or not identity or identity ~= S.guard_identity then
+        -- Missing/replaced controller: cancel the guard, never write a new one.
+        S.guard_until = 0
+        S.guard_identity = nil
+        return false
+    end
     local core = _G.RACECAM_CORE
     if not core or core.running == true then return false end
     if type(core.reclaim_view) ~= "function" then return false end
@@ -511,7 +711,7 @@ function M.guard_tick()
 end
 
 local WARNING = "EXPERIMENTAL: native spectate effects are unverified; no guaranteed " ..
-    "replication rate; camera/possession/cleanup must be checked live."
+    "replication rate; the native game may still move or possess the pawn — check live."
 
 --- Plain status for /api/state and the operator panel. No UObject escapes.
 ---@return table
@@ -527,6 +727,8 @@ function M.status()
         owned = S.owner_key ~= nil,
         attempts = S.attempts or 0,
         suppressed = S.suppressed and true or false,
+        stop_pending = S.stop_pending and true or false,
+        stop_attempts = S.stop_attempts or 0,
         pending_age_s = age,
         start_player_calls = S.rpc.start_ps,
         start_actor_calls = S.rpc.start_actor,
@@ -546,7 +748,9 @@ M._reset = function()
     S.target_name = nil S.target_kind = nil S.target_identity = nil
     S.owner_key = nil S.attempts = 0 S.last_error = nil
     S.pending_since = 0 S.next_attempt_at = 0 S.needs_dispatch = false
-    S.suppressed = false S.guard_until = 0
+    S.suppressed = false S.guard_until = 0 S.guard_identity = nil
+    S.stop_pending = false S.stop_attempts = 0 S.stop_next_at = 0
+    S.stop_identity = nil S.stop_reason = nil S.stop_last_error = nil
     S.transition_identity = nil S.transition_until = 0 S.calls = {}
     S.rpc.start_ps, S.rpc.start_actor, S.rpc.stop, S.rpc.errors = 0, 0, 0, 0
 end

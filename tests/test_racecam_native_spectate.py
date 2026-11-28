@@ -249,6 +249,13 @@ spectators = nil
 NS.tick(engine, { running = true }, true)
 check(NS.status().state == "failed" and NS.status().reason:find("timeout", 1, true),
       "unconfirmed pending session must fail on timeout")
+check(NS.status().owned == true, "pending timeout must retain ownership for OFF/Stop cleanup")
+check(NS.status().reason:find("ownership retained", 1, true) ~= nil,
+      "single accepted-start timeout policy must be documented in status")
+check(start_calls == 1, "pending timeout must not issue a second start")
+T = 7.0
+NS.tick(engine, { running = true }, true)
+check(start_calls == 1, "no automatic repeat start after an accepted-start timeout")
 
 -- 10. RPC error -> bounded retry; no dispatch before the retry interval.
 NS = reset()
@@ -265,14 +272,40 @@ pc_a.ServerStartSpectatingPlayer = start_ok
 NS.tick(engine, { running = true }, true)
 check(start_calls == 1 and NS.status().state == "pending", "retry must dispatch")
 
--- 11. Stop RPC error is counted and ownership is still cleared.
+-- 11. Stop RPC failure keeps ownership, records an explicit stop_pending
+--     failure and retries only inside the bounded budget (no spam). A failed
+--     stop must never be silently overwritten by set_enabled(false).
 NS = reset()
 NS.set_enabled(true, "Alice")
 NS.tick(engine, { running = true }, true)
 pc_a.ServerStopSpectatingPlayer = function() error("stop boom") end
 NS.set_enabled(false)
 check(NS.status().stop_calls == 0 and NS.status().rpc_errors == 1, "stop error counted")
-check(NS.status().owned == false, "owner cleared even when the stop RPC fails")
+check(NS.status().owned == true and NS.status().stop_pending == true,
+      "failed stop must keep ownership + stop_pending")
+check(NS.status().state == "failed" and NS.status().reason:find("stop RPC failed", 1, true),
+      "stop failure must be explicit, not overwritten by 'disabled'")
+check(NS._state.stop_attempts == 1, "first stop attempt recorded")
+-- The disabled tick still drains a failed stop, but only after the interval.
+T = 0.5
+NS.tick(engine, { running = true }, true)
+check(NS._state.stop_attempts == 1, "no stop retry before the retry interval")
+T = 1.0
+NS.tick(engine, { running = true }, true)
+check(NS._state.stop_attempts == 2 and NS.status().rpc_errors == 2,
+      "bounded stop retry after the interval")
+T = 2.0
+NS.tick(engine, { running = true }, true)
+check(NS._state.stop_attempts == 3 and NS.status().state == "failed",
+      "third stop attempt exhausts the retry budget")
+T = 3.0
+NS.tick(engine, { running = true }, true)
+check(NS._state.stop_attempts == 3 and NS.status().rpc_errors == 3,
+      "exhausted stop cleanup must not retry forever")
+check(NS.status().owned == true, "exhausted cleanup still blocks new starts via retained ownership")
+NS.set_enabled(true, "Alice")
+NS.tick(engine, { running = true }, true)
+check(start_calls == 1, "no new start while a failed stop is outstanding")
 
 -- 12. Controller replacement: never send a delayed stop to the new controller.
 NS = reset()
@@ -281,8 +314,8 @@ NS.tick(engine, { running = true }, true)       -- owned on pc_a
 current_pc = pc_b
 NS.tick(engine, { running = true }, true)
 check(stop_calls == 0, "replacement controller must not receive our stop")
-check(NS.status().owned == false and NS.status().reason:find("replaced", 1, true),
-      "replacement controller reason")
+check(NS.status().owned == true and NS.status().reason:find("replaced", 1, true),
+      "replacement controller keeps ownership, sends no stop and blocks new starts")
 
 -- 13. Missing / invalid controller: fail closed with no RPC.
 NS = reset()
@@ -358,6 +391,93 @@ for i = 1, 6 do
 end
 check(NS.status().attempts <= 3, "dispatch attempts must be bounded")
 check(NS._state.needs_dispatch == false, "exhausted retries must stop dispatching")
+for _ = 1, 3 do NS.set_target("Alice") end
+NS.tick(engine, { running = true }, true)
+check(NS.status().attempts == 3 and NS._state.needs_dispatch == false,
+      "repeated same-target notifications must not reset exhaustion")
+
+-- 19. Stale OBSERVED is rechecked and invalidated once (no per-frame spam).
+NS = reset()
+NS.set_enabled(true, "Alice")
+NS.tick(engine, { running = true }, true)
+spectators = "Alice"
+NS.tick(engine, { running = true }, true)
+check(NS.status().state == "observed", "session observed before the native target changed")
+spectators = "Bob"                          -- native target is no longer ours
+NS.tick(engine, { running = true }, true)
+check(NS.status().state == "failed" and NS.status().reason:find("no longer observed", 1, true),
+      "stale observation must be invalidated")
+check(start_calls == 1, "stale observation must not trigger a new start")
+local stale_reason = NS.status().reason
+NS.tick(engine, { running = true }, true)
+check(NS.status().reason == stale_reason, "stale observation must not churn reason each tick")
+
+-- 20. core.stop()/panic style DIRECT release while enabled keeps the rearm
+--     path alive, but never restarts while disarmed or rehearsing.
+NS = reset()
+NS.set_enabled(true, "Alice")
+NS.tick(engine, { running = true }, true)    -- start #1
+spectators = "Alice"
+NS.release("core_stop")                     -- direct release, no suppressed flag
+check(NS.status().state == "idle" and NS.status().owned == false,
+      "direct release while enabled must clear ownership")
+NS.tick(engine, { running = false }, false)  -- disarmed: no restart
+check(start_calls == 1, "must not restart while disarmed after release")
+NS.tick(engine, { running = true, rehearsal = true }, true)
+check(start_calls == 1, "must not restart during rehearsal after release")
+NS.set_enabled(true, "Alice")               -- rearm same selected target
+check(NS.status().state == "requested", "same-target rearm after direct release must queue")
+NS.tick(engine, { running = true }, true)
+check(start_calls == 2, "rearm after core.stop-style release must restart the new armed session")
+
+-- Actual Stop cancels the frame loop: re-arm need not pass through an
+-- intermediate disarmed tick or send an explicit set_enabled notification.
+NS = reset()
+NS.set_enabled(true, "Alice")
+NS.tick(engine, { running = true }, true)
+NS.release("core_stop")
+NS.tick(engine, { running = true }, true)
+check(start_calls == 2, "direct Stop -> Arm without target notification must restart")
+
+-- A successful deferred stop must resume the target switch it blocked.
+NS = reset()
+NS.set_enabled(true, "Alice")
+NS.tick(engine, { running = true }, true)
+pc_a.ServerStopSpectatingPlayer = function() error("transient stop") end
+NS.set_target("Bob")
+NS.tick(engine, { running = true }, true)
+check(start_calls == 1 and NS.status().stop_pending, "switch blocked on failed stop")
+pc_a.ServerStopSpectatingPlayer = function() stop_calls = stop_calls + 1 end
+T = 1.1
+NS.guard_tick()
+NS.tick(engine, { running = true }, true)
+check(start_calls == 2 and NS.status().target_name == "Bob", "successful stop retry resumes selected target")
+
+-- Repeated unchanged director notifications must not reset PRE-RPC attempts.
+NS = reset()
+pc_a.ServerStartSpectatingPlayer = function() error("transient start") end
+NS.set_enabled(true, "Alice")
+for i = 1, 8 do
+  T = i * 1.1
+  NS.set_target("Alice")
+  NS.tick(engine, { running = true }, true)
+end
+check(NS.status().attempts == 3 and NS.status().rpc_errors == 3,
+      "same target between retries must not reset attempt budget")
+
+-- 21. Camera guard is bound to the stop's controller identity and cancelled
+--     on replacement (never writes the new controller's camera).
+NS = reset()
+NS.set_enabled(true, "Alice")
+NS.tick(engine, { running = true }, true)
+NS.set_enabled(false)                       -- successful stop arms guard on pc_a
+local reclaims = 0
+_G.RACECAM_CORE = { running = false,
+  reclaim_view = function() reclaims = reclaims + 1 return true end }
+current_pc = pc_b
+check(NS.guard_tick() == false and reclaims == 0,
+      "guard must not reclaim on a replacement controller")
+check(NS._state.guard_until == 0, "replacement must cancel the guard window")
 
 print("NATIVE_SPECTATE_OK")
 '''
@@ -413,6 +533,8 @@ class NativeSpectateTests(unittest.TestCase):
             "ServerStartSpectatingPlayer", "ServerStopSpectatingPlayer",
             "preexisting_state", "observed_target_matches", "actor_matches",
             "suppress", "requeue_after_suppression", "transition_until",
+            "stop_pending", "stop_attempt", "maybe_retry_stop",
+            "guard_identity", "observed_state",
         ):
             with self.subTest(needle=needle):
                 self.assertIn(needle, src, f"native_spectate.lua missing {needle}")

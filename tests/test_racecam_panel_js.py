@@ -2223,6 +2223,10 @@ class NativeSpectatePanelTests(unittest.TestCase):
                         "Experimental", "unverified", "unproven"):
             with self.subTest(snippet=snippet):
                 self.assertIn(snippet, self.lua)
+        # Polling is the LOCAL adapter state, never a server acknowledgement.
+        self.assertIn("awaiting local native observation", self.lua)
+        self.assertNotIn("awaiting server confirmation", self.lua)
+        self.assertIn("lastCmdFailed", self.js)
         # The panel must not promise a proven rate or a provably unchanged pawn.
         self.assertNotIn("full-rate", self.lua)
         self.assertNotIn("full rate", self.lua)
@@ -2260,7 +2264,7 @@ class NativeSpectatePanelTests(unittest.TestCase):
 
     def test_poll_renders_pending_observed_failed_and_xss_safe_status(self):
         requested = self._state(enabled=False, state="requested",
-            reason="awaiting server", target_name="Driver X", owned=False,
+            reason="awaiting local observation", target_name="Driver X", owned=False,
             attempts=1, experimental=True, warning="Experimental: rate unverified")
         observed = self._state(enabled=True, state="observed", reason="",
             target_name="Driver X", owned=True, attempts=1,
@@ -2290,7 +2294,7 @@ class NativeSpectatePanelTests(unittest.TestCase):
             html:document.getElementById('ns_status').innerHTML}));
         """, extra=extra))
         self.assertIn("PENDING", result["req"]["status"])
-        self.assertIn("awaiting server", result["req"]["status"])
+        self.assertIn("awaiting local observation", result["req"]["status"])
         self.assertFalse(result["req"]["state"]["enabled"])
         self.assertEqual(result["req"]["label"], "Native Spectate: OFF")
 
@@ -2306,6 +2310,49 @@ class NativeSpectatePanelTests(unittest.TestCase):
         self.assertIn("<img src=x onerror=alert(1)>", result["xss"]["status"])
         self.assertEqual(result["html"], "",
                          "status must be textContent only, never innerHTML")
+
+    def test_command_failure_clears_pending_instead_of_claiming_success(self):
+        # cmd() swallows fetch/network errors; the toggle must not stay in a
+        # misleading PENDING state when the POST never reached the server.
+        result = parse_result(run_node(self.js, r"""
+          const realFetch = globalThis.fetch;
+          let cmdAttempts = 0;
+          globalThis.fetch = async (url, opts) => {
+            if (url === '/api/command') { cmdAttempts++; throw new Error('offline'); }
+            return realFetch(url, opts);
+          };
+          (new Function(PANEL_JS))();
+          await sleep(20);
+          const p = globalThis.racecamPanel;
+          await p.toggleNativeSpectate();
+          console.log(JSON.stringify({st:p.getNativeSpectateState(),
+            status:document.getElementById('ns_status').textContent,
+            posts:cmdAttempts}));
+        """))
+        self.assertFalse(result["st"]["pending"], "network error must clear PENDING")
+        self.assertIsNone(result["st"]["desired"], "network error must clear desired direction")
+        self.assertIn("COMMAND ERROR", result["status"])
+        self.assertEqual(result["posts"], 1)
+
+    def test_http_and_application_errors_clear_pending(self):
+        result = parse_result(run_node(self.js, r"""
+          const realFetch=globalThis.fetch;
+          let response={ok:false,status:401,json:async()=>({error:'unauthorized'})};
+          globalThis.fetch=async(url,opts)=>url==='/api/command'?response:realFetch(url,opts);
+          (new Function(PANEL_JS))();
+          await sleep(20);
+          const p=globalThis.racecamPanel;
+          await p.toggleNativeSpectate();
+          const http={st:p.getNativeSpectateState(),text:document.getElementById('ns_status').textContent};
+          response={ok:true,status:200,json:async()=>({ok:false,error:'unavailable'})};
+          await p.toggleNativeSpectate();
+          console.log(JSON.stringify({http:http,application:{st:p.getNativeSpectateState(),
+            text:document.getElementById('ns_status').textContent}}));
+        """))
+        for kind in ("http", "application"):
+            self.assertFalse(result[kind]["st"]["pending"])
+            self.assertIsNone(result[kind]["st"]["desired"])
+            self.assertIn("COMMAND ERROR", result[kind]["text"])
 
     def test_unavailable_when_server_reports_no_status(self):
         result = parse_result(run_node(self.js, r"""

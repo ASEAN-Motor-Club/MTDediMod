@@ -44,12 +44,41 @@ function Core.apply_pose(pos, rot, fov)
   if cc and fov then safe(function() cc:SetFieldOfView(fov) end, "fov") end
 end
 
+--- Bounded post-release camera reclaim for the opt-in native spectate path.
+--- This is NOT a second cinematic camera writer: apply_pose() above remains the
+--- only writer while armed. This runs only from native_spectate.guard_tick()
+--- after a native stop, while disarmed, and re-resolves the local pawn fresh
+--- (never a cached UObject restore target).
+function Core.reclaim_view()
+  if Core.rehearsal then return false end
+  local ok, did = pcall(function()
+    local pc = nil
+    if type(FindFirstOf) == "function" then pc = FindFirstOf("MotorTownPlayerController") end
+    if not pc and type(GetMyPlayerController) == "function" then pc = GetMyPlayerController() end
+    if not pc or (pc.IsValid ~= nil and pc:IsValid() == false) then return false end
+    local pawn = pc.K2_GetPawn and pc:K2_GetPawn() or nil
+    if not pawn or (pawn.IsValid ~= nil and pawn:IsValid() == false) then return false end
+    if pc.GetViewTarget and pc:GetViewTarget() ~= pawn then
+      pc:SetViewTargetWithBlend(pawn, 0, 0, 0, false)
+    end
+    return true
+  end)
+  return ok and did == true
+end
+
 function Core.stop()
+  -- Release an owned native spectate session BEFORE restoring the camera.
+  -- The module only sends a stop for a session it requested on this controller
+  -- identity, so unrelated preexisting spectating is never touched.
+  local ns = _G.RACECAM_NATIVE_SPECTATE
+  if ns and type(ns.release) == "function" then
+    safe(function() ns.release("core_stop") end, "native_spectate_release")
+  end
   Core.running = false
   Core.gen = (Core.gen or 0) + 1
-  if Core.pc and Core.pawn then
-    safe(function() Core.pc:SetViewTargetWithBlend(Core.pawn, 0, 0, 0, false) end, "restore")
-  end
+  -- Respawn or native spectate may have changed possession since acquire().
+  -- Never dereference the cached restore pawn/controller here.
+  Core.reclaim_view()
   Core.mode = nil
   log("stopped frame=" .. tostring(Core.n or 0))
 end

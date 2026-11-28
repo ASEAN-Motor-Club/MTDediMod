@@ -524,12 +524,16 @@ async function copyObsUrl(){
 /* ---- Native Spectate (experimental, opt-in, default OFF) ----
    Thin operator surface over the token-gated /api/command route. The command
    response is only a REQUEST acknowledgement: the server's native_spectate
-   object from /api/state is authoritative. Rate effect and an unchanged local
-   pawn are NOT proven — this panel never claims either. */
+   object from /api/state is authoritative. Polling reads the LOCAL adapter's
+   state machine — it is NOT actual server acknowledgement of a native effect.
+   Rate effect and an unchanged local pawn are NOT proven — this panel never
+   claims either. */
 let nsEnabled=false, nsState='off', nsReason='', nsTarget=null, nsOwned=false,
-    nsAttempts=0, nsWarning='', nsSeen=false, nsPending=false, nsDesired=null;
+    nsAttempts=0, nsWarning='', nsSeen=false, nsPending=false, nsDesired=null,
+    nsError='';
 function statusTextNativeSpectate(){
-  if(nsPending)return 'PENDING — request sent; awaiting server confirmation';
+  if(nsError)return 'COMMAND ERROR — '+nsError+'; check connection and retry';
+  if(nsPending)return 'PENDING — request sent; awaiting local native observation';
   if(!nsSeen)return 'Unavailable — native spectate status not reported by server';
   const state=String(nsState||'off');
   let head='OFF';
@@ -553,21 +557,28 @@ function renderNativeSpectate(){
   b.title='Experimental — native spectate effects are unverified';
   // textContent only: server-supplied reason/warning/target are never HTML.
   s.textContent=statusTextNativeSpectate();
-  s.className='muted'+(String(nsState)==='failed'?' rc-ns-fail':'');
+  s.className='muted'+((String(nsState)==='failed'||nsError)?' rc-ns-fail':'');
 }
 async function toggleNativeSpectate(){
   // Toggle against the desired direction so rapid clicks before confirmation
   // do not both send 'on'. OFF is always the default/safe state.
   const arg=nsDesired?(nsDesired==='on'?'off':'on'):(nsEnabled?'off':'on');
-  nsDesired=arg;nsPending=true;
+  nsDesired=arg;nsPending=true;nsError='';
   const j=await cmd('native_spectate',arg);
-  // A 200 response is a request, NOT proof of enable. Never set nsEnabled
-  // here; /api/state confirms the authoritative state on the next poll.
-  if(j&&j.native_spectate_state==='requested')nsState='requested';
+  // cmd() swallows HTTP/network errors (returns no response). Never stay
+  // misleadingly PENDING in that case: surface the failure and allow a retry.
+  if(lastCmdFailed||!j){
+    nsPending=false;nsDesired=null;
+    nsError='command failed (network or server error)';
+  }else if(j&&j.native_spectate_state==='requested'){
+    // 200 is only a request ack; /api/state confirms the authoritative state.
+    nsState='requested';
+  }
   renderNativeSpectate();
   return j;
 }
 function syncNativeSpectate(ns){
+  nsError='';
   if(!ns||typeof ns!=='object'){
     nsSeen=false;nsEnabled=false;nsState='off';nsReason='';nsTarget=null;
     nsOwned=false;nsAttempts=0;nsWarning='';nsPending=false;nsDesired=null;
@@ -742,14 +753,17 @@ function banner(){
   else if(windowTargetLost){b.className='degraded';b.textContent='TARGET LOST — followed player not found; holding last camera pose.';if(deg){deg.className='alert deg on';deg.textContent=b.textContent}}
   else if(rehearsal){b.className='rehearsal';b.textContent='REHEARSAL — camera and OBS record commands are suppressed';if(reh){reh.className='alert reh on';reh.textContent=b.textContent}}
 }
+let lastCmdFailed=false;
 async function cmd(c,a){
+  lastCmdFailed=false;
   try{
     let r=await fetch('/api/command',{method:'POST',headers:Object.assign({'content-type':'application/json'},hdr()),body:JSON.stringify({cmd:c,args:a||''})});
     let j=await r.json();
+    if(r.ok===false||(j&&j.ok===false)||(j&&j.error))throw new Error((j&&(j.error||j.status))||('HTTP '+r.status));
     $('out').textContent=JSON.stringify(j)+'\n'+$('out').textContent;
     toast((j&&j.status)?j.status:(c+' ok'));
     return j;
-  }catch(e){$('out').textContent='ERR '+e+'\n'+$('out').textContent;toast('ERR '+e)}
+  }catch(e){lastCmdFailed=true;$('out').textContent='ERR '+e+'\n'+$('out').textContent;toast('ERR '+e)}
 }
 let cueList=[];
 function trigger(id){if(!id)return;shotHist.push(id);if(shotHist.length>50)shotHist.shift();cmd('trigger',id)}
@@ -2033,7 +2047,7 @@ window.racecamPanel={cmd:cmd,trigger:trigger,enqueue:enqueue,undo:undo,toggleReh
   syncNativeSpectate:syncNativeSpectate,statusTextNativeSpectate:statusTextNativeSpectate,
   getNativeSpectateState:()=>({enabled:nsEnabled,state:nsState,reason:nsReason,
     target_name:nsTarget,owned:nsOwned,attempts:nsAttempts,warning:nsWarning,
-    seen:nsSeen,pending:nsPending,desired:nsDesired}),
+    seen:nsSeen,pending:nsPending,desired:nsDesired,error:nsError}),
   getRosterNames:()=>rosterNames.slice(),getRosterSig:()=>lastRosterSig,
   renderShotDeck:renderShotDeck,renderCues:renderCues,stageShot:stageShot,takeShot:takeShot,
   toggleMode:toggleMode,toggleFollow:toggleFollow,toggleRec:toggleRec,isTakeMode:isTakeMode,
