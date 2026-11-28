@@ -575,10 +575,46 @@ RegisterHook(
     if not playerController:IsValid() then
       return
     end
-    EnqueueWebhookEvent("ServerAcceptDelivery", {
+
+    local deliveryId = DeliveryId:get()
+    local data = {
       PlayerId = GetPlayerUniqueId(playerController),
-      DeliveryId = DeliveryId:get(),
-    })
+      DeliveryId = deliveryId,
+    }
+
+    -- RegisterHook is a pre-hook, so the accepted delivery should still be in
+    -- the delivery system's Deliveries array here. Look it up defensively and
+    -- add its route context, but keep the original two-field payload if the
+    -- lookup or any field read fails: a webhook callback must never throw, and
+    -- a miss is normal (the delivery may already be gone), so no log spam.
+    local ok, route = pcall(function()
+      local ds = GetDeliverySystem()
+      if not ds:IsValid() then
+        return nil
+      end
+      for i = 1, #ds.Deliveries do
+        local delivery = ds.Deliveries[i]
+        if delivery and delivery.ID == deliveryId then
+          return {
+            CargoKey = delivery.CargoKey:ToString(),
+            SenderPoint = GuidToString(delivery.SenderPoint.DeliveryPointGuid),
+            ReceiverPoint = GuidToString(delivery.ReceiverPoint.DeliveryPointGuid),
+          }
+        end
+      end
+      return nil
+    end)
+    -- Merge only a complete set of string fields; a partial/failed extraction
+    -- leaves the original two-field payload untouched.
+    if ok and route and type(route.CargoKey) == "string"
+        and type(route.SenderPoint) == "string"
+        and type(route.ReceiverPoint) == "string" then
+      data.CargoKey = route.CargoKey
+      data.SenderPoint = route.SenderPoint
+      data.ReceiverPoint = route.ReceiverPoint
+    end
+
+    EnqueueWebhookEvent("ServerAcceptDelivery", data)
   end
 )
 

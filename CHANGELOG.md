@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
+### [server/v0.44.2] - 2026-11-28
+
+#### Added
+- `ServerAcceptDelivery` webhook events now carry the accepted delivery's `CargoKey`, `SenderPoint` and `ReceiverPoint`, so the backend can attribute the haul to a DeliveryJob at accept time.
+
 ### [server/v0.44.1] - 2026-11-28
 
 #### Changed
