@@ -193,6 +193,10 @@ hr{border:0;border-top:1px solid var(--line);margin:8px 0}
           <button id="sm_reset" class="mini" onclick="resetSmoothingTune()">Reset</button>
         </div>
       </div>
+      <div class="pin-row" title="Experimental: native spectate rate / pawn effects are unverified; opt-in, default OFF">
+        <button id="ns_toggle" class="sm-btn" onclick="toggleNativeSpectate()">Native Spectate: OFF</button>
+        <span id="ns_status" class="muted">Experimental — unverified replication rate; pawn effects unproven</span>
+      </div>
       <div class="select-row"><select id="sid"></select><button class="mini" onclick="trigger(sid.value)">Fire selected</button></div>
     </div>
     <div class="card" id="pad_card">
@@ -515,6 +519,72 @@ async function copyObsUrl(){
     toast('Copied OBS URL '+url);
     return url;
   }catch(e){toast('Copy failed — '+url);return url}
+}
+
+/* ---- Native Spectate (experimental, opt-in, default OFF) ----
+   Thin operator surface over the token-gated /api/command route. The command
+   response is only a REQUEST acknowledgement: the server's native_spectate
+   object from /api/state is authoritative. Rate effect and an unchanged local
+   pawn are NOT proven — this panel never claims either. */
+let nsEnabled=false, nsState='off', nsReason='', nsTarget=null, nsOwned=false,
+    nsAttempts=0, nsWarning='', nsSeen=false, nsPending=false, nsDesired=null;
+function statusTextNativeSpectate(){
+  if(nsPending)return 'PENDING — request sent; awaiting server confirmation';
+  if(!nsSeen)return 'Unavailable — native spectate status not reported by server';
+  const state=String(nsState||'off');
+  let head='OFF';
+  if(state==='failed')head='FAILED';
+  else if(state==='pending'||state==='requested')head='PENDING';
+  else if(state==='observed')head='OBSERVED';
+  else if(state==='idle')head='IDLE';
+  let t=head;
+  const reason=String(nsReason||'');
+  if(reason)t+=' — '+reason;
+  if(state==='observed'&&nsTarget)t+=' · '+nsTarget;
+  const warn=String(nsWarning||'');
+  if(warn)t+=' · '+warn;
+  return t;
+}
+function renderNativeSpectate(){
+  const b=$('ns_toggle'),s=$('ns_status');
+  if(!b||!s)return;
+  b.textContent=nsEnabled?'Native Spectate: ON':'Native Spectate: OFF';
+  b.className='sm-btn'+(nsEnabled?' on':'');
+  b.title='Experimental — native spectate effects are unverified';
+  // textContent only: server-supplied reason/warning/target are never HTML.
+  s.textContent=statusTextNativeSpectate();
+  s.className='muted'+(String(nsState)==='failed'?' rc-ns-fail':'');
+}
+async function toggleNativeSpectate(){
+  // Toggle against the desired direction so rapid clicks before confirmation
+  // do not both send 'on'. OFF is always the default/safe state.
+  const arg=nsDesired?(nsDesired==='on'?'off':'on'):(nsEnabled?'off':'on');
+  nsDesired=arg;nsPending=true;
+  const j=await cmd('native_spectate',arg);
+  // A 200 response is a request, NOT proof of enable. Never set nsEnabled
+  // here; /api/state confirms the authoritative state on the next poll.
+  if(j&&j.native_spectate_state==='requested')nsState='requested';
+  renderNativeSpectate();
+  return j;
+}
+function syncNativeSpectate(ns){
+  if(!ns||typeof ns!=='object'){
+    nsSeen=false;nsEnabled=false;nsState='off';nsReason='';nsTarget=null;
+    nsOwned=false;nsAttempts=0;nsWarning='';nsPending=false;nsDesired=null;
+    renderNativeSpectate();return false;
+  }
+  nsSeen=true;
+  nsEnabled=!!ns.enabled;
+  nsState=String(ns.state||'off');
+  nsReason=String(ns.reason||'');
+  nsTarget=(ns.target_name==null||ns.target_name==='')?null:String(ns.target_name);
+  nsOwned=!!ns.owned;
+  nsAttempts=Number(ns.attempts)||0;
+  nsWarning=String(ns.warning||'');
+  if(nsState==='observed'||nsState==='failed'||nsState==='idle'||nsState==='off'){
+    nsPending=false;nsDesired=null;
+  }
+  renderNativeSpectate();return true;
 }
 
 /* ---- Broadcast Desk v2: tally, camera pads, preview→take, focus keys ----
@@ -857,6 +927,9 @@ async function poll(){
     const hMode=HUD_MODES.indexOf(s.hud_mode)>=0?s.hud_mode:'full';
     hudMode=hMode;highlightHud(hMode);
     if(s.overlay_visible!=null){overlayVisible=!!s.overlay_visible;renderOverlayToggle()}
+    // Native Spectate is authoritative only from /api/state; never from the
+    // command response. An absent object renders the "unavailable" status.
+    syncNativeSpectate(s.native_spectate);
     if(s.rehearsal!=null&&s.rehearsal!==rehearsal){rehearsal=!!s.rehearsal;$('rehb').textContent=rehearsal?'ON':'OFF'}
     banner();
     const cur=s.current||s.active_shot||'none';
@@ -1956,6 +2029,11 @@ window.racecamPanel={cmd:cmd,trigger:trigger,enqueue:enqueue,undo:undo,toggleReh
   setDirector:setDirector,highlightDirector:highlightDirector,renderDirBadge:renderDirBadge,
   getDirectorMode:()=>directorMode,
   getDirectorState:()=>({mode:directorMode,reason:directorReason,override_s:directorOverrideS}),
+  toggleNativeSpectate:toggleNativeSpectate,renderNativeSpectate:renderNativeSpectate,
+  syncNativeSpectate:syncNativeSpectate,statusTextNativeSpectate:statusTextNativeSpectate,
+  getNativeSpectateState:()=>({enabled:nsEnabled,state:nsState,reason:nsReason,
+    target_name:nsTarget,owned:nsOwned,attempts:nsAttempts,warning:nsWarning,
+    seen:nsSeen,pending:nsPending,desired:nsDesired}),
   getRosterNames:()=>rosterNames.slice(),getRosterSig:()=>lastRosterSig,
   renderShotDeck:renderShotDeck,renderCues:renderCues,stageShot:stageShot,takeShot:takeShot,
   toggleMode:toggleMode,toggleFollow:toggleFollow,toggleRec:toggleRec,isTakeMode:isTakeMode,

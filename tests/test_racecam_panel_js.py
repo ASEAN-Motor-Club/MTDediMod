@@ -69,6 +69,8 @@ VALID_IDS = {
     "ev_ctrl_select", "ev_ctrl_state", "ev_ctrl_owner",
     "ev_btn_lobby", "ev_btn_ready", "ev_btn_start", "ev_btn_finish",
     "ev_btn_join", "ev_btn_leave", "ev_btn_close", "ev_auto_cam",
+    # Native Spectate (experimental, opt-in)
+    "ns_toggle", "ns_status",
 }
 
 
@@ -141,6 +143,15 @@ globalThis.fetch = async (url, opts) => {
     try { sent = JSON.parse((opts && opts.body) || '{}'); } catch(e) {}
     j = Object.assign({ok:true, event_guid:sent.event_guid || ''},
                       globalThis.__eventResponse || {});
+  }
+  else if (url === '/api/command') {
+    let sent = {};
+    try { sent = JSON.parse((opts && opts.body) || '{}'); } catch(e) {}
+    // HTTP 200 for native_spectate is a REQUEST ack, not proof of enable.
+    if (sent.cmd === 'native_spectate') j = Object.assign({ok:true,
+        status:'native_spectate:' + String(sent.args || ''),
+        native_spectate_state:'requested'}, globalThis.__nsCommandResponse || {});
+    // All other commands keep the original empty-object stub.
   }
   return {json: async () => j,
           text: async () => (typeof j === 'string' ? j : JSON.stringify(j))};
@@ -2178,6 +2189,145 @@ class EventControlTests(unittest.TestCase):
         self.assertEqual(result["pendingKindC"], "close")
         self.assertIn("Server rejected", result["rejToast"])
         self.assertIsNone(result["clearedC"], "rejected close must clear pending")
+
+
+class NativeSpectatePanelTests(unittest.TestCase):
+    """Experimental native-spectate toggle: opt-in OFF, token-gated command,
+    authoritative /api/state polling, and XSS-safe textContent status."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.lua = PANEL.read_text(encoding="utf-8")
+        js_match = re.search(r"<script>([\s\S]*?)</script>", cls.lua, re.S)
+        assert js_match, "no <script> block in panel_ui.lua"
+        cls.js = js_match.group(1)
+        m = re.search(r'id="ns_toggle"[^>]*onclick="([^"]+)"', cls.lua)
+        assert m, "missing onclick handler for ns_toggle"
+        cls.click_handler = m.group(1)
+
+    @staticmethod
+    def _state(**ns):
+        base = {"degraded": False, "target_lost": False, "shots": [],
+                "targets": [], "rehearsal": False, "running": False}
+        if ns:
+            base["native_spectate"] = ns
+        return base
+
+    def test_markup_and_wiring(self):
+        self.assertEqual(self.click_handler, "toggleNativeSpectate()")
+        for snippet in ('id="ns_toggle"', 'id="ns_status"', "toggleNativeSpectate()",
+                        "syncNativeSpectate(s.native_spectate)",
+                        "cmd('native_spectate',arg)",
+                        "s.textContent=statusTextNativeSpectate()",
+                        "nsEnabled=false", "nsSeen=false", "nsPending=false",
+                        "Experimental", "unverified", "unproven"):
+            with self.subTest(snippet=snippet):
+                self.assertIn(snippet, self.lua)
+        # The panel must not promise a proven rate or a provably unchanged pawn.
+        self.assertNotIn("full-rate", self.lua)
+        self.assertNotIn("full rate", self.lua)
+
+    def test_click_posts_authenticated_request_without_claiming_enable(self):
+        extra = ("globalThis.localStorage.setItem('rc_tok','TESTTOKEN');\n"
+                 "(new Function(PANEL_JS))();\n"
+                 "const CLICK = " + json.dumps(self.click_handler) + ";\n")
+        result = parse_result(run_node(self.js, r"""
+          await sleep(20);
+          const p = globalThis.racecamPanel;
+          const before = p.getNativeSpectateState().enabled;
+          (new Function('toggleNativeSpectate', CLICK))(p.toggleNativeSpectate);
+          await sleep(20);
+          const posts = fetchLog.filter(x => x.url === '/api/command')
+            .map(x => ({body:JSON.parse(x.opts.body),
+                        header:x.opts.headers && x.opts.headers['x-racecam-token'],
+                        method:x.opts.method}));
+          const st = p.getNativeSpectateState();
+          console.log(JSON.stringify({before:before, posts:posts,
+            afterEnabled:st.enabled, pending:st.pending, desired:st.desired,
+            status:document.getElementById('ns_status').textContent,
+            label:document.getElementById('ns_toggle').textContent}));
+        """, extra=extra))
+        self.assertFalse(result["before"], "default must be OFF")
+        self.assertEqual(result["posts"], [
+            {"body": {"cmd": "native_spectate", "args": "on"},
+             "header": "TESTTOKEN", "method": "POST"}])
+        self.assertFalse(result["afterEnabled"],
+                         "HTTP 200 request ack must not be read as enable success")
+        self.assertTrue(result["pending"])
+        self.assertEqual(result["desired"], "on")
+        self.assertIn("PENDING", result["status"])
+        self.assertEqual(result["label"], "Native Spectate: OFF")
+
+    def test_poll_renders_pending_observed_failed_and_xss_safe_status(self):
+        requested = self._state(enabled=False, state="requested",
+            reason="awaiting server", target_name="Driver X", owned=False,
+            attempts=1, experimental=True, warning="Experimental: rate unverified")
+        observed = self._state(enabled=True, state="observed", reason="",
+            target_name="Driver X", owned=True, attempts=1,
+            experimental=True, warning="")
+        failed = self._state(enabled=False, state="failed", reason="no owner",
+            target_name=None, owned=False, attempts=3,
+            experimental=True, warning="effects unverified")
+        xss = self._state(enabled=False, state="failed",
+            reason="<img src=x onerror=alert(1)>", target_name=None,
+            owned=False, attempts=4, experimental=True, warning="")
+        extra = ("globalThis.__stateOverride = " + json.dumps(requested) + ";\n"
+                 "(new Function(PANEL_JS))();\n"
+                 "const OBSERVED = " + json.dumps(observed) + ";\n"
+                 "const FAILED = " + json.dumps(failed) + ";\n"
+                 "const XSS = " + json.dumps(xss) + ";\n")
+        result = parse_result(run_node(self.js, r"""
+          await sleep(30);
+          const p = globalThis.racecamPanel;
+          const read = () => ({status:document.getElementById('ns_status').textContent,
+            label:document.getElementById('ns_toggle').textContent,
+            state:p.getNativeSpectateState()});
+          const req = read();
+          globalThis.__stateOverride = OBSERVED; await p.poll(); const obs = read();
+          globalThis.__stateOverride = FAILED; await p.poll(); const fail = read();
+          globalThis.__stateOverride = XSS; await p.poll(); const xssr = read();
+          console.log(JSON.stringify({req:req, obs:obs, fail:fail, xss:xssr,
+            html:document.getElementById('ns_status').innerHTML}));
+        """, extra=extra))
+        self.assertIn("PENDING", result["req"]["status"])
+        self.assertIn("awaiting server", result["req"]["status"])
+        self.assertFalse(result["req"]["state"]["enabled"])
+        self.assertEqual(result["req"]["label"], "Native Spectate: OFF")
+
+        self.assertIn("OBSERVED", result["obs"]["status"])
+        self.assertIn("Driver X", result["obs"]["status"])
+        self.assertTrue(result["obs"]["state"]["enabled"])
+        self.assertEqual(result["obs"]["label"], "Native Spectate: ON")
+
+        self.assertIn("FAILED", result["fail"]["status"])
+        self.assertIn("no owner", result["fail"]["status"])
+        self.assertEqual(result["fail"]["label"], "Native Spectate: OFF")
+
+        self.assertIn("<img src=x onerror=alert(1)>", result["xss"]["status"])
+        self.assertEqual(result["html"], "",
+                         "status must be textContent only, never innerHTML")
+
+    def test_unavailable_when_server_reports_no_status(self):
+        result = parse_result(run_node(self.js, r"""
+          (new Function(PANEL_JS))();
+          await sleep(30);
+          const p = globalThis.racecamPanel;
+          const boot = document.getElementById('ns_status').textContent;
+          const applied = p.syncNativeSpectate({enabled:true, state:'observed',
+            reason:'', target_name:'Driver X'});
+          const onLabel = document.getElementById('ns_toggle').textContent;
+          const cleared = p.syncNativeSpectate(null);
+          console.log(JSON.stringify({boot:boot, applied:applied, onLabel:onLabel,
+            cleared:cleared, unavail:document.getElementById('ns_status').textContent,
+            st:p.getNativeSpectateState()}));
+        """))
+        self.assertIn("Unavailable", result["boot"])
+        self.assertTrue(result["applied"])
+        self.assertEqual(result["onLabel"], "Native Spectate: ON")
+        self.assertFalse(result["cleared"])
+        self.assertIn("Unavailable", result["unavail"])
+        self.assertFalse(result["st"]["seen"])
+        self.assertFalse(result["st"]["enabled"])
 
 
 if __name__ == "__main__":
