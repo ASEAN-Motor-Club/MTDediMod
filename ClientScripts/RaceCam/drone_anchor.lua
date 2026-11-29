@@ -87,6 +87,7 @@ local function new_state()
     stabilized_name = nil,
     stabilized_t = -math.huge,
     restabilized = false,
+    had_live_drone = false,
     target = nil,         -- plain { X, Y, Z }
     cur = nil,            -- plain { X, Y, Z }
     spawn_calls = 0,
@@ -127,9 +128,19 @@ local function stabilize_drone(d)
   end)
 end
 
---- No-op placeholder: RaceCam's HUD clean mode handles hiding HUD widgets
---- safely; scanning FindAllOf("W_DroneHUD_C") mid-spawn triggers UE4SS AVs.
-local function hide_drone_hud()
+--- Hide DroneHUD safely via O(1) direct HUD property (zero FindAllOf / zero CDO).
+local function hide_drone_hud(pc)
+  if not is_valid(pc) then return end
+  pcall(function()
+    local hud = is_callable(pc.GetHUD) and pc:GetHUD() or nil
+    if not is_valid(hud) then return end
+    local ig = hud.InGameHUDWidget
+    if not is_valid(ig) then return end
+    local dh = ig.DroneHUD
+    if is_valid(dh) and is_callable(dh.SetRenderOpacity) then
+      dh:SetRenderOpacity(0.0)
+    end
+  end)
 end
 
 --- Update desired camera position (called from Core.apply_pose at 60 Hz).
@@ -168,6 +179,7 @@ function M.release(reason)
   S.stabilized_name = nil
   S.stabilized_t = -math.huge
   S.restabilized = false
+  S.had_live_drone = false
   if reason == "panic" then
     S.enabled = false
     S.paused_until_arm = false
@@ -236,6 +248,14 @@ function M.tick(core, armed)
 
   if not has_drone then
     S.cur = nil
+    -- If a previously-live anchor drone expired (e.g. 5-min battery), reset
+    -- spawn attempts so we seamlessly spawn a fresh anchor drone.
+    if S.had_live_drone then
+      S.had_live_drone = false
+      S.spawn_attempts = 0
+      S.stabilized_name = nil
+      S.restabilized = false
+    end
     if S.spawn_attempts >= MAX_SPAWN_ATTEMPTS then
       S.state = "failed"
       S.reason = "drone did not spawn (stand in open sky and retry)"
@@ -290,16 +310,17 @@ function M.tick(core, armed)
       end)
     end
   end
+  S.had_live_drone = true
   if S.stabilized_name ~= drone_id then
     stabilize_drone(d)
-    hide_drone_hud()
+    hide_drone_hud(pc)
     pin_appropriate_view()
     S.stabilized_name = drone_id
     S.stabilized_t = now
     S.restabilized = false
   elseif not S.restabilized and (now - S.stabilized_t >= RESTABILIZE_DELAY_S) then
     stabilize_drone(d)
-    hide_drone_hud()
+    hide_drone_hud(pc)
     pin_appropriate_view()
     S.restabilized = true
   end
@@ -342,6 +363,13 @@ function M.tick(core, armed)
         AngVel   = { X = 0.0, Y = 0.0, Z = 0.0 },
         HotData  = { ThrustRatio = 0.0, RateAccel100 = { X = 0.0, Y = 0.0, Z = 0.0 } },
       }
+      -- Move BOTH the local client drone (K2_TeleportTo — no FHitResult out-param)
+      -- AND the server drone (ServerSetDroneMovement). AMTDrone is client-authoritative
+      -- for its local position; if left behind at the pawn, its unloaded cell latches
+      -- Drone->bWaitForWorldPartition = true ("LOADING ..." permanently).
+      if is_callable(d.K2_TeleportTo) then
+        pcall(function() d:K2_TeleportTo(mv.Location, { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }) end)
+      end
       if is_callable(pc.ServerSetDroneMovement) then
         local ok_m = pcall(function() pc:ServerSetDroneMovement(d, mv) end)
         if ok_m then
