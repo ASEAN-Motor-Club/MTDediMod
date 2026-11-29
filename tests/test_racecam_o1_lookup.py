@@ -300,6 +300,64 @@ assert_zero_scans("list_targets cache expiry")
 print("LIST_TARGETS_TTL_CACHE_OK")
 ''', "LIST_TARGETS_TTL_CACHE_OK", "ttl_cache")
 
+    def test_list_targets_strict_uworld_proxy_is_live(self) -> None:
+        self._run(r'''
+local Presets = require("RaceCam/presets")
+local Engine = require("RaceCam/shot_engine")
+
+-- UE4SS-like strict UWorld proxy: indexing IsActorBeingDestroyed (an AActor
+-- member that UWorld does not have) RAISES, exactly like the live client.
+-- All other properties are served through __index without any GUObjectArray
+-- scan. The probe counter proves the throwing path was really exercised.
+local destroy_probe_errors, gs_reads = 0, 0
+local real_array = {
+  mk_ps("Alice", alice),
+  mk_ps("Bob", bob),
+  mk_ps("Remote", nil),
+}
+local game_state_proxy = setmetatable(
+  { IsValid = function() return true end },
+  { __index = function(_, key)
+      if key == "PlayerArray" then gs_reads = gs_reads + 1; return real_array end
+      if key == "IsActorBeingDestroyed" then
+        destroy_probe_errors = destroy_probe_errors + 1
+        error("GameState has no property IsActorBeingDestroyed", 0)
+      end
+      return nil
+    end })
+local world_fields = {
+  IsValid = function() return true end,
+  GameState = game_state_proxy,
+}
+local uworld = setmetatable({}, {
+  __index = function(_, key)
+    if key == "IsActorBeingDestroyed" then
+      destroy_probe_errors = destroy_probe_errors + 1
+      error("attempt to index UWorld.IsActorBeingDestroyed (not an AActor)", 0)
+    end
+    return world_fields[key]
+  end,
+})
+GetCachedWorld = function() return uworld end
+-- Disable the second O(1) seam: the roster can only come from this UWorld,
+-- so a regression in is_live(world) cannot be masked by GetMyPlayerController.
+GetMyPlayerController = function() return nil end
+
+local Core = { apply_pose = function() end, rehearsal = true }
+local e = Engine.new(Core, Presets, { shots = {} }, nil)
+reset_scans()
+local roster = e:list_targets(false)
+assert(type(roster) == "table" and #roster > 0,
+  "live UWorld must yield a non-empty roster, got " .. tostring(#roster))
+assert(table.concat(roster, ",") == "Alice,Bob,Remote",
+  "unexpected roster: " .. table.concat(roster, ","))
+assert(gs_reads == 1, "expected one PlayerArray read, got " .. tostring(gs_reads))
+assert(destroy_probe_errors >= 1,
+  "strict UWorld proxy must have thrown on IsActorBeingDestroyed")
+assert_zero_scans("list_targets(false) with strict UWorld")
+print("LIST_TARGETS_STRICT_UWORLD_OK")
+''', "LIST_TARGETS_STRICT_UWORLD_OK", "strict_uworld")
+
     def test_list_targets_no_slow_scan_without_game_state(self) -> None:
         self._run(r'''
 local Presets = require("RaceCam/presets")

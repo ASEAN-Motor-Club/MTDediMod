@@ -314,18 +314,26 @@ end
 
 local function is_live(o)
   if not o then return false end
-  local ok, live = pcall(function()
+  -- IsValid is universal (AActor AND non-actor UObjects such as UWorld).
+  -- Keep it in its own pcall so a failure cannot be confused with the
+  -- actor-only IsActorBeingDestroyed probe below.
+  local ok, valid = pcall(function()
     if is_callable(o.IsValid) then
-      if o:IsValid() == false then return false end
+      return o:IsValid() ~= false
     elseif o.IsValid ~= nil then
-      if o.IsValid == false then return false end
-    end
-    if is_callable(o.IsActorBeingDestroyed) and o:IsActorBeingDestroyed() == true then
-      return false
+      return o.IsValid ~= false
     end
     return true
   end)
-  return ok and live == true
+  if not ok or valid ~= true then return false end
+  -- Only AActor has IsActorBeingDestroyed. In UE4SS, indexing a member that
+  -- does not exist on the UObject's generated class RAISES; that must not
+  -- invalidate an otherwise-live UWorld/GameState (it would empty the roster).
+  local ok_d, destroying = pcall(function()
+    return is_callable(o.IsActorBeingDestroyed) and o:IsActorBeingDestroyed() == true
+  end)
+  if ok_d and destroying == true then return false end
+  return true
 end
 
 local function has_actor_pose(o)
