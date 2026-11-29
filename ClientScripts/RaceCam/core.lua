@@ -69,14 +69,21 @@ function Core.apply_pose(pos, rot, fov)
   local cam, pc = Core.cam, Core.pc
   safe(function() cam:K2_SetActorLocation({ X = pos[1], Y = pos[2], Z = pos[3] }, false, {}, false) end, "loc")
   safe(function() cam:K2_SetActorRotation(rot, false) end, "rot")
-  safe(function()
-    if not pc.GetViewTarget or pc:GetViewTarget() ~= cam then
-      pc:SetViewTargetWithBlend(cam, 0, 0, 0, false)
-    end
-  end, "view")
+  local da = _G.RACECAM_DRONE_ANCHOR
+  local hold_view = false
+  if da and type(da.should_hold_view) == "function" then
+    local ok_h, h = pcall(function() return da.should_hold_view() end)
+    if ok_h and h == true then hold_view = true end
+  end
+  if not hold_view then
+    safe(function()
+      if not pc.GetViewTarget or pc:GetViewTarget() ~= cam then
+        pc:SetViewTargetWithBlend(cam, 0, 0, 0, false)
+      end
+    end, "view")
+  end
   local cc = cam.CameraComponent
   if cc and fov then safe(function() cc:SetFieldOfView(fov) end, "fov") end
-  local da = _G.RACECAM_DRONE_ANCHOR
   if da and type(da.update_target) == "function" then
     safe(function() da.update_target(pos) end, "drone_anchor_target")
   end
@@ -161,21 +168,21 @@ function Core.start(mode, resume)
   Core.mode, Core.last_mode = mode, mode
   Core.n = 0
   Core.running = true
-  if not resume then
-    if mode.init then safe(function() mode.init(Core) end, "init") end
-    local ok = safe(function() mode.apply(Core) end, "apply")
-    if not ok then Core.stop() return "APPLYERR" end
-  end
+  local ready = true
   if not Core.rehearsal then
-    local ready = true
     local da = _G.RACECAM_DRONE_ANCHOR
     if da and type(da.on_arm) == "function" then
       local ok_da, res = pcall(function() return da.on_arm(Core) end)
       if ok_da and res == false then ready = false end
     end
-    if ready then
-      safe(function() Core.pc:SetViewTargetWithBlend(Core.cam, 0, 0, 0, false) end, "pin")
-    end
+  end
+  if not resume then
+    if mode.init then safe(function() mode.init(Core) end, "init") end
+    local ok = safe(function() mode.apply(Core) end, "apply")
+    if not ok then Core.stop() return "APPLYERR" end
+  end
+  if not Core.rehearsal and ready then
+    safe(function() Core.pc:SetViewTargetWithBlend(Core.cam, 0, 0, 0, false) end, "pin")
   end
   log("start " .. tostring(os.date()) .. " resume=" .. tostring(resume and true or false) .. " mode=" .. tostring(mode.name))
   LoopInGameThreadAfterFrames(1, function()

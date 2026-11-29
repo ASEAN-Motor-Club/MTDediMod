@@ -293,6 +293,18 @@ function M.on_arm(core)
   return true
 end
 
+--- Returns true while Arm just fired ServerSpawnDrone and we are holding
+--- ViewTarget on the loaded pawn for <= ARM_WAIT_TIMEOUT_S so World Partition
+--- does not unload the pawn's cell before the drone replicates.
+function M.should_hold_view()
+  if not S.enabled or S.arm_wait_t <= -1e30 then return false end
+  if (clock_s() - S.arm_wait_t) >= ARM_WAIT_TIMEOUT_S then
+    S.arm_wait_t = -math.huge
+    return false
+  end
+  return true
+end
+
 --- Enable or disable Drone Anchor mode. OFF by default.
 function M.set_enabled(enabled)
   local want = (enabled == true)
