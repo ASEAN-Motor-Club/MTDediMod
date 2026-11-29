@@ -162,7 +162,15 @@ function Core.start(mode, resume)
     if not ok then Core.stop() return "APPLYERR" end
   end
   if not Core.rehearsal then
-    safe(function() Core.pc:SetViewTargetWithBlend(Core.cam, 0, 0, 0, false) end, "pin")
+    local ready = true
+    local da = _G.RACECAM_DRONE_ANCHOR
+    if da and type(da.on_arm) == "function" then
+      local ok_da, res = pcall(function() return da.on_arm(Core) end)
+      if ok_da and res == false then ready = false end
+    end
+    if ready then
+      safe(function() Core.pc:SetViewTargetWithBlend(Core.cam, 0, 0, 0, false) end, "pin")
+    end
   end
   log("start " .. tostring(os.date()) .. " resume=" .. tostring(resume and true or false) .. " mode=" .. tostring(mode.name))
   LoopInGameThreadAfterFrames(1, function()

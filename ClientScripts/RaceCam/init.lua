@@ -25,6 +25,7 @@ local Director = (okdir and type(DirectorLib) == "table" and DirectorLib) or nil
 -- issues an RPC until the operator explicitly enables it while armed.
 local okns, NativeSpectateLib = pcall(require, "RaceCam/native_spectate")
 local NativeSpectate = (okns and type(NativeSpectateLib) == "table" and NativeSpectateLib) or nil
+if NativeSpectate then _G.RACECAM_NATIVE_SPECTATE = NativeSpectate end
 
 -- Opt-in client-only MTDrone ViewTarget Anchor (OFF by default). Moves server
 -- relevancy and World Partition streaming with the active RaceCam pose while

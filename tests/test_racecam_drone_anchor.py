@@ -169,18 +169,20 @@ class TestRaceCamDroneAnchor(unittest.TestCase):
     def test_default_off_and_normal_player_drone_untouched(self) -> None:
         code = BASE_PRELUDE.replace("__REPO_ROOT__", str(REPO)) + r'''
 local st = DA.status()
-assert(st.enabled == false and st.state == "off", "must default OFF")
-DA.tick(fake_core, true)
-assert(#spawns == 0 and hook_count == 0, "OFF must not spawn or register hooks")
+assert(st.enabled == false and st.state == "off", "must default OFF while disarmed")
+DA.tick(fake_core, false)
+assert(#spawns == 0 and hook_count == 0, "disarmed must not spawn or register hooks")
 
--- Enabling lazily registers ClientSpawnDroneResponse (NEVER NotifyOnNewObject).
-DA.set_enabled(true)
+-- Auto-activates on Arm (no manual toggle button needed), lazily hooks ClientSpawnDroneResponse.
+local ready = DA.on_arm(fake_core)
+assert(ready == false, "on_arm must return false while waiting for newly-spawned drone")
+assert(#spawns == 1, "on_arm must spawn drone immediately while ViewTarget is on loaded pawn")
 assert(hook_count == 1 and hook_path == "/Script/MotorTown.MotorTownPlayerController:ClientSpawnDroneResponse", "must hook ClientSpawnDroneResponse lazily")
-DA.set_enabled(false)
--- Once OFF again, a normal player drone spawning via ClientSpawnDroneResponse must be untouched.
+DA.release("core_stop")
+-- Once disarmed/released, a normal player drone spawning via ClientSpawnDroneResponse must be untouched.
 local normal_d = make_drone(0, 0, 0)
 hook_cb({ get = function() return fake_pc end }, { get = function() return normal_d end })
-assert(normal_d.DroneSetting.MaxDistance == 0 and normal_d.DroneSetting.FlightTimeSeconds == 0, "normal player drone must be untouched when OFF")
+assert(normal_d.DroneSetting.MaxDistance == 0 and normal_d.DroneSetting.FlightTimeSeconds == 0, "normal player drone must be untouched when disarmed")
 print("OK_DEFAULT_OFF")
 '''
         self.assertIn("OK_DEFAULT_OFF", _run_lua(code))
@@ -233,7 +235,7 @@ assert(#moves == 3, "deadband must skip tiny move")
 fake_core.rehearsal = true
 DA.tick(fake_core, true)
 assert(#destroys == 1 and fake_pc.Drone == nil, "rehearsal must destroy owned drone")
-assert(DA.status().owned == false and DA.status().state == "idle")
+assert(DA.status().owned == false and DA.status().state == "off")
 print("OK_LIFECYCLE")
 '''
         self.assertIn("OK_LIFECYCLE", _run_lua(code))

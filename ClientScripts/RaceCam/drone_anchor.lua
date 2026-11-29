@@ -29,6 +29,7 @@ local HOP_INTERVAL_S = 0.04   -- ~25 Hz while stepping toward camera
 local MAX_HOP_CM = 9000.0     -- 90 m (server cap is 100 m per RPC)
 local DEADBAND_CM = 500.0     -- 5 m (avoid RPC spam when stationary)
 local RESTABILIZE_DELAY_S = 0.25
+local ARM_WAIT_TIMEOUT_S = 1.5
 local DRONE_KEY = "Sparrow1"
 local DRONE_ITEM_KEY = "None"
 local SPAWN_RESP_HOOK = "/Script/MotorTown.MotorTownPlayerController:ClientSpawnDroneResponse"
@@ -89,6 +90,7 @@ local function new_state()
     stabilized_t = -math.huge,
     restabilized = false,
     had_live_drone = false,
+    arm_wait_t = -math.huge,
     target = nil,         -- plain { X, Y, Z }
     cur = nil,            -- plain { X, Y, Z }
     spawn_calls = 0,
@@ -175,6 +177,9 @@ local function ensure_spawn_response_hook()
       S.stabilized_t = clock_s()
       S.restabilized = false
       S.had_live_drone = true
+      S.arm_wait_t = -math.huge
+      S.state = "active"
+      S.reason = "tracking"
     end)
   end)
   if ok then
@@ -219,22 +224,73 @@ function M.release(reason)
   S.stabilized_t = -math.huge
   S.restabilized = false
   S.had_live_drone = false
-  if reason == "panic" then
-    S.enabled = false
-    S.paused_until_arm = false
-  elseif reason == "core_stop" then
-    -- Stay enabled so the next Arm automatically resumes Drone Anchor,
-    -- but pause pre-arm respawning while disarmed so Stop leaves no drone.
-    S.paused_until_arm = true
-  end
-  if S.enabled then
-    S.state = "idle"
-    S.reason = tostring(reason or "waiting for arm")
-  else
-    S.state = "off"
-    S.reason = tostring(reason or "disabled")
-  end
+  S.arm_wait_t = -math.huge
+  S.enabled = false
+  S.paused_until_arm = false
+  S.state = "off"
+  S.reason = tostring(reason or "disabled")
   return M.status()
+end
+
+local function is_native_spectate_active()
+  local ns = _G.RACECAM_NATIVE_SPECTATE
+  if ns and type(ns.status) == "function" then
+    local ok, st = pcall(function() return ns.status() end)
+    if ok and type(st) == "table" and st.enabled == true then return true end
+  end
+  return false
+end
+
+--- Automatically called by Core.start() when RaceCam Arms (or switches shots).
+--- Returns true if the anchor drone is already live (or anchor skipped), or
+--- false if we just fired ServerSpawnDrone and Core.start() should hold off
+--- switching ViewTarget away from the loaded pawn until ClientSpawnDroneResponse
+--- arrives (or ARM_WAIT_TIMEOUT_S elapses).
+function M.on_arm(core)
+  if (core and core.rehearsal == true) or is_native_spectate_active() then
+    if S.owned or S.enabled then M.release("skipped") end
+    return true
+  end
+  S.enabled = true
+  S.paused_until_arm = false
+  ensure_spawn_response_hook()
+  local pc = get_pc()
+  if not is_valid(pc) then
+    S.state = "failed"
+    S.reason = "no PlayerController"
+    return true
+  end
+  local ok_d, d = pcall(function() return pc.Drone end)
+  if ok_d and is_valid(d) then
+    S.had_live_drone = true
+    S.arm_wait_t = -math.huge
+    S.state = "active"
+    S.reason = "tracking"
+    return true
+  end
+  S.spawn_attempts = 0
+  S.last_spawn_t = -math.huge
+  if is_callable(pc.ServerSpawnDrone) then
+    local dk = make_fname(DRONE_KEY)
+    local ik = make_fname(DRONE_ITEM_KEY)
+    if dk ~= nil and ik ~= nil then
+      S.spawn_attempts = 1
+      S.last_spawn_t = clock_s()
+      S.arm_wait_t = S.last_spawn_t
+      S.spawn_calls = S.spawn_calls + 1
+      local ok_s = pcall(function() pc:ServerSpawnDrone(dk, ik) end)
+      if ok_s then
+        S.owned = true
+        S.state = "spawning"
+        S.reason = "spawning anchor drone"
+        return false
+      else
+        S.rpc_errors = S.rpc_errors + 1
+      end
+    end
+  end
+  S.arm_wait_t = -math.huge
+  return true
 end
 
 --- Enable or disable Drone Anchor mode. OFF by default.
@@ -259,21 +315,18 @@ end
 --- at the player's loaded pawn and keeps ViewTarget on the pawn so PC->Drone
 --- is already live before Arm moves StationaryCamera away.
 function M.tick(core, armed)
-  if not S.enabled then return end
-  if armed then
-    S.paused_until_arm = false
-  elseif S.paused_until_arm then
-    return
-  end
-  if core and core.rehearsal == true then
-    if S.owned then
-      M.release("rehearsal")
-    else
-      S.state = "idle"
-      S.reason = "paused in rehearsal"
+  if not armed then return end
+  if (core and core.rehearsal == true) or is_native_spectate_active() then
+    if S.owned or S.enabled then
+      M.release(core and core.rehearsal and "rehearsal" or "native_spectate")
     end
     return
   end
+  if not S.enabled then
+    S.enabled = true
+    ensure_spawn_response_hook()
+  end
+  S.paused_until_arm = false
 
   local pc = get_pc()
   if not pc then
@@ -288,6 +341,14 @@ function M.tick(core, armed)
 
   if not has_drone then
     S.cur = nil
+    -- If we held ViewTarget on the pawn waiting for ServerSpawnDrone, release
+    -- the hold after ARM_WAIT_TIMEOUT_S so RaceCam never hangs indoors/offline.
+    if S.arm_wait_t > -1e30 and (now - S.arm_wait_t) >= ARM_WAIT_TIMEOUT_S then
+      S.arm_wait_t = -math.huge
+      if core and core.running and not core.rehearsal and type(core.pin_camera) == "function" then
+        pcall(function() core.pin_camera(pc) end)
+      end
+    end
     -- If a previously-live anchor drone expired (e.g. 5-min battery), reset
     -- spawn attempts so we seamlessly spawn a fresh anchor drone.
     if S.had_live_drone then
@@ -427,28 +488,18 @@ function M.tick(core, armed)
   S.reason = "anchored (relevancy + streaming follow camera)"
 end
 
---- Guard tick called from http.lua H.tick() even while disarmed.
---- When Drone Anchor is enabled BEFORE Arm (and not in rehearsal), spawns and
---- stabilizes the anchor drone right at the player's loaded pawn while keeping
---- ViewTarget on the pawn, so PC->Drone is ALREADY live before Arm moves
---- StationaryCamera away. When disabled, cleans up any late-arriving owned drone.
+--- Guard tick called from http.lua H.tick() while disarmed.
+--- Only cleans up a late-arriving owned drone if Core.stop() happened while
+--- ServerSpawnDrone was still in flight; never spawns while disarmed.
 function M.guard_tick()
-  local core = _G.RACECAM_CORE
-  local is_rehearsal = (core and core.rehearsal == true)
-  if S.enabled and not is_rehearsal and not S.paused_until_arm then
-    if not (core and core.running) then
-      M.tick(core, false)
-    end
-    return
-  end
-  if not S.owned then return end
-  if core and core.running and S.enabled and not is_rehearsal then return end
+  if S.enabled or not S.owned then return end
   local pc = get_pc()
-  if not pc then return end
+  if not is_valid(pc) then return end
   local ok_d, d = pcall(function() return pc.Drone end)
   if ok_d and is_valid(d) then
-    M.release("late_cleanup")
+    destroy_drone(pc, d)
   end
+  S.owned = false
 end
 
 --- Plain status snapshot for /api/state (never contains UObjects).

@@ -197,9 +197,8 @@ hr{border:0;border-top:1px solid var(--line);margin:8px 0}
         <button id="ns_toggle" class="sm-btn" onclick="toggleNativeSpectate()">Native Spectate: OFF</button>
         <span id="ns_status" class="muted">Experimental — unverified replication rate; pawn effects unproven</span>
       </div>
-      <div class="pin-row" title="Client-only MTDrone anchor: moves server relevancy and World Partition streaming with the camera while your pawn stays parked">
-        <button id="da_toggle" class="sm-btn" onclick="toggleDroneAnchor()">Drone Anchor: OFF</button>
-        <span id="da_status" class="muted">OFF — stand in open sky before enabling</span>
+      <div class="pin-row" title="Automatic MTDrone ViewTarget anchor (active while armed; no manual toggle needed)">
+        <span id="da_status" class="muted"></span>
       </div>
       <div class="select-row"><select id="sid"></select><button class="mini" onclick="trigger(sid.value)">Fire selected</button></div>
     </div>
@@ -619,11 +618,14 @@ function statusTextDroneAnchor(){
   return reason?(head+' — '+reason):head;
 }
 function renderDroneAnchor(){
-  const b=$('da_toggle'),s=$('da_status');
-  if(!b||!s)return;
-  b.textContent=daEnabled?'Drone Anchor: ON':'Drone Anchor: OFF';
-  b.className='sm-btn'+(daEnabled?' on':'');
-  s.textContent=statusTextDroneAnchor();
+  const s=$('da_status');
+  if(!s)return;
+  if(!daEnabled&&String(daState)==='off'&&!daError){
+    s.textContent='';
+    s.className='muted';
+    return;
+  }
+  s.textContent='Anchor: '+statusTextDroneAnchor();
   s.className='muted'+((String(daState)==='failed'||daError)?' rc-ns-fail':'');
 }
 async function toggleDroneAnchor(){
