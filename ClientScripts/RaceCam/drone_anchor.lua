@@ -28,7 +28,7 @@ local MAX_SPAWN_ATTEMPTS = 3
 local HOP_INTERVAL_S = 0.04   -- ~25 Hz while stepping toward camera
 local MAX_HOP_CM = 9000.0     -- 90 m (server cap is 100 m per RPC)
 local DEADBAND_CM = 500.0     -- 5 m (avoid RPC spam when stationary)
-local HUD_HIDE_INTERVAL_S = 0.5
+local RESTABILIZE_DELAY_S = 0.25
 local DRONE_KEY = "Sparrow1"
 local DRONE_ITEM_KEY = "None"
 
@@ -83,7 +83,9 @@ local function new_state()
     spawn_attempts = 0,
     last_spawn_t = -math.huge,
     last_move_t = -math.huge,
-    last_hud_t = -math.huge,
+    stabilized_name = nil,
+    stabilized_t = -math.huge,
+    restabilized = false,
     target = nil,         -- plain { X, Y, Z }
     cur = nil,            -- plain { X, Y, Z }
     spawn_calls = 0,
@@ -130,15 +132,26 @@ local function stabilize_drone(d)
   end)
 end
 
---- Collapse W_DroneHUD_C so drone overlays never appear on broadcast output.
+--- Hide live W_DroneHUD_C instances via opacity only (never touches CDOs or
+--- Slate visibility layout, matching init.lua's safe apply_hud_mode pattern).
 local function hide_drone_hud()
   if type(FindAllOf) ~= "function" then return end
   pcall(function()
     local list = FindAllOf("W_DroneHUD_C") or {}
     for _, w in ipairs(list) do
       if is_valid(w) then
-        if is_callable(w.SetRenderOpacity) then w:SetRenderOpacity(0.0) end
-        if is_callable(w.SetVisibility) then w:SetVisibility(1) end -- Collapsed
+        local ok_n, fn = pcall(function() return w:GetFullName() end)
+        local is_cdo = ok_n and type(fn) == "string" and fn:find("Default__", 1, true) ~= nil
+        if not is_cdo then
+          local in_vp = true
+          if is_callable(w.IsInViewport) then
+            local ok_vp, vp = pcall(function() return w:IsInViewport() end)
+            in_vp = ok_vp and vp == true
+          end
+          if in_vp and is_callable(w.SetRenderOpacity) then
+            w:SetRenderOpacity(0.0)
+          end
+        end
       end
     end
   end)
@@ -177,7 +190,9 @@ function M.release(reason)
   S.spawn_attempts = 0
   S.last_spawn_t = -math.huge
   S.last_move_t = -math.huge
-  S.last_hud_t = -math.huge
+  S.stabilized_name = nil
+  S.stabilized_t = -math.huge
+  S.restabilized = false
   if S.enabled then
     S.state = "idle"
     S.reason = tostring(reason or "waiting for arm")
@@ -267,17 +282,26 @@ function M.tick(core, armed)
     return
   end
 
-  -- Drone is live: stabilize, hide drone HUD, keep RaceCam's camera pinned.
-  stabilize_drone(d)
-  if now - S.last_hud_t >= HUD_HIDE_INTERVAL_S then
-    S.last_hud_t = now
+  -- Drone is live: stabilize ONCE on first sight and once post-BeginPlay
+  -- (+0.25 s) per drone instance — never spam UFunction/FName calls at 60 Hz.
+  local ok_dn, dname = pcall(function() return is_callable(d.GetFullName) and d:GetFullName() or "drone" end)
+  local drone_id = (ok_dn and type(dname) == "string") and dname or "drone"
+  if S.stabilized_name ~= drone_id then
+    stabilize_drone(d)
     hide_drone_hud()
-  end
-  if core and type(core.pin_camera) == "function" then
-    local ok_vt, vt = pcall(function() return pc.GetViewTarget and pc:GetViewTarget() end)
-    if not ok_vt or vt ~= core.cam then
+    if core and type(core.pin_camera) == "function" then
       core.pin_camera(pc)
     end
+    S.stabilized_name = drone_id
+    S.stabilized_t = now
+    S.restabilized = false
+  elseif not S.restabilized and (now - S.stabilized_t >= RESTABILIZE_DELAY_S) then
+    stabilize_drone(d)
+    hide_drone_hud()
+    if core and type(core.pin_camera) == "function" then
+      core.pin_camera(pc)
+    end
+    S.restabilized = true
   end
 
   -- Seed current position on first tick with live drone.
@@ -288,7 +312,7 @@ function M.tick(core, armed)
     end
   end
 
-  -- Step toward active camera position in <= 90 m hops.
+  -- Step toward active camera position in <= 90 m hops via ServerSetDroneMovement.
   if S.target and S.cur and (now - S.last_move_t >= HOP_INTERVAL_S) then
     local dx = S.target.X - S.cur.X
     local dy = S.target.Y - S.cur.Y
@@ -311,7 +335,6 @@ function M.tick(core, armed)
         AngVel   = { X = 0.0, Y = 0.0, Z = 0.0 },
         HotData  = { ThrustRatio = 0.0, RateAccel100 = { X = 0.0, Y = 0.0, Z = 0.0 } },
       }
-      pcall(function() d:K2_SetActorLocation(mv.Location, false, {}, true) end)
       if is_callable(pc.ServerSetDroneMovement) then
         local ok_m = pcall(function() pc:ServerSetDroneMovement(d, mv) end)
         if ok_m then

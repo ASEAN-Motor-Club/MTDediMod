@@ -82,14 +82,22 @@ end
 ExecuteWithDelay = function(_ms, fn) fn() end
 ExecuteInGameThread = function(fn) fn() end
 
-local hud_collapsed = 0
+local hud_hidden = 0
+local cdo_touched = 0
+local fake_hud_cdo = {
+  IsValid = function() return true end,
+  GetFullName = function() return "W_DroneHUD_C /Game/UI/Default__W_DroneHUD_C" end,
+  IsInViewport = function() return false end,
+  SetRenderOpacity = function() cdo_touched = cdo_touched + 1 end,
+}
 local fake_hud = {
   IsValid = function() return true end,
-  SetRenderOpacity = function() end,
-  SetVisibility = function(_, v) if v == 1 then hud_collapsed = hud_collapsed + 1 end end,
+  GetFullName = function() return "W_DroneHUD_C /Game/Maps/Jeju.W_DroneHUD_C_1" end,
+  IsInViewport = function() return true end,
+  SetRenderOpacity = function(_, v) if v == 0.0 then hud_hidden = hud_hidden + 1 end end,
 }
 FindAllOf = function(cls)
-  if cls == "W_DroneHUD_C" then return { fake_hud } end
+  if cls == "W_DroneHUD_C" then return { fake_hud_cdo, fake_hud } end
   return {}
 end
 FindFirstOf = function() error("FindFirstOf must not be called when GetMyPlayerController works") end
@@ -191,7 +199,7 @@ assert(d.DroneSetting.MaxHeight == 1e9 and d.DroneSetting.ReturnDistance == 1e9,
 assert(d.tick_enabled == true, "ActorTick MUST stay enabled for World Partition loading clear")
 assert(d.hidden == true and d.collision == false, "drone must be hidden & non-colliding")
 assert(d.RootBody.sim == false and d.RootBody.grav == false, "RootBody physics/gravity must be off")
-assert(hud_collapsed >= 1, "W_DroneHUD_C must be collapsed")
+assert(hud_hidden >= 1 and cdo_touched == 0, "live W_DroneHUD_C must be hidden and CDO untouched")
 assert(pin_calls >= 1 and cur_vt == fake_cam, "camera must re-pin to StationaryCamera")
 
 -- Step remaining 2 hops across 200 m (9000, 18000, 20000)
