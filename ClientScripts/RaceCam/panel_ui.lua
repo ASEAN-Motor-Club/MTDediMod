@@ -197,6 +197,9 @@ hr{border:0;border-top:1px solid var(--line);margin:8px 0}
         <button id="ns_toggle" class="sm-btn" onclick="toggleNativeSpectate()">Native Spectate: OFF</button>
         <span id="ns_status" class="muted">Experimental — unverified replication rate; pawn effects unproven</span>
       </div>
+      <div class="pin-row" title="Automatic MTDrone ViewTarget anchor (active while armed; no manual toggle needed)">
+        <span id="da_status" class="muted"></span>
+      </div>
       <div class="select-row"><select id="sid"></select><button class="mini" onclick="trigger(sid.value)">Fire selected</button></div>
     </div>
     <div class="card" id="pad_card">
@@ -598,6 +601,62 @@ function syncNativeSpectate(ns){
   renderNativeSpectate();return true;
 }
 
+/* ---- Drone Anchor (client-only MTDrone ViewTarget anchor, opt-in) ---- */
+let daEnabled=false, daState='off', daReason='', daOwned=false,
+    daSeen=false, daPending=false, daDesired=null, daError='';
+function statusTextDroneAnchor(){
+  if(daError)return 'COMMAND ERROR — '+daError+'; check connection and retry';
+  if(daPending)return 'PENDING — request sent; awaiting server state';
+  if(!daSeen)return 'Unavailable — drone anchor status not reported by server';
+  const state=String(daState||'off');
+  let head='OFF';
+  if(state==='failed')head='FAILED';
+  else if(state==='spawning')head='SPAWNING';
+  else if(state==='active')head='ACTIVE';
+  else if(state==='idle')head='IDLE';
+  const reason=String(daReason||'');
+  return reason?(head+' — '+reason):head;
+}
+function renderDroneAnchor(){
+  const s=$('da_status');
+  if(!s)return;
+  if(!daEnabled&&String(daState)==='off'&&!daError){
+    s.textContent='';
+    s.className='muted';
+    return;
+  }
+  s.textContent='Anchor: '+statusTextDroneAnchor();
+  s.className='muted'+((String(daState)==='failed'||daError)?' rc-ns-fail':'');
+}
+async function toggleDroneAnchor(){
+  const arg=daDesired?(daDesired==='on'?'off':'on'):(daEnabled?'off':'on');
+  daDesired=arg;daPending=true;daError='';
+  const j=await cmd('drone_anchor',arg);
+  if(lastCmdFailed||!j){
+    daPending=false;daDesired=null;
+    daError='command failed (network or server error)';
+  }
+  renderDroneAnchor();
+  return j;
+}
+function syncDroneAnchor(da){
+  daError='';
+  if(!da||typeof da!=='object'){
+    daSeen=false;daEnabled=false;daState='off';daReason='';
+    daOwned=false;daPending=false;daDesired=null;
+    renderDroneAnchor();return false;
+  }
+  daSeen=true;
+  daEnabled=!!da.enabled;
+  daState=String(da.state||'off');
+  daReason=String(da.reason||'');
+  daOwned=!!da.owned;
+  if(daState==='active'||daState==='failed'||daState==='idle'||daState==='off'){
+    daPending=false;daDesired=null;
+  }
+  renderDroneAnchor();return true;
+}
+
 /* ---- Broadcast Desk v2: tally, camera pads, preview→take, focus keys ----
    Purely a client-side operator surface. Every action still funnels through
    the unchanged cmd()/trigger()/fetch() API — no new endpoints. */
@@ -944,6 +1003,7 @@ async function poll(){
     // Native Spectate is authoritative only from /api/state; never from the
     // command response. An absent object renders the "unavailable" status.
     syncNativeSpectate(s.native_spectate);
+    syncDroneAnchor(s.drone_anchor);
     if(s.rehearsal!=null&&s.rehearsal!==rehearsal){rehearsal=!!s.rehearsal;$('rehb').textContent=rehearsal?'ON':'OFF'}
     banner();
     const cur=s.current||s.active_shot||'none';
@@ -2048,6 +2108,10 @@ window.racecamPanel={cmd:cmd,trigger:trigger,enqueue:enqueue,undo:undo,toggleReh
   getNativeSpectateState:()=>({enabled:nsEnabled,state:nsState,reason:nsReason,
     target_name:nsTarget,owned:nsOwned,attempts:nsAttempts,warning:nsWarning,
     seen:nsSeen,pending:nsPending,desired:nsDesired,error:nsError}),
+  toggleDroneAnchor:toggleDroneAnchor,renderDroneAnchor:renderDroneAnchor,
+  syncDroneAnchor:syncDroneAnchor,statusTextDroneAnchor:statusTextDroneAnchor,
+  getDroneAnchorState:()=>({enabled:daEnabled,state:daState,reason:daReason,
+    owned:daOwned,seen:daSeen,pending:daPending,desired:daDesired,error:daError}),
   getRosterNames:()=>rosterNames.slice(),getRosterSig:()=>lastRosterSig,
   renderShotDeck:renderShotDeck,renderCues:renderCues,stageShot:stageShot,takeShot:takeShot,
   toggleMode:toggleMode,toggleFollow:toggleFollow,toggleRec:toggleRec,isTakeMode:isTakeMode,
