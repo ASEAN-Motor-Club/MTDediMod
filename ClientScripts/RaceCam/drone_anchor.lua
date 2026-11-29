@@ -64,11 +64,14 @@ local function get_pc()
 end
 
 local function make_fname(s)
-  if type(FName) == "function" then
-    local ok, fn = pcall(FName, s)
+  -- In UE4SS, FName is a callable userdata/table constructor, NOT a plain Lua
+  -- function (type(FName) ~= "function"). Passing a raw Lua string to a native
+  -- FName& UFunction parameter crashes UE4SS with an access violation.
+  if FName ~= nil then
+    local ok, fn = pcall(function() return FName(s) end)
     if ok and fn ~= nil then return fn end
   end
-  return s
+  return nil
 end
 
 local function new_state()
@@ -118,7 +121,10 @@ local function stabilize_drone(d)
       if is_callable(rb.SetSimulatePhysics) then rb:SetSimulatePhysics(false) end
       if is_callable(rb.SetEnableGravity) then rb:SetEnableGravity(false) end
       if is_callable(rb.SetPhysicsLinearVelocity) then
-        rb:SetPhysicsLinearVelocity({ X = 0.0, Y = 0.0, Z = 0.0 }, false, make_fname("None"))
+        local none_fn = make_fname("None")
+        if none_fn ~= nil then
+          rb:SetPhysicsLinearVelocity({ X = 0.0, Y = 0.0, Z = 0.0 }, false, none_fn)
+        end
       end
     end
   end)
@@ -229,18 +235,25 @@ function M.tick(core, armed)
         S.spawn_attempts = S.spawn_attempts + 1
         S.cur = nil
         if is_callable(pc.ServerSpawnDrone) then
-          local ok_sp = pcall(function()
-            pc:ServerSpawnDrone(make_fname(DRONE_KEY), make_fname(DRONE_ITEM_KEY))
-          end)
-          if ok_sp then
-            S.spawn_calls = S.spawn_calls + 1
-            S.owned = true
-            S.state = "spawning"
-            S.reason = "spawning anchor drone (" .. tostring(S.spawn_attempts) .. "/" .. tostring(MAX_SPAWN_ATTEMPTS) .. ")"
-          else
-            S.rpc_errors = S.rpc_errors + 1
+          local dk = make_fname(DRONE_KEY)
+          local ik = make_fname(DRONE_ITEM_KEY)
+          if dk == nil or ik == nil then
             S.state = "failed"
-            S.reason = "ServerSpawnDrone RPC error"
+            S.reason = "FName constructor unavailable"
+          else
+            local ok_sp = pcall(function()
+              pc:ServerSpawnDrone(dk, ik)
+            end)
+            if ok_sp then
+              S.spawn_calls = S.spawn_calls + 1
+              S.owned = true
+              S.state = "spawning"
+              S.reason = "spawning anchor drone (" .. tostring(S.spawn_attempts) .. "/" .. tostring(MAX_SPAWN_ATTEMPTS) .. ")"
+            else
+              S.rpc_errors = S.rpc_errors + 1
+              S.state = "failed"
+              S.reason = "ServerSpawnDrone RPC error"
+            end
           end
         else
           S.state = "failed"

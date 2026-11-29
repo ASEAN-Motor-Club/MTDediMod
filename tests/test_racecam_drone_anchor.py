@@ -67,7 +67,11 @@ local NOW = 100.0
 os.clock = function() return NOW end
 local function advance(dt) NOW = NOW + dt end
 
-FName = function(s) return tostring(s) end
+-- Mimic UE4SS: FName is a callable table/userdata, NOT type() == "function",
+-- and returns a boxed FName object (never a plain string).
+FName = setmetatable({}, {
+  __call = function(_, s) return { __fname = true, value = tostring(s) } end,
+})
 
 local hook_cb = nil
 local hook_count = 0
@@ -169,9 +173,10 @@ print("OK_DEFAULT_OFF")
 DA.set_enabled(true)
 DA.update_target({ 20000.0, 0.0, 0.0 }) -- 200 m away -> 3 hops (90m, 90m, 20m)
 
--- Tick 1: spawns Sparrow1 / None
+-- Tick 1: spawns Sparrow1 / None with boxed FName objects (never plain strings)
 DA.tick(fake_core, true)
-assert(#spawns == 1 and spawns[1].key == "Sparrow1" and spawns[1].item == "None", "wrong spawn args")
+assert(#spawns == 1 and type(spawns[1].key) == "table" and spawns[1].key.__fname and spawns[1].key.value == "Sparrow1", "wrong spawn key FName")
+assert(type(spawns[1].item) == "table" and spawns[1].item.__fname and spawns[1].item.value == "None", "wrong spawn item FName")
 assert(DA.status().state == "spawning" and DA.status().owned == true)
 
 -- Server replicates drone to pc.Drone and switches ViewTarget to it
