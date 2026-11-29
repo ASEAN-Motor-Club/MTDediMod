@@ -75,9 +75,14 @@ FName = setmetatable({}, {
 
 local hook_cb = nil
 local hook_count = 0
-NotifyOnNewObject = function(cls, fn)
+local hook_path = nil
+RegisterHook = function(path, cb)
   hook_count = hook_count + 1
-  hook_cb = fn
+  hook_path = path
+  hook_cb = cb
+end
+NotifyOnNewObject = function()
+  error("NotifyOnNewObject MUST NOT be used (causes constructor-time 0x70 AV)")
 end
 ExecuteWithDelay = function(_ms, fn) fn() end
 ExecuteInGameThread = function(fn) fn() end
@@ -168,10 +173,14 @@ assert(st.enabled == false and st.state == "off", "must default OFF")
 DA.tick(fake_core, true)
 assert(#spawns == 0 and hook_count == 0, "OFF must not spawn or register hooks")
 
--- Even when enabled, must NEVER register NotifyOnNewObject (constructor-time UObject crash hazard).
+-- Enabling lazily registers ClientSpawnDroneResponse (NEVER NotifyOnNewObject).
 DA.set_enabled(true)
-assert(hook_count == 0, "must not register NotifyOnNewObject")
+assert(hook_count == 1 and hook_path == "/Script/MotorTown.MotorTownPlayerController:ClientSpawnDroneResponse", "must hook ClientSpawnDroneResponse lazily")
 DA.set_enabled(false)
+-- Once OFF again, a normal player drone spawning via ClientSpawnDroneResponse must be untouched.
+local normal_d = make_drone(0, 0, 0)
+hook_cb({ get = function() return fake_pc end }, { get = function() return normal_d end })
+assert(normal_d.DroneSetting.MaxDistance == 0 and normal_d.DroneSetting.FlightTimeSeconds == 0, "normal player drone must be untouched when OFF")
 print("OK_DEFAULT_OFF")
 '''
         self.assertIn("OK_DEFAULT_OFF", _run_lua(code))
@@ -187,12 +196,16 @@ assert(#spawns == 1 and type(spawns[1].key) == "table" and spawns[1].key.__fname
 assert(type(spawns[1].item) == "table" and spawns[1].item.__fname and spawns[1].item.value == "None", "wrong spawn item FName")
 assert(DA.status().state == "spawning" and DA.status().owned == true)
 
--- Server replicates drone to pc.Drone and switches ViewTarget to it
+-- Server replicates drone via ClientSpawnDroneResponse (safe post-construct hook)
 local d = make_drone(0, 0, 0)
 fake_pc.Drone = d
 cur_vt = d
+assert(hook_count == 1 and hook_path == "/Script/MotorTown.MotorTownPlayerController:ClientSpawnDroneResponse", "must register ClientSpawnDroneResponse hook lazily on enable")
+hook_cb({ get = function() return fake_pc end }, { get = function() return d end })
+assert(d.DroneSetting.MaxDistance == 1e9 and d.DroneSetting.FlightTimeSeconds == 1e9, "ClientSpawnDroneResponse must lift limits immediately")
+assert(d.DroneSetting.MaxHeight == 1e9 and d.DroneSetting.ReturnDistance == 1e9, "ClientSpawnDroneResponse must lift height/return limits")
 
--- First tick with live drone stabilizes, hides HUD, pins camera, and sends hop 1
+-- First tick with live drone steps hop #1 (9000 cm)
 advance(0.05); DA.tick(fake_core, true)
 assert(d.DroneSetting.MaxDistance == 1e9 and d.DroneSetting.FlightTimeSeconds == 1e9, "limits not lifted")
 assert(d.DroneSetting.MaxHeight == 1e9 and d.DroneSetting.ReturnDistance == 1e9, "height/return not lifted")

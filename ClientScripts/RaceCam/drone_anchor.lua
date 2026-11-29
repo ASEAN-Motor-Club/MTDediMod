@@ -31,6 +31,7 @@ local DEADBAND_CM = 500.0     -- 5 m (avoid RPC spam when stationary)
 local RESTABILIZE_DELAY_S = 0.25
 local DRONE_KEY = "Sparrow1"
 local DRONE_ITEM_KEY = "None"
+local SPAWN_RESP_HOOK = "/Script/MotorTown.MotorTownPlayerController:ClientSpawnDroneResponse"
 
 local function clock_s()
   if type(os) == "table" and type(os.clock) == "function" then
@@ -94,6 +95,7 @@ local function new_state()
     move_calls = 0,
     destroy_calls = 0,
     rpc_errors = 0,
+    hook_registered = false,
   }
 end
 
@@ -141,6 +143,43 @@ local function hide_drone_hud(pc)
       dh:SetRenderOpacity(0.0)
     end
   end)
+end
+
+--- Lazily hook ClientSpawnDroneResponse (safe Game Thread RPC, post-construction;
+--- unlike NotifyOnNewObject which fires mid-C++-constructor and causes 0x70 AVs).
+--- Only acts while S.enabled == true so normal player drones are untouched when OFF.
+local function ensure_spawn_response_hook()
+  if S.hook_registered then return end
+  if type(RegisterHook) ~= "function" then return end
+  local ok = pcall(RegisterHook, SPAWN_RESP_HOOK, function(Context, InDrone)
+    if not S.enabled then return end
+    pcall(function()
+      local d = (InDrone and is_callable(InDrone.get)) and InDrone:get() or InDrone
+      if not is_valid(d) then return end
+      stabilize_drone(d)
+      local pc = (Context and is_callable(Context.get)) and Context:get() or get_pc()
+      if is_valid(pc) then
+        hide_drone_hud(pc)
+        local core = _G.RACECAM_CORE
+        if core and core.running and not core.rehearsal and type(core.pin_camera) == "function" then
+          core.pin_camera(pc)
+        else
+          local pawn = pc.K2_GetPawn and pc:K2_GetPawn() or nil
+          if is_valid(pawn) and is_callable(pc.SetViewTargetWithBlend) then
+            pc:SetViewTargetWithBlend(pawn, 0, 0, 0, false)
+          end
+        end
+      end
+      local ok_dn, dname = pcall(function() return is_callable(d.GetFullName) and d:GetFullName() or "drone" end)
+      S.stabilized_name = (ok_dn and type(dname) == "string") and dname or "drone"
+      S.stabilized_t = clock_s()
+      S.restabilized = false
+      S.had_live_drone = true
+    end)
+  end)
+  if ok then
+    S.hook_registered = true
+  end
 end
 
 --- Update desired camera position (called from Core.apply_pose at 60 Hz).
@@ -211,6 +250,7 @@ function M.set_enabled(enabled)
   S.last_spawn_t = -math.huge
   S.state = "spawning"
   S.reason = "spawning anchor drone"
+  ensure_spawn_response_hook()
   return M.status()
 end
 
