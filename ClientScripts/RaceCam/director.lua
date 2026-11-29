@@ -458,7 +458,7 @@ end
 -- the operator's own car are only used when nobody else is available.
 function D:_choose_target_heli(snap, now)
   local cars = type(snap.cars) == "table" and snap.cars or nil
-  if not cars then return nil, "no targets", 0, {} end
+  if not cars then return nil, "no targets" end
 
   -- Two separate pools on purpose:
   --   pool  = everyone with a position who is not the operator and not AFK.
@@ -499,7 +499,7 @@ function D:_choose_target_heli(snap, now)
     if #names == 0 then
       names = idle
       relaxed = nil
-      if #names == 0 then return nil, "no players", 0, {} end
+      if #names == 0 then return nil, "no players" end
       local all_afk = true
       for _, name in ipairs(names) do
         if cars[name].afk ~= true then all_afk = false end
@@ -510,7 +510,7 @@ function D:_choose_target_heli(snap, now)
 
   -- Instantaneous interestingness. Neighbour count uses the global pool, so a
   -- group is detected even when only part of it is streamed in.
-  local inst, bits, meta = {}, {}, {}
+  local inst, bits = {}, {}
   for _, name in ipairs(names) do
     local c = cars[name]
     local neighbours = 0
@@ -531,8 +531,6 @@ function D:_choose_target_heli(snap, now)
     if neighbours > 0 then bits[name][#bits[name] + 1] = "group of " .. neighbours end
     if c.in_vehicle == true then bits[name][#bits[name] + 1] = "in vehicle" end
     if moving > 0.15 then bits[name][#bits[name] + 1] = "moving" end
-    meta[name] = { neighbours = neighbours, in_vehicle = c.in_vehicle == true,
-                   moving = moving, instant = v }
   end
 
   -- dt-invariant weighted average: score = (1-alpha)*prev + alpha*instant.
@@ -552,14 +550,19 @@ function D:_choose_target_heli(snap, now)
 
   -- Pick highest smoothed score with mild stickiness for the current target.
   local cur = self.target
-  local cur_ok = cur ~= nil and inst[cur] ~= nil
+  -- Liveness, NOT pool membership: a live target that merely dropped out of the
+  -- candidate tier (e.g. a remote player while someone else streams in) must
+  -- still hold the 10 s floor. Only AFK/disconnect may cut early.
+  local cur_car = cur ~= nil and type(cars[cur]) == "table" and cars[cur] or nil
+  local cur_ok = cur_car ~= nil and type(cur_car.pos) == "table"
+                 and cur_car.afk ~= true
   local best, best_v = nil, -math.huge
   for _, name in ipairs(names) do
     local v = self.heli_ema[name] or 0.0
     if name == cur then v = v * (1.0 + self.heli_stickiness) end
     if v > best_v or (v == best_v and name == cur) then best, best_v = name, v end
   end
-  if not best then return nil, "no targets", 0, {} end
+  if not best then return nil, "no targets" end
 
   -- HARD 10 s floor for routine changes. An ineligible current target is the
   -- only immediate-switch exception (see _step_heli).
@@ -571,11 +574,14 @@ function D:_choose_target_heli(snap, now)
     self.target, self.target_since = best, now
   end
 
-  local reason = table.concat(bits[best] or {}, " · ")
-  if reason == "" then reason = "least idle player" end
+  local reason = bits[best] and table.concat(bits[best], " · ") or ""
+  if within_floor and best == cur and reason ~= "" then
+    reason = reason .. " (holding 10s)"
+  elseif reason == "" then
+    reason = "holding"
+  end
   if relaxed then reason = relaxed .. " — " .. reason end
-  if within_floor and best == cur then reason = reason .. " (holding 10s)" end
-  return best, reason, 0, meta[best] or {}
+  return best, reason
 end
 
 -- One Auto Heli decision. The Heli shot is locked; only the target rotates.

@@ -1764,6 +1764,25 @@ assert(r13b.shot == nil, "manual shot override must pause heli: " .. tostring(r1
 assert(D.normalize_mode("Heli") == "heli", "normalize_mode must accept heli")
 assert(D.normalize_mode("bogus") == nil, "normalize_mode must reject bogus")
 
+-- 12. A player streaming in must NOT bypass the 10 s floor: a tier change is
+-- not an AFK/disconnect, so the cadence promise still applies.
+local d14 = D.new()
+local r14 = d14:step(free_snap({ A = free_car(0, 0, false, false, false) },
+  { current_shot = "heli_follow" }))
+assert(r14.target == "A", "remote-only start target: " .. tostring(r14.target))
+local r14b = d14:step(free_snap({
+  A = free_car(0, 0, false, false, false),
+  B = free_car(2000, 600, true),
+}, { now = 2, current_shot = "heli_follow", current_target = "A" }))
+assert(d14.target == "A", "streamed arrival cut inside the floor: "
+       .. tostring(d14.target))
+d14:step(free_snap({
+  A = free_car(0, 0, false, false, false),
+  B = free_car(2000, 600, true),
+}, { now = 10, current_shot = "heli_follow", current_target = "A" }))
+assert(d14.target == "B", "floor expiry must hand over to the streamed driver: "
+       .. tostring(d14.target))
+
 print("AUTO_DIRECTOR_HELI_OK")
 """
 
