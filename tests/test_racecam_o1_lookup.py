@@ -422,6 +422,53 @@ assert_zero_scans("list_targets single pass")
 print("LIST_TARGETS_SINGLE_PASS_OK")
 ''', "LIST_TARGETS_SINGLE_PASS_OK", "single_pass")
 
+    def test_list_targets_never_calls_get_pawn_and_skips_destroying_ps(self) -> None:
+        self._run(r'''
+local Presets = require("RaceCam/presets")
+local Engine = require("RaceCam/shot_engine")
+
+local get_pawn_calls = 0
+local bad_calls = 0
+local live_pawn = {
+  IsValid = function() return true end,
+  IsActorBeingDestroyed = function() return false end,
+  GetFullName = function() return "MTPlayerCharacter_C Live1" end,
+}
+local live_ps = {
+  IsValid = function() return true end,
+  IsActorBeingDestroyed = function() return false end,
+  PawnPrivate = live_pawn,
+  GetPawn = function() get_pawn_calls = get_pawn_calls + 1; return live_pawn end,
+  GetPlayerName = function() return { ToString = function() return "LiveDriver" end } end,
+}
+local dying_ps = {
+  IsValid = function() return true end,
+  IsActorBeingDestroyed = function() return true end,
+  GetPawn = function() bad_calls = bad_calls + 1; return nil end,
+  GetPlayerName = function() bad_calls = bad_calls + 1; return { ToString = function() return "Dying" end } end,
+}
+
+GetCachedWorld = function()
+  return {
+    IsValid = function() return true end,
+    GameState = {
+      IsValid = function() return true end,
+      PlayerArray = { live_ps, dying_ps },
+    },
+  }
+end
+
+local Core = { apply_pose = function() end, rehearsal = true }
+local e = Engine.new(Core, Presets, { shots = {} }, nil)
+reset_scans()
+local roster = e:list_targets(false)
+assert(table.concat(roster, ",") == "LiveDriver", "unexpected roster: " .. table.concat(roster, ","))
+assert(get_pawn_calls == 0, "streamed_pawn must read PawnPrivate directly without ps:GetPawn(), got " .. tostring(get_pawn_calls))
+assert(bad_calls == 0, "destroying PlayerState must be skipped before GetPlayerName/GetPawn, got " .. tostring(bad_calls))
+assert_zero_scans("list_targets destroying ps safety")
+print("ROSTER_SAFETY_OK")
+''', "ROSTER_SAFETY_OK", "roster_safety")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

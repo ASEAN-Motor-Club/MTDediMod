@@ -1093,11 +1093,14 @@ end
 -- stable key; the pawn-index API below stays as a fallback.
 
 function E.pawn_name(self, pawn)
-  if not pawn then return nil end
+  if not is_live(pawn) then return nil end
   local ok, name = pcall(function()
     local ps = pawn.PlayerState
-    if not ps or not ps.GetPlayerName then return nil end
-    return ps:GetPlayerName():ToString()
+    if not is_live(ps) or not is_callable(ps.GetPlayerName) then return nil end
+    local n = ps:GetPlayerName()
+    if type(n) == "string" then return n end
+    if n and is_callable(n.ToString) then return n:ToString() end
+    return nil
   end)
   if ok and type(name) == "string" and name ~= "" then return name end
   return nil
@@ -1158,18 +1161,13 @@ end
 
 -- Streamed-in pawn for a PlayerState. Culled remote players (>150 m) have a
 -- nil/invalid PawnPrivate and are skipped here but remain in player_states().
+-- Read PawnPrivate directly instead of invoking the C++ UFunction ps:GetPawn():
+-- calling ProcessEvent on a tearing-down PlayerState triggers UE4SS+0x456d6 AV.
 local function streamed_pawn(ps)
-  if not ps then return nil end
+  if not is_live(ps) then return nil end
   local ok, pawn = pcall(function()
-    if ps.IsValid ~= nil and not ps:IsValid() then return nil end
-    local p = nil
-    local gp = ps.GetPawn
-    if type(gp) == "function" or type(gp) == "userdata" then
-      local ok_gp, res = pcall(function() return ps:GetPawn() end)
-      if ok_gp then p = res end
-    end
-    if not p or (p.IsValid ~= nil and not p:IsValid()) then p = ps.PawnPrivate end
-    if not p or (p.IsValid ~= nil and not p:IsValid()) then return nil end
+    local p = ps.PawnPrivate
+    if not is_live(p) then return nil end
     return p
   end)
   return ok and pawn or nil
@@ -1212,13 +1210,12 @@ function E.pawns(self)
 end
 
 function E.ps_name(self, ps)
-  if not ps then return nil end
+  if not is_live(ps) then return nil end
   local ok, name = pcall(function()
-    if ps.IsValid and not ps:IsValid() then return nil end
-    if not ps.GetPlayerName then return nil end
+    if not is_callable(ps.GetPlayerName) then return nil end
     local n = ps:GetPlayerName()
     if type(n) == "string" then return n end
-    if n and n.ToString then return n:ToString() end
+    if n and is_callable(n.ToString) then return n:ToString() end
     return nil
   end)
   if ok and type(name) == "string" and name ~= "" then return name end
@@ -1308,19 +1305,20 @@ function E.list_targets(self, allow_slow_scan)
       -- alphabetical tail. This replaces pawns() + player_states() here.
       local near, near_seen, remote, remote_seen = {}, {}, {}, {}
       for _, ps in ipairs(pss) do
-        local pawn = streamed_pawn(ps)
-        if pawn then
-          local key = obj_key(pawn)
-          if not near_seen[key] then
-            near_seen[key] = true
-            local n = self:pawn_name(pawn)
-            if n then near[#near + 1] = n end
-          end
-        else
+        if is_live(ps) then
           local n = self:ps_name(ps)
-          if n and not remote_seen[n] then
-            remote_seen[n] = true
-            remote[#remote + 1] = n
+          if n then
+            local pawn = streamed_pawn(ps)
+            if pawn then
+              local key = obj_key(pawn)
+              if not near_seen[key] then
+                near_seen[key] = true
+                near[#near + 1] = n
+              end
+            elseif not remote_seen[n] then
+              remote_seen[n] = true
+              remote[#remote + 1] = n
+            end
           end
         end
       end
