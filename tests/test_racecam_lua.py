@@ -1613,7 +1613,159 @@ local function mk_snap(over)
   return s
 end
 local function contains(s, needle) return s:find(needle, 1, true) ~= nil end
+local function free_car(x, spd, veh, afk, streamed)
+  return { pos = { x = x, y = 0, z = 0 }, spd_cm_s = spd,
+           in_vehicle = veh or false, afk = afk or false,
+           streamed_in = streamed ~= false }
+end
+local function free_snap(cars, over)
+  local s = { now = 0, mode = "heli", event_state = "LOBBY", standings = {},
+              cars = cars, available_shots = ALL, self_name = "OPERATOR",
+              current_target = nil, current_shot = nil }
+  for k, v in pairs(over or {}) do s[k] = v end
+  return s
+end
 '''
+
+# Scenario: Auto Heli free-roam scoring, smoothing, 10 s floor and fallbacks.
+AUTO_DIRECTOR_HELI_HARNESS = r"""
+local function feed(d, snap, t)
+  snap.now = t
+  local r = d:step(snap)
+  if r.target then snap.current_target = r.target end
+  return r, snap
+end
+
+-- 1a. A 3-player streamed on-foot moving cluster beats a lone moving driver.
+local d = D.new()
+local r = d:step(free_snap({
+  A = free_car(0, 200), B = free_car(2000, 200), C = free_car(4000, 200),
+  Dd = free_car(50000, 800, true) }))
+assert(r.target == "A" or r.target == "B" or r.target == "C",
+       "3-cluster should win: " .. tostring(r.target))
+assert(contains(r.reason, "group of"), "group reason missing: " .. r.reason)
+
+-- 1a2. A mere pair must NOT beat the lone moving driver.
+local d2 = D.new()
+local r2 = d2:step(free_snap({
+  A = free_car(0, 200), B = free_car(2000, 200), Dd = free_car(50000, 800, true) }))
+assert(r2.target == "Dd", "pair must not beat lone driver: " .. tostring(r2.target))
+
+-- 1b. A big REMOTE cluster must not steal the shot from a streamed player.
+local d3 = D.new()
+local r3 = d3:step(free_snap({
+  A = free_car(0, 800, true),
+  B = free_car(50000, 900, true, false, false), C = free_car(50100, 900, true, false, false),
+  Dd = free_car(50200, 900, true, false, false), E = free_car(50300, 900, true, false, false),
+  F = free_car(50400, 900, true, false, false) }))
+assert(r3.target == "A", "remote cluster must not win: " .. tostring(r3.target))
+
+-- 1c. Remote neighbours still boost a streamed target (global neighbour pool).
+local d4 = D.new()
+local r4 = d4:step(free_snap({
+  A = free_car(0, 200),
+  B = free_car(1000, 0, false, false, false), C = free_car(2000, 0, false, false, false),
+  Dd = free_car(3000, 0, false, false, false), E = free_car(4000, 0, false, false, false),
+  Z = free_car(50000, 800, true) }))
+assert(r4.target == "A", "remote neighbours must boost A: " .. tostring(r4.target))
+
+-- 2. EMA: a single spike does not win; sustained score does.
+local d5 = D.new()
+local s5 = free_snap({ A = free_car(0, 800, true), B = free_car(50000, 0) })
+for t = 0, 2.5, 0.5 do feed(d5, s5, t) end
+assert(s5.current_target == "A", "baseline should be A: " .. tostring(s5.current_target))
+local spike = free_snap({
+  A = free_car(0, 800, true),
+  B = free_car(50000, 800, true),
+  N1 = free_car(51000, 0, false, false, false),
+  N2 = free_car(52000, 0, false, false, false) }, { current_target = "A" })
+local rs = d5:step(spike)
+assert(rs.target == nil, "single spike must not switch: " .. tostring(rs.target))
+assert((d5.heli_ema.B or 0) < 30,
+       "single spike must be smoothed, ema=" .. tostring(d5.heli_ema.B))
+-- sustain the same high score
+for t = 3.5, 13.0, 0.5 do
+  spike.now = t
+  local rr = d5:step(spike)
+  if rr.target then spike.current_target = rr.target end
+end
+assert(d5.target == "B", "sustained score should win: " .. tostring(d5.target))
+
+-- 3. Hard 10 s floor for routine rotation.
+local d6 = D.new()
+local s6 = free_snap({ A = free_car(0, 0), B = free_car(1000, 0) })
+feed(d6, s6, 0)
+assert(s6.current_target == "A", "floor baseline A: " .. tostring(s6.current_target))
+local hot = free_snap({ A = free_car(0, 0), B = free_car(1000, 900, true),
+                        N1 = free_car(1000, 0, false, false, false),
+                        N2 = free_car(1200, 0, false, false, false) },
+                      { current_target = "A" })
+for t = 1, 9 do
+  local rr = feed(d6, hot, t)
+  assert(rr.target == nil, "floor broken at t=" .. t .. ": " .. tostring(rr.target))
+end
+
+-- 4. AFK current target switches immediately, even inside a 15 s override.
+local d7 = D.new()
+d7.target, d7.target_since, d7.target_override_until = "A", 0, 15.0
+local r7 = d7:step(free_snap({ A = free_car(0, 0, false, true), B = free_car(1000, 800, true) },
+  { current_target = "A", current_shot = "heli_follow" }))
+assert(r7.target == "B", "AFK target must switch during override: " .. tostring(r7.target))
+
+-- 5. Disconnect (engine cleared current_target) switches immediately.
+local d8 = D.new()
+d8.target, d8.target_since = "A", 0
+local r8 = d8:step(free_snap({ B = free_car(1000, 800, true) },
+  { current_target = nil, current_shot = "heli_follow" }))
+assert(r8.target == "B", "disconnected target must switch: " .. tostring(r8.target))
+
+-- 6. All AFK -> still a target, reason surfaced.
+local d9 = D.new()
+local r9 = d9:step(free_snap({ A = free_car(0, 0, false, true), B = free_car(1000, 0, false, true) },
+  { current_shot = "heli_follow" }))
+assert(r9.target ~= nil, "all-AFK must still produce a target")
+assert(contains(r9.reason, "all players AFK"), "all-AFK reason missing: " .. r9.reason)
+
+-- 7. Only the operator online -> self is the last resort.
+local d10 = D.new()
+local r10 = d10:step(free_snap({ OPERATOR = free_car(0, 0) }, { current_shot = "heli_follow" }))
+assert(r10.target == "OPERATOR", "solo fallback target: " .. tostring(r10.target))
+assert(contains(r10.reason, "only operator online"), "solo reason: " .. r10.reason)
+
+-- 8. Empty roster -> no target, no crash.
+local d11 = D.new()
+local r11 = d11:step(free_snap({}, { current_shot = "heli_follow" }))
+assert(r11.target == nil, "empty roster must have no target")
+assert(contains(r11.reason, "no players"), "empty roster reason: " .. r11.reason)
+
+-- 9. Missing heli_follow -> do not rotate targets with the wrong camera.
+local d12 = D.new()
+local limited = {}
+for k, v in pairs(ALL) do if k ~= "heli_follow" then limited[k] = v end end
+local r12 = d12:step(free_snap({ A = free_car(0, 800, true) },
+  { available_shots = limited }))
+assert(r12.target == nil and r12.shot == nil, "missing heli must not rotate: "
+       .. tostring(r12.target) .. "/" .. tostring(r12.shot))
+assert(contains(r12.reason, "heli_follow unavailable"), "guard reason: " .. r12.reason)
+
+-- 10. Heli shot locked on entry; manual shot change pauses for 15 s.
+local d13 = D.new()
+local s13 = free_snap({ A = free_car(0, 800, true), B = free_car(50000, 400) },
+  { current_shot = "chase_wide" })
+local r13 = d13:step(s13)
+assert(r13.shot == "heli_follow", "heli shot must lock: " .. tostring(r13.shot))
+d13:note_manual_shot(s13.now or 0)
+s13.current_shot = "chase_wide"
+s13.now = 5
+local r13b = d13:step(s13)
+assert(r13b.shot == nil, "manual shot override must pause heli: " .. tostring(r13b.shot))
+
+-- 11. Mode normalization accepts heli.
+assert(D.normalize_mode("Heli") == "heli", "normalize_mode must accept heli")
+assert(D.normalize_mode("bogus") == nil, "normalize_mode must reject bogus")
+
+print("AUTO_DIRECTOR_HELI_OK")
+"""
 
 # Scenario 1: a close midfield battle outscores a lonely (air-time-decayed)
 # leader, and cars stationary for >4 s are never selected during RACING.
@@ -2477,7 +2629,11 @@ print("PLAYER_ARRAY_ROSTER_OK count=3 upgraded=true")
         """director.lua is pure Lua and exports the agreed wiring contract."""
         src = (RACECAM / "director.lua").read_text(encoding="utf-8")
         for needle in (
-            "D.MODES = { off = true, shots = true, full = true }",
+            "D.MODES = { off = true, shots = true, full = true, heli = true }",
+            "function D:_choose_target_heli(",
+            "function D:_step_heli(",
+            "heli_min_change_s",
+            "math.exp",
             "function D.normalize_mode(",
             "function D.new(",
             "function D:reset()",
@@ -2523,6 +2679,12 @@ print("PLAYER_ARRAY_ROSTER_OK count=3 upgraded=true")
         """Remote targets avoid onboard_tcam/side_tracking; streamed ones may use them."""
         self._run_director_harness(
             AUTO_DIRECTOR_REMOTE_HARNESS, "AUTO_DIRECTOR_REMOTE_OK", "autoremote"
+        )
+
+    def test_lua_director_heli_free_roam(self) -> None:
+        """Auto Heli scoring, EMA smoothing, 10 s floor, pool split and fallbacks."""
+        self._run_director_harness(
+            AUTO_DIRECTOR_HELI_HARNESS, "AUTO_DIRECTOR_HELI_OK", "autoheli"
         )
 
 

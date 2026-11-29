@@ -609,6 +609,11 @@ Re-release for test container deployment (no server-side code changes since rc5)
 
 ## Client
 
+### [client/v0.7.0] - 2026-11-29
+
+#### Added
+- Auto Heli: a fourth Auto Director mode for free roam. It keeps the Heli shot locked and rotates the followed driver on a time-weighted activity score (nearby group, in a vehicle, moving, not `bAFK`), changing target at most once every 10 s with immediate switch on AFK/disconnect. Streamed-in players are preferred as targets while out-of-relevancy neighbours still count toward the group score. The panel badge shows the winning factors and the next-cut countdown.
+
 ### [client/v0.6.3] - 2026-11-29
 
 #### Added

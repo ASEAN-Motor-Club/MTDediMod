@@ -420,6 +420,8 @@ local function state_json()
   parts[#parts + 1] = '"director_reason":"' .. jstr((init and init.director_reason) or "") .. '"'
   parts[#parts + 1] = '"director_override_s":' ..
     tostring(tonumber((init and init.director_override_s) or 0) or 0)
+  parts[#parts + 1] = '"director_next_cut_in":' ..
+    tostring(tonumber((init and init.director_next_cut_in) or 0) or 0)
   parts[#parts + 1] = '"hud_mode":"' .. jstr((init and init.hud_mode) or "full") .. '"'
   parts[#parts + 1] = '"overlay_visible":' .. tostring(overlay_visible)
   parts[#parts + 1] = '"native_spectate":' .. native_spectate_state()
@@ -1037,7 +1039,7 @@ local function make_response(req)
       end
       log("CMD " .. cmd .. " " .. args .. " -> " .. last_result)
     elseif cmd == "director" then
-      -- Off | Shots | Full. init validates case-insensitively; anything else
+      -- Off | Shots | Full | Heli. init validates case-insensitively; anything else
       -- is rejected here so the operator can never leave a stale mode behind.
       local init = get_init()
       local mode = nil

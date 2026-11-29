@@ -231,11 +231,12 @@ hr{border:0;border-top:1px solid var(--line);margin:8px 0}
           <label class="tog" title="Auto-Start on Green Light"><input id="auto_start" type="checkbox" onchange="postAutoFlags()"> Auto-Start on Green Light</label>
           <button id="auto_follow" class="tog" title="Follow Race Leader" onclick="toggleFollow()">Follow Leader</button>
           <input id="follow_leader" type="checkbox" onchange="postAutoFlags()" style="display:none">
-          <span class="dir-ctl" title="Auto Director: hands-off camera / contestant selection">
+          <span class="dir-ctl" title="Auto Director: hands-off camera / contestant selection; Auto Heli rotates the followed driver with the Heli shot locked">
             <span class="muted">Auto:</span>
             <button id="dir_off" class="sm-btn on" onclick="setDirector('off')">Off</button>
             <button id="dir_shots" class="sm-btn" onclick="setDirector('shots')">Auto Shots</button>
             <button id="dir_full" class="sm-btn" onclick="setDirector('full')">Auto Full</button>
+            <button id="dir_heli" class="sm-btn" onclick="setDirector('heli')" title="Auto Heli: rotate drivers on the Heli shot, weighted by groups, vehicles and motion (prioritises non-AFK)">Auto Heli</button>
           </span>
         </span>
       </div>
@@ -449,11 +450,11 @@ async function resetSmoothingTune(){
   if(r&&r.smoothing_cfg)syncSmoothingCfg(r.smoothing_cfg);
 }
 
-/* ---- Auto Director: Off / Auto Shots / Auto Full ----
+/* ---- Auto Director: Off / Auto Shots / Auto Full / Auto Heli ----
    Lua owns every decision; the panel only sends the chosen mode and mirrors
    the live reason / manual-override countdown from /api/state. */
-const DIRECTOR_MODES=['off','shots','full'];
-let directorMode='off',directorReason='',directorOverrideS=0;
+const DIRECTOR_MODES=['off','shots','full','heli'];
+let directorMode='off',directorReason='',directorOverrideS=0,directorNextCutIn=0;
 function highlightDirector(mode){
   DIRECTOR_MODES.forEach(m=>{const el=$('dir_'+m);if(el)el.className='sm-btn'+(m===mode?' on':'')});
 }
@@ -466,7 +467,9 @@ function renderDirBadge(){
   const secs=Math.max(0,Math.round(Number(directorOverrideS)||0));
   if(secs>0){b.textContent='OVERRIDE ('+secs+'s)';b.className='badge tally-on-prev';return}
   const reason=String(directorReason||'');
-  b.textContent='AUTO: '+(reason||'idle');
+  const nxt=Math.ceil(Number(directorNextCutIn)||0);
+  const tail=(directorMode==='heli'&&nxt>1)?(' · next '+nxt+'s'):'';
+  b.textContent=(directorMode==='heli'?'HELI: ':'AUTO: ')+(reason||'idle')+tail;
   b.className='badge '+(reason?'tally-on-prog':'tally-off');
 }
 async function setDirector(mode){
@@ -996,6 +999,7 @@ async function poll(){
     directorMode=DIRECTOR_MODES.indexOf(s.director_mode)>=0?s.director_mode:'off';
     directorReason=String(s.director_reason||'');
     directorOverrideS=Number(s.director_override_s)||0;
+    directorNextCutIn=Number(s.director_next_cut_in)||0;
     highlightDirector(directorMode);renderDirBadge();
     const hMode=HUD_MODES.indexOf(s.hud_mode)>=0?s.hud_mode:'full';
     hudMode=hMode;highlightHud(hMode);

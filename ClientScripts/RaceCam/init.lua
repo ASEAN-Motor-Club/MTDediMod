@@ -49,6 +49,7 @@ local M = {
     director_mode = "off",
     director_reason = "",
     director_override_s = 0,
+    director_next_cut_in = 0,
     director = nil,          -- created lazily via Director.new()
     armed = false,           -- M.tick() also observes Core.running
     -- Native Spectate is strictly opt-in and OFF by default. It is an
@@ -166,8 +167,9 @@ function M.set_smoothing_mode(mode)
 end
 
 --- Valid Auto Director modes. Off = hands on the operator; Shots = camera
---- angles only; Full = contestant AND angle selection.
-local DIRECTOR_MODES = { off = true, shots = true, full = true }
+--- angles only; Full = contestant AND angle selection; Heli = free-roam
+--- interestingness target rotation with the Heli shot locked.
+local DIRECTOR_MODES = { off = true, shots = true, full = true, heli = true }
 
 local function clock_s()
     local ok, t = pcall(os.clock)
@@ -195,13 +197,21 @@ function M.set_director_mode(mode)
     local normalized = string.lower(mode)
     if not DIRECTOR_MODES[normalized] then return nil, "invalid mode" end
     M.director_mode = normalized
-    if normalized == "full" then
-        -- Auto Full owns target selection; disengage Follow Leader so
+    if normalized == "full" or normalized == "heli" then
+        -- Both auto modes own target selection; disengage Follow Leader so
         -- automation_tick() does not fight the director for P1.
         M.follow_leader = false
+        if normalized == "heli" then
+            -- full -> heli must not inherit full-mode target_since / EMA state.
+            -- Without this reset the first heli cut is delayed up to 10 s.
+            if M.director and type(M.director.reset) == "function" then
+                pcall(function() M.director:reset() end)
+            end
+        end
     elseif normalized == "off" then
         M.director_reason = ""
         M.director_override_s = 0
+        M.director_next_cut_in = 0          -- step_director stops running when off
         if M.director and type(M.director.reset) == "function" then
             pcall(function() M.director:reset() end)
         end
@@ -477,6 +487,37 @@ end
 local prev_car_pos = {}
 
 local function sample_cars(e, now)
+    -- ONE fresh PlayerState lookup per tick. The roster loop below reuses this
+    -- `pss`; a second e:player_states() call would double the FindFirstOf
+    -- fallback cost (13-31 ms per scan) on every tick.
+    local afk_by_name, self_name = {}, nil
+    local ok_ps_all, pss = pcall(function() return e:player_states() end)
+    if not ok_ps_all or type(pss) ~= "table" then pss = {} end
+    for _, ps in ipairs(pss) do
+        local ok_n, n = pcall(function()
+            if type(e.ps_name) == "function" then return e:ps_name(ps) end
+        end)
+        if ok_n and type(n) == "string" and n ~= "" then
+            local ok_a, a = pcall(function() return ps.Net_bAFK end)
+            afk_by_name[n] = (ok_a and a == true)
+        end
+    end
+    -- Read pc.PlayerState fresh; keep only the name string, never the UObject.
+    local pc = Core and Core.pc
+    if pc then
+        local ok_v, valid = pcall(function()
+            if pc.IsValid then return pc:IsValid() ~= false end
+            return true
+        end)
+        if not ok_v or valid ~= true then pc = nil end
+    end
+    if pc then
+        local ok_self, sn = pcall(function()
+            if not pc.PlayerState then return nil end
+            if type(e.ps_name) == "function" then return e:ps_name(pc.PlayerState) end
+        end)
+        if ok_self and type(sn) == "string" then self_name = sn end
+    end
     local cars, seen = {}, {}
     local function add(obj, streamed_in)
         if not obj then return end
@@ -491,10 +532,10 @@ local function sample_cars(e, now)
         seen[name] = true
         -- Prefer the seated vehicle actor so both position and velocity reflect
         -- the moving car rather than an attached driver capsule.
-        local pose_obj = obj
+        local pose_obj, in_vehicle = obj, nil
         if streamed_in and type(e.seated_vehicle) == "function" then
-            local okv, veh = pcall(function() return e.seated_vehicle(obj) end)
-            if okv and veh then pose_obj = veh end
+            local okv, veh = pcall(function() return e:seated_vehicle(obj) end)
+            if okv and veh then pose_obj, in_vehicle = veh, true end
         end
         local pos = actor_pos(pose_obj) or actor_pos(obj)
         local spd = actor_speed(pose_obj)
@@ -516,17 +557,16 @@ local function sample_cars(e, now)
             streamed_in = streamed_in and true or false,
             spd_cm_s = spd,
             speed = spd,   -- alias: both spellings are consumed by the director
+            in_vehicle = in_vehicle == true,
+            afk = afk_by_name[name] == true,
         }
     end
     local ok_p, pawns = pcall(function() return e:pawns() end)
     if ok_p and type(pawns) == "table" then
         for _, p in ipairs(pawns) do add(p, true) end
     end
-    local ok_s, pss = pcall(function() return e:player_states() end)
-    if ok_s and type(pss) == "table" then
-        for _, ps in ipairs(pss) do add(ps, false) end
-    end
-    return cars
+    for _, ps in ipairs(pss) do add(ps, false) end
+    return cars, self_name
 end
 
 local function director_phase(ev, sd)
@@ -611,13 +651,15 @@ function M.step_director()
     if not ok_ev then ev = nil end
 
     local now = clock_s()
+    local cars, cars_self_name = sample_cars(e, now)
     local snap = {
         now = now,
         mode = M.director_mode,
         event_state = director_phase(ev, sd),
         num_laps = tonumber((sd and sd.num_laps) or (ev and ev.num_laps)) or 0,
         standings = director_standings(sd),
-        cars = sample_cars(e, now),
+        cars = cars,
+        self_name = cars_self_name,
         available_shots = available_shots(e),
         finish_pos = finish_pos(e),
         current_target = e.target_name,
@@ -630,6 +672,7 @@ function M.step_director()
     end
     M.director_reason = res.reason or ""
     M.director_override_s = tonumber(res.override_s) or 0
+    M.director_next_cut_in = tonumber(res.next_cut_in) or 0
 
     if res.target and res.target ~= e.target_name and type(e.set_target_by_name) == "function" then
         pcall(function() e:set_target_by_name(res.target) end)

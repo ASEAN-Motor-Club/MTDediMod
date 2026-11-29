@@ -56,6 +56,8 @@ Double-click **`Install-AMCAdminMod.bat`** inside the Admin Mod zip. The install
 
 > The offline Python plan builder in §4 still works for hand-tuned, repeatable broadcasts, but it is **optional**: paths 1–4 above cover every event without running Python on the game PC.
 
+5. **Auto Heli (free roam)** — With no event running, click **Auto Heli** in the Auto row. It holds the Heli shot and rotates between active players, preferring groups, players in vehicles and players who are moving, never `bAFK`. The target changes at most once every 10 s (AFK/disconnect switches immediately). The badge names the winning factors and the next-cut countdown.
+
 ---
 
 ## Experimental Native Spectate (opt-in builds only)
