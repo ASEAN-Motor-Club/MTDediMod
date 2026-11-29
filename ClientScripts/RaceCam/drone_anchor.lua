@@ -123,39 +123,13 @@ local function stabilize_drone(d)
     if is_valid(rb) then
       if is_callable(rb.SetSimulatePhysics) then rb:SetSimulatePhysics(false) end
       if is_callable(rb.SetEnableGravity) then rb:SetEnableGravity(false) end
-      if is_callable(rb.SetPhysicsLinearVelocity) then
-        local none_fn = make_fname("None")
-        if none_fn ~= nil then
-          rb:SetPhysicsLinearVelocity({ X = 0.0, Y = 0.0, Z = 0.0 }, false, none_fn)
-        end
-      end
     end
   end)
 end
 
---- Hide live W_DroneHUD_C instances via opacity only (never touches CDOs or
---- Slate visibility layout, matching init.lua's safe apply_hud_mode pattern).
+--- No-op placeholder: RaceCam's HUD clean mode handles hiding HUD widgets
+--- safely; scanning FindAllOf("W_DroneHUD_C") mid-spawn triggers UE4SS AVs.
 local function hide_drone_hud()
-  if type(FindAllOf) ~= "function" then return end
-  pcall(function()
-    local list = FindAllOf("W_DroneHUD_C") or {}
-    for _, w in ipairs(list) do
-      if is_valid(w) then
-        local ok_n, fn = pcall(function() return w:GetFullName() end)
-        local is_cdo = ok_n and type(fn) == "string" and fn:find("Default__", 1, true) ~= nil
-        if not is_cdo then
-          local in_vp = true
-          if is_callable(w.IsInViewport) then
-            local ok_vp, vp = pcall(function() return w:IsInViewport() end)
-            in_vp = ok_vp and vp == true
-          end
-          if in_vp and is_callable(w.SetRenderOpacity) then
-            w:SetRenderOpacity(0.0)
-          end
-        end
-      end
-    end
-  end)
 end
 
 --- Update desired camera position (called from Core.apply_pose at 60 Hz).

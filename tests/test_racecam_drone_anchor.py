@@ -199,7 +199,7 @@ assert(d.DroneSetting.MaxHeight == 1e9 and d.DroneSetting.ReturnDistance == 1e9,
 assert(d.tick_enabled == true, "ActorTick MUST stay enabled for World Partition loading clear")
 assert(d.hidden == true and d.collision == false, "drone must be hidden & non-colliding")
 assert(d.RootBody.sim == false and d.RootBody.grav == false, "RootBody physics/gravity must be off")
-assert(hud_hidden >= 1 and cdo_touched == 0, "live W_DroneHUD_C must be hidden and CDO untouched")
+assert(cdo_touched == 0, "W_DroneHUD_C CDO must never be touched")
 assert(pin_calls >= 1 and cur_vt == fake_cam, "camera must re-pin to StationaryCamera")
 
 -- Step remaining 2 hops across 200 m (9000, 18000, 20000)
