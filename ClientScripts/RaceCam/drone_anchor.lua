@@ -39,9 +39,14 @@ local function clock_s()
   return 0
 end
 
+local function is_callable(v)
+  local t = type(v)
+  return t == "function" or t == "userdata"
+end
+
 local function is_valid(obj)
   if not obj then return false end
-  if type(obj.IsValid) ~= "function" then return true end
+  if not is_callable(obj.IsValid) then return true end
   local ok, v = pcall(function() return obj:IsValid() end)
   return ok and v == true
 end
@@ -100,20 +105,20 @@ local function stabilize_drone(d)
       ds.MaxHeight = 1e9
       ds.ReturnDistance = 1e9
     end
-    if type(d.SetActorTickEnabled) == "function" then
+    if is_callable(d.SetActorTickEnabled) then
       d:SetActorTickEnabled(true)
     end
-    if type(d.SetActorHiddenInGame) == "function" then
+    if is_callable(d.SetActorHiddenInGame) then
       d:SetActorHiddenInGame(true)
     end
-    if type(d.SetActorEnableCollision) == "function" then
+    if is_callable(d.SetActorEnableCollision) then
       d:SetActorEnableCollision(false)
     end
     local rb = d.RootBody
     if is_valid(rb) then
-      if type(rb.SetSimulatePhysics) == "function" then rb:SetSimulatePhysics(false) end
-      if type(rb.SetEnableGravity) == "function" then rb:SetEnableGravity(false) end
-      if type(rb.SetPhysicsLinearVelocity) == "function" then
+      if is_callable(rb.SetSimulatePhysics) then rb:SetSimulatePhysics(false) end
+      if is_callable(rb.SetEnableGravity) then rb:SetEnableGravity(false) end
+      if is_callable(rb.SetPhysicsLinearVelocity) then
         rb:SetPhysicsLinearVelocity({ X = 0.0, Y = 0.0, Z = 0.0 }, false, make_fname("None"))
       end
     end
@@ -127,8 +132,8 @@ local function hide_drone_hud()
     local list = FindAllOf("W_DroneHUD_C") or {}
     for _, w in ipairs(list) do
       if is_valid(w) then
-        if type(w.SetRenderOpacity) == "function" then w:SetRenderOpacity(0.0) end
-        if type(w.SetVisibility) == "function" then w:SetVisibility(1) end -- Collapsed
+        if is_callable(w.SetRenderOpacity) then w:SetRenderOpacity(0.0) end
+        if is_callable(w.SetVisibility) then w:SetVisibility(1) end -- Collapsed
       end
     end
   end)
@@ -177,7 +182,7 @@ function M.release(reason)
     local pc = get_pc()
     if pc then
       local ok_d, d = pcall(function() return pc.Drone end)
-      if ok_d and is_valid(d) and type(pc.ServerDestroyDrone) == "function" then
+      if ok_d and is_valid(d) and is_callable(pc.ServerDestroyDrone) then
         local ok_rm = pcall(function() pc:ServerDestroyDrone(d) end)
         if ok_rm then
           S.destroy_calls = S.destroy_calls + 1
@@ -251,7 +256,7 @@ function M.tick(core, armed)
         S.last_spawn_t = now
         S.spawn_attempts = S.spawn_attempts + 1
         S.cur = nil
-        if type(pc.ServerSpawnDrone) == "function" then
+        if is_callable(pc.ServerSpawnDrone) then
           local ok_sp = pcall(function()
             pc:ServerSpawnDrone(make_fname(DRONE_KEY), make_fname(DRONE_ITEM_KEY))
           end)
@@ -322,7 +327,7 @@ function M.tick(core, armed)
         HotData  = { ThrustRatio = 0.0, RateAccel100 = { X = 0.0, Y = 0.0, Z = 0.0 } },
       }
       pcall(function() d:K2_SetActorLocation(mv.Location, false, {}, true) end)
-      if type(pc.ServerSetDroneMovement) == "function" then
+      if is_callable(pc.ServerSetDroneMovement) then
         local ok_m = pcall(function() pc:ServerSetDroneMovement(d, mv) end)
         if ok_m then
           S.move_calls = S.move_calls + 1
