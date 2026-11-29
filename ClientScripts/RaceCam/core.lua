@@ -18,14 +18,43 @@ local function safe(fn, tag)
   return ok
 end
 
+local function is_valid(obj)
+  if not obj then return false end
+  if type(obj.IsValid) ~= "function" then return true end
+  local ok, v = pcall(function() return obj:IsValid() end)
+  return ok and v == true
+end
+
+-- O(1) local controller via GameInstance.LocalPlayers. Never cached here:
+-- the caller uses the userdata only inside its current tick.
+local function my_pc()
+  if type(GetMyPlayerController) ~= "function" then return nil end
+  local ok, pc = pcall(GetMyPlayerController)
+  if ok and is_valid(pc) then return pc end
+  return nil
+end
+
 function Core.acquire()
-  local pcs = FindAllOf("PlayerController") or {}
-  if #pcs < 1 then return "NOPC" end
-  local cams = FindAllOf("CameraActor") or {}
-  if #cams < 1 then return "NOCAM" end
-  Core.pc = pcs[1]
-  Core.cam = cams[1]
-  Core.pawn = Core.pc:K2_GetPawn()
+  -- O(1) controller + its StationaryCamera first; FindAllOf scans the whole
+  -- GUObjectArray (16-22 ms with many streaming levels) and is a fallback only.
+  local pc = my_pc()
+  if not pc then
+    local ok, pcs = pcall(function() return FindAllOf("PlayerController") or {} end)
+    if ok and type(pcs) == "table" and #pcs > 0 and is_valid(pcs[1]) then pc = pcs[1] end
+  end
+  if not is_valid(pc) then return "NOPC" end
+  local cam = nil
+  local ok_cam, station = pcall(function() return pc.StationaryCamera end)
+  if ok_cam and is_valid(station) then cam = station end
+  if not cam then
+    local ok, cams = pcall(function() return FindAllOf("CameraActor") or {} end)
+    if ok and type(cams) == "table" and #cams > 0 and is_valid(cams[1]) then cam = cams[1] end
+  end
+  if not is_valid(cam) then return "NOCAM" end
+  Core.pc = pc
+  Core.cam = cam
+  local ok_pawn, pawn = pcall(function() return pc:K2_GetPawn() end)
+  Core.pawn = ok_pawn and pawn or nil
   if not Core.pawn then return "NOPAWN" end
   return nil
 end
@@ -35,17 +64,69 @@ function Core.apply_pose(pos, rot, fov)
   local cam, pc = Core.cam, Core.pc
   safe(function() cam:K2_SetActorLocation({ X = pos[1], Y = pos[2], Z = pos[3] }, false, {}, false) end, "loc")
   safe(function() cam:K2_SetActorRotation(rot, false) end, "rot")
-  safe(function() pc:SetViewTargetWithBlend(cam, 0, 0, 0, false) end, "view")
+  safe(function()
+    if not pc.GetViewTarget or pc:GetViewTarget() ~= cam then
+      pc:SetViewTargetWithBlend(cam, 0, 0, 0, false)
+    end
+  end, "view")
   local cc = cam.CameraComponent
   if cc and fov then safe(function() cc:SetFieldOfView(fov) end, "fov") end
 end
 
+--- Synchronously re-pin RaceCam's active CameraActor while armed. Used by the
+--- native spectate post-hook so server-resent ClientStartSpectatingActor RPCs
+--- cannot flash a frame from the native spectate camera.
+function Core.pin_camera(pc)
+  if Core.rehearsal or not Core.running then return false end
+  local ok, did = pcall(function()
+    local target_pc = pc or Core.pc
+    local cam = Core.cam
+    if not target_pc or (target_pc.IsValid ~= nil and target_pc:IsValid() == false) then return false end
+    if not cam or (cam.IsValid ~= nil and cam:IsValid() == false) then return false end
+    target_pc:SetViewTargetWithBlend(cam, 0, 0, 0, false)
+    return true
+  end)
+  return ok and did == true
+end
+
+--- Bounded post-release camera reclaim for the opt-in native spectate path.
+--- This is NOT a second cinematic camera writer: apply_pose() above remains the
+--- only writer while armed. This runs only from native_spectate.guard_tick()
+--- after a native stop, while disarmed, and re-resolves the local pawn fresh
+--- (never a cached UObject restore target).
+function Core.reclaim_view()
+  if Core.rehearsal then return false end
+  local ok, did = pcall(function()
+    -- O(1) first: GetMyPlayerController via GameInstance.LocalPlayers.
+    local pc = my_pc()
+    if not pc and type(FindFirstOf) == "function" then
+      local ok_f, p = pcall(FindFirstOf, "MotorTownPlayerController")
+      if ok_f and is_valid(p) then pc = p end
+    end
+    if not is_valid(pc) then return false end
+    local pawn = pc.K2_GetPawn and pc:K2_GetPawn() or nil
+    if not is_valid(pawn) then return false end
+    if pc.GetViewTarget and pc:GetViewTarget() ~= pawn then
+      pc:SetViewTargetWithBlend(pawn, 0, 0, 0, false)
+    end
+    return true
+  end)
+  return ok and did == true
+end
+
 function Core.stop()
+  -- Release an owned native spectate session BEFORE restoring the camera.
+  -- The module only sends a stop for a session it requested on this controller
+  -- identity, so unrelated preexisting spectating is never touched.
+  local ns = _G.RACECAM_NATIVE_SPECTATE
+  if ns and type(ns.release) == "function" then
+    safe(function() ns.release("core_stop") end, "native_spectate_release")
+  end
   Core.running = false
   Core.gen = (Core.gen or 0) + 1
-  if Core.pc and Core.pawn then
-    safe(function() Core.pc:SetViewTargetWithBlend(Core.pawn, 0, 0, 0, false) end, "restore")
-  end
+  -- Respawn or native spectate may have changed possession since acquire().
+  -- Never dereference the cached restore pawn/controller here.
+  Core.reclaim_view()
   Core.mode = nil
   log("stopped frame=" .. tostring(Core.n or 0))
 end
