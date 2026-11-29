@@ -263,7 +263,7 @@ class PanelSourceTests(unittest.TestCase):
                         "A arm · S start · X stop · 1-9 trigger shot · Alt+1-9 target contestant"]:
             with self.subTest(snippet=snippet):
                 self.assertIn(snippet, self.html)
-        for snippet in ["setTimeout(poll,700)", "'x-racecam-token'", "DEGRADED", "TARGET LOST",
+        for snippet in ["setTimeout(poll,1500)", "'x-racecam-token'", "DEGRADED", "TARGET LOST",
                         "keydown", "e.key.toLowerCase()", "/^[1-9]$/", "shotHist", "cueList",
                         "op===0", "m.op===2", "op:1", "op:6", "authentication", "sha256b64",
                         "GetSceneList", "GetSceneItemList", "SetCurrentProgramScene",

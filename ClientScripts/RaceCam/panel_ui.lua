@@ -377,7 +377,7 @@ hr{border:0;border-top:1px solid var(--line);margin:8px 0}
 
 <h3>5. Contestants, Automation, Safety/Fail-Safes &amp; OBS</h3>
 <ul>
-<li><strong>One-click Live Leaderboard:</strong> the contestant card refreshes every 700 ms. Each driver button shows <code>P1</code>/<code>P2</code>/<code>P3</code> (gold/silver/bronze) or <code>DQ</code>, lap/gate progress, best lap and a live gap; the active target gets a green border and a <code>● ON AIR</code> pill. Click a driver (or press <code>Alt+1</code>–<code>Alt+9</code>) to switch targets: this automatically unticks <strong>Follow Race Leader</strong> so auto-follow cannot yank the camera back after your cut — tick it again to re-engage. Off-list names go in <strong>Manual target</strong> then <strong>Lock</strong>.</li>
+<li><strong>One-click Live Leaderboard:</strong> the contestant card refreshes every 1500 ms. Each driver button shows <code>P1</code>/<code>P2</code>/<code>P3</code> (gold/silver/bronze) or <code>DQ</code>, lap/gate progress, best lap and a live gap; the active target gets a green border and a <code>● ON AIR</code> pill. Click a driver (or press <code>Alt+1</code>–<code>Alt+9</code>) to switch targets: this automatically unticks <strong>Follow Race Leader</strong> so auto-follow cannot yank the camera back after your cut — tick it again to re-engage. Off-list names go in <strong>Manual target</strong> then <strong>Lock</strong>.</li>
 <li><strong>Automation:</strong> <strong>Auto-Start on Green Light</strong> starts the timed cue sequence when the in-game countdown goes green; <strong>Follow Race Leader</strong> keeps the shot on P1. Both are opt-in — flags are only sent when you tick them.</li>
 <li><strong>Target Lost:</strong> if the followed player disconnects or respawns, RaceCam holds the last camera pose, shows a red <code>TARGET LOST</code> banner, and retries the name every 0.5 s. Select another driver or cut to a non-follow shot (<code>1</code>, <code>2</code>, <code>9</code>) to clear it.</li>
 <li><strong>Rehearsal (<code>R</code>):</strong> cues and timing run but the live camera does not move. OBS <strong>Start record</strong> is blocked while rehearsal is on; <strong>Stop record</strong> still works so a dry run cannot pollute a real recording.</li>
@@ -877,7 +877,7 @@ function rcPos(row){
 }
 function onAirPill(on){return on?' <span class="onair-pill">● ON AIR</span>':''}
 /* Click-safe: only touch the DOM when the compact signature actually changes.
-   700 ms polls must never replace a button under the producer's cursor. */
+   1500 ms polls must never replace a button under the producer's cursor. */
 function renderContestants(state){
   if(state)lastState=state;
   const s=state||lastState||{};
@@ -1048,7 +1048,7 @@ async function poll(){
     verifyEventCtrl(s);
   }catch(e){}
   if((++pollTick%30)===0)refreshInbox();   // inbox can change while the panel is open
-  setTimeout(poll,700);
+  setTimeout(poll,1500);
 }
 
 /* ---- routePlanner: exact deterministic port of amc-racecam/route_to_shots.py ----
@@ -1989,7 +1989,7 @@ function obsRememberChange(){
 (function boot(){
   $('track_file').addEventListener('change',e=>{const f=e.target.files&&e.target.files[0];if(f)readTrackFile(f)});
   // One delegated handler survives every roster rebuild: a click on any driver
-  // button cuts the target immediately, even between 700 ms polls.
+  // button cuts the target immediately, even between 1500 ms polls.
   $('contestants').addEventListener('click',e=>{
     const t=e&&e.target,btn=t&&t.closest&&t.closest('button[data-rc-target]');
     if(btn)setTargetByName(btn.getAttribute('data-rc-target'));

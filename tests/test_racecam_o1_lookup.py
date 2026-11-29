@@ -256,6 +256,114 @@ assert(e.target ~= tearing_down_pawn, "tearing-down pawn must be cleared")
 print("DISCONNECT_SAFE_OK")
 ''', "DISCONNECT_SAFE_OK", "disconnect")
 
+    def test_list_targets_ttl_cache_avoids_playerarray_rewalk(self) -> None:
+        self._run(r'''
+local Presets = require("RaceCam/presets")
+local Engine = require("RaceCam/shot_engine")
+local fake_now = 100.0
+os.clock = function() return fake_now end
+
+-- Count every read of GameState.PlayerArray: a cache hit must not walk it.
+local reads = 0
+local real_array = {
+  mk_ps("Alice", alice),
+  mk_ps("Bob", bob),
+  mk_ps("Remote", nil),
+}
+local instrumented_gs = setmetatable(
+  { IsValid = function() return true end },
+  { __index = function(_, key)
+      if key == "PlayerArray" then reads = reads + 1; return real_array end
+    end })
+GetCachedWorld = function()
+  return { IsValid = function() return true end, GameState = instrumented_gs }
+end
+
+local Core = { apply_pose = function() end, rehearsal = true }
+local e = Engine.new(Core, Presets, { shots = {} }, nil)
+reset_scans()
+local r1 = e:list_targets(false)
+assert(table.concat(r1, ",") == "Alice,Bob,Remote", "first roster: " .. table.concat(r1, ","))
+assert(reads == 1, "expected one PlayerArray read, got " .. tostring(reads))
+
+fake_now = fake_now + 2.0   -- inside the 2.5 s TTL
+local r2 = e:list_targets(false)
+assert(reads == 1, "TTL cache re-walked PlayerArray: reads=" .. tostring(reads))
+assert(table.concat(r2, ",") == table.concat(r1, ","), "cached roster changed")
+assert_zero_scans("list_targets cache hit")
+
+fake_now = fake_now + 1.0   -- 3.0 s since first call: TTL expired
+local r3 = e:list_targets(false)
+assert(reads == 2, "cache must expire after 2.5 s, reads=" .. tostring(reads))
+assert(table.concat(r3, ",") == table.concat(r1, ","), "refreshed roster changed")
+assert_zero_scans("list_targets cache expiry")
+print("LIST_TARGETS_TTL_CACHE_OK")
+''', "LIST_TARGETS_TTL_CACHE_OK", "ttl_cache")
+
+    def test_list_targets_no_slow_scan_without_game_state(self) -> None:
+        self._run(r'''
+local Presets = require("RaceCam/presets")
+local Engine = require("RaceCam/shot_engine")
+local Core = { apply_pose = function() end, rehearsal = true }
+local e = Engine.new(Core, Presets, { shots = {} }, nil)
+GetCachedWorld = function() return nil end
+GetMyPlayerController = function() return nil end
+
+-- Record every GUObjectArray scan, including the class name requested.
+local scanned = {}
+FindFirstOf = function(cls)
+  find_first_calls = find_first_calls + 1
+  scanned[#scanned + 1] = "first:" .. tostring(cls)
+  return nil
+end
+FindAllOf = function(cls)
+  find_all_calls = find_all_calls + 1
+  scanned[#scanned + 1] = "all:" .. tostring(cls)
+  return {}
+end
+
+reset_scans()
+local r1 = e:list_targets(false)
+assert(type(r1) == "table" and #r1 == 0, "expected empty roster without GameState")
+local r2 = e:list_targets(false)
+assert(type(r2) == "table" and #r2 == 0, "expected empty roster on repeated call")
+assert(#scanned == 0, "slow scan fallback called: " .. table.concat(scanned, ","))
+assert_zero_scans("list_targets(false) without GameState")
+print("LIST_TARGETS_NO_SLOW_SCAN_OK")
+''', "LIST_TARGETS_NO_SLOW_SCAN_OK", "no_slow_scan")
+
+    def test_list_targets_single_pass_ordering(self) -> None:
+        self._run(r'''
+local Presets = require("RaceCam/presets")
+local Engine = require("RaceCam/shot_engine")
+local reads = 0
+local real_array = {
+  mk_ps("Bob", bob),        -- streamed-in, deliberately not alphabetical
+  mk_ps("Zoe", nil),        -- culled remote
+  mk_ps("Alice", alice),    -- streamed-in
+  mk_ps("Aaron", nil),      -- culled remote
+  mk_ps("Bob", bob),        -- duplicate streamed pawn, must be deduped
+}
+local instrumented_gs = setmetatable(
+  { IsValid = function() return true end },
+  { __index = function(_, key)
+      if key == "PlayerArray" then reads = reads + 1; return real_array end
+    end })
+GetCachedWorld = function()
+  return { IsValid = function() return true end, GameState = instrumented_gs }
+end
+
+local Core = { apply_pose = function() end, rehearsal = true }
+local e = Engine.new(Core, Presets, { shots = {} }, nil)
+reset_scans()
+local roster = e:list_targets(false)
+assert(table.concat(roster, ",") == "Bob,Alice,Aaron,Zoe",
+  "streamed pawns must precede sorted remotes: " .. table.concat(roster, ","))
+assert(reads == 1, "single pass over PlayerArray required, reads=" .. tostring(reads))
+assert_zero_scans("list_targets single pass")
+print("LIST_TARGETS_SINGLE_PASS_OK")
+''', "LIST_TARGETS_SINGLE_PASS_OK", "single_pass")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

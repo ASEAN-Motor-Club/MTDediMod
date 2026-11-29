@@ -1272,29 +1272,89 @@ function E.player_states(self)
   return out
 end
 
-function E.list_targets(self)
+-- /api/state polls this roster at high frequency. Walking PlayerArray twice
+-- (pawns() + player_states()) plus the GUObjectArray fallbacks stalls the Game
+-- Thread for tens of milliseconds. Names are plain strings (never UObjects),
+-- so they are safe to reuse for a short TTL.
+local LIST_TARGETS_TTL = 2.5
+local function list_targets_clock()
+  if type(os) == "table" and type(os.clock) == "function" then return os.clock() end
+  return 0.0
+end
+
+function E.list_targets(self, allow_slow_scan)
+  if allow_slow_scan == nil then allow_slow_scan = true end
+  local now = list_targets_clock()
+  local cached_at = self._targets_cache_t
+  if cached_at ~= nil and now >= cached_at and (now - cached_at) < LIST_TARGETS_TTL then
+    return self._targets_cache_value
+  end
+
   local names, seen = {}, {}
-  -- Streamed-in nearby pawns first so they stay at the top of the roster.
-  for _, p in ipairs(self:pawns()) do
-    local n = self:pawn_name(p)
-    if n and not seen[n] then
-      seen[n] = true
-      names[#names + 1] = n
+  local gs = o1_game_state()
+  if gs then
+    local pss = {}
+    if collect_player_array(gs, pss) and #pss > 0 then
+      -- ONE pass over GameState.PlayerArray: streamed-in pawns keep their
+      -- array order at the top; culled remote players are collected for an
+      -- alphabetical tail. This replaces pawns() + player_states() here.
+      local near, near_seen, remote, remote_seen = {}, {}, {}, {}
+      for _, ps in ipairs(pss) do
+        local pawn = streamed_pawn(ps)
+        if pawn then
+          local key = obj_key(pawn)
+          if not near_seen[key] then
+            near_seen[key] = true
+            local n = self:pawn_name(pawn)
+            if n then near[#near + 1] = n end
+          end
+        else
+          local n = self:ps_name(ps)
+          if n and not remote_seen[n] then
+            remote_seen[n] = true
+            remote[#remote + 1] = n
+          end
+        end
+      end
+      table.sort(remote)
+      for _, n in ipairs(near) do
+        if not seen[n] then seen[n] = true names[#names + 1] = n end
+      end
+      for _, n in ipairs(remote) do
+        if not seen[n] then seen[n] = true names[#names + 1] = n end
+      end
     end
   end
-  -- Full-server roster from GameState.PlayerArray (map-wide, outside UE5's
-  -- relevancy bubble).
-  local remote = {}
-  for _, ps in ipairs(self:player_states()) do
-    local n = self:ps_name(ps)
-    if n and not seen[n] then
-      seen[n] = true
-      remote[#remote + 1] = n
+
+  -- Slow GUObjectArray fallbacks are opt-in. /api/state calls
+  -- list_targets(false) and must never scan on the Game Thread.
+  if #names == 0 and allow_slow_scan then
+    local fallback_remote = {}
+    for _, p in ipairs(self:pawns()) do
+      local n = self:pawn_name(p)
+      if n and not seen[n] then
+        seen[n] = true
+        names[#names + 1] = n
+      end
     end
+    for _, ps in ipairs(self:player_states()) do
+      local n = self:ps_name(ps)
+      if n and not seen[n] then
+        seen[n] = true
+        fallback_remote[#fallback_remote + 1] = n
+      end
+    end
+    table.sort(fallback_remote)
+    for _, n in ipairs(fallback_remote) do names[#names + 1] = n end
   end
-  table.sort(remote)
-  for _, n in ipairs(remote) do names[#names + 1] = n end
-  return names
+
+  if #names > 0 then
+    self._targets_cache_t = now
+    self._targets_cache_value = names
+    return names
+  end
+  -- No scan allowed and no live roster: reuse the last known list, if any.
+  return self._targets_cache_value or {}
 end
 
 -- Returns (ok, message): true,"target <name>" on success.

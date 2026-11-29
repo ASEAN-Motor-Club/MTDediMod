@@ -454,7 +454,7 @@ local function state_json()
   parts[#parts + 1] = '"standings":' .. (ok_s and standings_json(active_standings) or "null")
   local targets = {}
   if e and type(e.list_targets) == "function" then
-    local ok, found = pcall(function() return e:list_targets() end)
+    local ok, found = pcall(function() return e:list_targets(false) end)
     if ok and type(found) == "table" then targets = found end
   end
   parts[#parts + 1] = '"targets":' .. idlist(targets)
