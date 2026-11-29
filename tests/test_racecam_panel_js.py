@@ -71,6 +71,8 @@ VALID_IDS = {
     "ev_btn_join", "ev_btn_leave", "ev_btn_close", "ev_auto_cam",
     # Native Spectate (experimental, opt-in)
     "ns_toggle", "ns_status",
+    # Drone Anchor (client-only MTDrone ViewTarget anchor, opt-in)
+    "da_toggle", "da_status",
 }
 
 

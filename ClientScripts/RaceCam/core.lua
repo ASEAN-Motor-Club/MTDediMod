@@ -71,6 +71,10 @@ function Core.apply_pose(pos, rot, fov)
   end, "view")
   local cc = cam.CameraComponent
   if cc and fov then safe(function() cc:SetFieldOfView(fov) end, "fov") end
+  local da = _G.RACECAM_DRONE_ANCHOR
+  if da and type(da.update_target) == "function" then
+    safe(function() da.update_target(pos) end, "drone_anchor_target")
+  end
 end
 
 --- Synchronously re-pin RaceCam's active CameraActor while armed. Used by the
@@ -121,6 +125,10 @@ function Core.stop()
   local ns = _G.RACECAM_NATIVE_SPECTATE
   if ns and type(ns.release) == "function" then
     safe(function() ns.release("core_stop") end, "native_spectate_release")
+  end
+  local da = _G.RACECAM_DRONE_ANCHOR
+  if da and type(da.release) == "function" then
+    safe(function() da.release("core_stop") end, "drone_anchor_release")
   end
   Core.running = false
   Core.gen = (Core.gen or 0) + 1

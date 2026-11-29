@@ -26,6 +26,12 @@ local Director = (okdir and type(DirectorLib) == "table" and DirectorLib) or nil
 local okns, NativeSpectateLib = pcall(require, "RaceCam/native_spectate")
 local NativeSpectate = (okns and type(NativeSpectateLib) == "table" and NativeSpectateLib) or nil
 
+-- Opt-in client-only MTDrone ViewTarget Anchor (OFF by default). Moves server
+-- relevancy and World Partition streaming with the active RaceCam pose while
+-- keeping the broadcaster's character parked.
+local okda, DroneAnchorLib = pcall(require, "RaceCam/drone_anchor")
+local DroneAnchor = (okda and type(DroneAnchorLib) == "table" and DroneAnchorLib) or nil
+
 local okj, JsonLib = pcall(require, "JsonParser")
 local Json = (okj and type(JsonLib) == "table" and JsonLib) or nil
 
@@ -47,6 +53,8 @@ local M = {
     -- Native Spectate is strictly opt-in and OFF by default. It is an
     -- experimental adapter; no replication-rate effect is claimed.
     native_spectate = NativeSpectate,
+    -- Client-only MTDrone ViewTarget Anchor (opt-in, OFF by default).
+    drone_anchor = DroneAnchor,
     -- Broadcast HUD visibility: "full" (default), "tags_only" (hides HUDWidget,
     -- keeps sibling NameTagWidgets visible), or "clean" (hides both).
     hud_mode = "full",
@@ -746,6 +754,9 @@ function M.tick()
     if NativeSpectate and type(NativeSpectate.tick) == "function" then
         pcall(function() NativeSpectate.tick(M.engine, Core, armed) end)
     end
+    if DroneAnchor and type(DroneAnchor.tick) == "function" then
+        pcall(function() DroneAnchor.tick(Core, armed) end)
+    end
     local now = clock_s()
     if now - director_tick.last < 0.5 then return nil end
     director_tick.last = now
@@ -900,6 +911,9 @@ function M.panic_stop()
     if NativeSpectate and type(NativeSpectate.release) == "function" then
         pcall(function() NativeSpectate.release("panic") end)
     end
+    if DroneAnchor and type(DroneAnchor.release) == "function" then
+        pcall(function() DroneAnchor.release("panic") end)
+    end
     return pcall(function() return Core.stop() end) == true
 end
 
@@ -917,8 +931,46 @@ function M.set_native_spectate(args)
     if mode ~= "on" and mode ~= "off" then
         return false, "invalid mode (on|off|toggle)", nil
     end
+    if mode == "on" and DroneAnchor and type(DroneAnchor.set_enabled) == "function" then
+        pcall(function() DroneAnchor.set_enabled(false) end)
+    end
     local st = NativeSpectate.set_enabled(mode == "on", M.engine and M.engine.target_name or nil)
     return true, st.state, st
+end
+
+--- Token-gated operator switch for the client-only MTDrone ViewTarget Anchor.
+---@param args string "on" | "off" | "toggle"
+---@return boolean ok
+---@return string state_or_error
+---@return table? plain status
+function M.set_drone_anchor(args)
+    if not DroneAnchor then return false, "drone anchor unavailable", nil end
+    local mode = tostring(args or ""):lower()
+    if mode == "toggle" then
+        mode = DroneAnchor.status().enabled and "off" or "on"
+    end
+    if mode ~= "on" and mode ~= "off" then
+        return false, "invalid mode (on|off|toggle)", nil
+    end
+    if mode == "on" and NativeSpectate and type(NativeSpectate.set_enabled) == "function" then
+        pcall(function() NativeSpectate.set_enabled(false, nil) end)
+    end
+    local st = DroneAnchor.set_enabled(mode == "on")
+    return true, st.state, st
+end
+
+--- Plain status snapshot for /api/state.
+---@return table
+function M.drone_anchor_status()
+    if DroneAnchor and type(DroneAnchor.status) == "function" then
+        local ok, st = pcall(function() return DroneAnchor.status() end)
+        if ok and type(st) == "table" then return st end
+    end
+    return {
+        enabled = false, state = "off", reason = "module unavailable",
+        owned = false, spawn_attempts = 0, spawn_calls = 0,
+        move_calls = 0, destroy_calls = 0, rpc_errors = 0,
+    }
 end
 
 --- Plain status snapshot for /api/state.

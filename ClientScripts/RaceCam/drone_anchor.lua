@@ -1,0 +1,376 @@
+--- Client-only MTDrone ViewTarget Anchor for RaceCam relevancy & World Partition
+--- streaming (opt-in, OFF by default).
+---
+--- Why this works (verified via binary RE + live staging test):
+---   * ServerSpawnDrone('Sparrow1', 'None') spawns a replicated AMTDrone without
+---     requiring a drone item in inventory and sets PC->Drone + server ViewTarget.
+---   * ServerTick drives FNetViewer (150 m MTRG relevancy) and World Partition
+---     streaming from server ViewTarget while the player's character stays parked.
+---   * PlayerTick checks Drone->bWaitForWorldPartition when PC->Drone ~= nil, so
+---     keeping SetActorTickEnabled(true) clears "LOADING ..." automatically once
+---     the destination cells finish loading.
+---   * ServerSetDroneMovement checks only delta <= 100 m from the drone's prior
+---     position (no server battery or character-distance check), so the client
+---     can step anywhere on the map in <= 90 m hops.
+---
+--- Safety invariants:
+---   * OFF by default; zero RPCs and zero hooks touched until explicitly enabled.
+---   * Mutually exclusive with Native Spectate (coordinated by init.lua).
+---   * Zero cached UObjects across ticks; PC and pc.Drone are resolved fresh.
+---   * Only destroys a drone that this module spawned (S.owned == true).
+---   * Normal player drones are untouched when Drone Anchor is OFF.
+
+local M = {}
+_G.RACECAM_DRONE_ANCHOR = M
+
+local SPAWN_RETRY_S = 2.0
+local MAX_SPAWN_ATTEMPTS = 3
+local HOP_INTERVAL_S = 0.04   -- ~25 Hz while stepping toward camera
+local MAX_HOP_CM = 9000.0     -- 90 m (server cap is 100 m per RPC)
+local DEADBAND_CM = 500.0     -- 5 m (avoid RPC spam when stationary)
+local HUD_HIDE_INTERVAL_S = 0.5
+local DRONE_KEY = "Sparrow1"
+local DRONE_ITEM_KEY = "None"
+
+local function clock_s()
+  if type(os) == "table" and type(os.clock) == "function" then
+    return os.clock()
+  end
+  return 0
+end
+
+local function is_valid(obj)
+  if not obj then return false end
+  if type(obj.IsValid) ~= "function" then return true end
+  local ok, v = pcall(function() return obj:IsValid() end)
+  return ok and v == true
+end
+
+local function get_pc()
+  if type(GetMyPlayerController) == "function" then
+    local ok, pc = pcall(GetMyPlayerController)
+    if ok and is_valid(pc) then return pc end
+  end
+  if type(FindFirstOf) == "function" then
+    local ok, pc = pcall(FindFirstOf, "MotorTownPlayerController")
+    if ok and is_valid(pc) then return pc end
+  end
+  return nil
+end
+
+local function make_fname(s)
+  if type(FName) == "function" then
+    local ok, fn = pcall(FName, s)
+    if ok and fn ~= nil then return fn end
+  end
+  return s
+end
+
+local function new_state()
+  return {
+    enabled = false,
+    state = "off",        -- "off" | "idle" | "spawning" | "active" | "failed"
+    reason = "",
+    owned = false,        -- true only after we send ServerSpawnDrone
+    spawn_attempts = 0,
+    last_spawn_t = -math.huge,
+    last_move_t = -math.huge,
+    last_hud_t = -math.huge,
+    target = nil,         -- plain { X, Y, Z }
+    cur = nil,            -- plain { X, Y, Z }
+    spawn_calls = 0,
+    move_calls = 0,
+    destroy_calls = 0,
+    rpc_errors = 0,
+    hook_registered = false,
+  }
+end
+
+local S = new_state()
+
+--- Override non-replicated client DroneSetting limits and disable physics/gravity
+--- while keeping ActorTick enabled so AMTDrone::Tick clears bWaitForWorldPartition.
+local function stabilize_drone(d)
+  if not is_valid(d) then return end
+  pcall(function()
+    local ds = d.DroneSetting
+    if ds then
+      ds.MaxDistance = 1e9
+      ds.FlightTimeSeconds = 1e9
+      ds.MaxHeight = 1e9
+      ds.ReturnDistance = 1e9
+    end
+    if type(d.SetActorTickEnabled) == "function" then
+      d:SetActorTickEnabled(true)
+    end
+    if type(d.SetActorHiddenInGame) == "function" then
+      d:SetActorHiddenInGame(true)
+    end
+    if type(d.SetActorEnableCollision) == "function" then
+      d:SetActorEnableCollision(false)
+    end
+    local rb = d.RootBody
+    if is_valid(rb) then
+      if type(rb.SetSimulatePhysics) == "function" then rb:SetSimulatePhysics(false) end
+      if type(rb.SetEnableGravity) == "function" then rb:SetEnableGravity(false) end
+      if type(rb.SetPhysicsLinearVelocity) == "function" then
+        rb:SetPhysicsLinearVelocity({ X = 0.0, Y = 0.0, Z = 0.0 }, false, make_fname("None"))
+      end
+    end
+  end)
+end
+
+--- Collapse W_DroneHUD_C so drone overlays never appear on broadcast output.
+local function hide_drone_hud()
+  if type(FindAllOf) ~= "function" then return end
+  pcall(function()
+    local list = FindAllOf("W_DroneHUD_C") or {}
+    for _, w in ipairs(list) do
+      if is_valid(w) then
+        if type(w.SetRenderOpacity) == "function" then w:SetRenderOpacity(0.0) end
+        if type(w.SetVisibility) == "function" then w:SetVisibility(1) end -- Collapsed
+      end
+    end
+  end)
+end
+
+--- Lazily register a post-BeginPlay stabilizer hook for MTDrone. Strictly no-op
+--- unless S.enabled is true so normal player drone flight is never altered.
+local function ensure_spawn_hook()
+  if S.hook_registered then return end
+  if type(NotifyOnNewObject) ~= "function" then return end
+  local ok = pcall(NotifyOnNewObject, "/Script/MotorTown.MTDrone", function(d)
+    if not S.enabled then return end
+    stabilize_drone(d)
+    if type(ExecuteWithDelay) == "function" and type(ExecuteInGameThread) == "function" then
+      ExecuteWithDelay(150, function()
+        ExecuteInGameThread(function()
+          if not S.enabled then return end
+          stabilize_drone(d)
+          hide_drone_hud()
+          local core = _G.RACECAM_CORE
+          if core and core.running and type(core.pin_camera) == "function" then
+            core.pin_camera()
+          end
+        end)
+      end)
+    end
+  end)
+  if ok then S.hook_registered = true end
+end
+
+--- Update desired camera position (called from Core.apply_pose at 60 Hz).
+--- Stores plain numbers only: O(1), zero UObjects, zero RPCs.
+function M.update_target(pos)
+  if type(pos) ~= "table" then return end
+  local x = tonumber(pos[1] or pos.X)
+  local y = tonumber(pos[2] or pos.Y)
+  local z = tonumber(pos[3] or pos.Z)
+  if x and y and z then
+    S.target = { X = x, Y = y, Z = z }
+  end
+end
+
+--- Destroy an owned anchor drone and reset transient flight state.
+function M.release(reason)
+  if S.owned then
+    local pc = get_pc()
+    if pc then
+      local ok_d, d = pcall(function() return pc.Drone end)
+      if ok_d and is_valid(d) and type(pc.ServerDestroyDrone) == "function" then
+        local ok_rm = pcall(function() pc:ServerDestroyDrone(d) end)
+        if ok_rm then
+          S.destroy_calls = S.destroy_calls + 1
+        else
+          S.rpc_errors = S.rpc_errors + 1
+        end
+      end
+    end
+  end
+  S.owned = false
+  S.cur = nil
+  S.spawn_attempts = 0
+  S.last_spawn_t = -math.huge
+  S.last_move_t = -math.huge
+  S.last_hud_t = -math.huge
+  if S.enabled then
+    S.state = "idle"
+    S.reason = tostring(reason or "waiting for arm")
+  else
+    S.state = "off"
+    S.reason = tostring(reason or "")
+  end
+  return M.status()
+end
+
+--- Enable or disable Drone Anchor mode. OFF by default.
+function M.set_enabled(enabled)
+  local want = (enabled == true)
+  if not want then
+    S.enabled = false
+    return M.release("disabled")
+  end
+  S.enabled = true
+  S.spawn_attempts = 0
+  S.last_spawn_t = -math.huge
+  S.state = "idle"
+  S.reason = "armed wait"
+  ensure_spawn_hook()
+  return M.status()
+end
+
+--- Per-frame tick called from init.lua M.tick(armed). Internally throttled.
+function M.tick(core, armed)
+  if not S.enabled then return end
+  local is_rehearsal = (core and core.rehearsal == true)
+  if not armed or is_rehearsal then
+    if S.owned then
+      M.release(is_rehearsal and "rehearsal" or "disarmed")
+    else
+      S.state = "idle"
+      S.reason = is_rehearsal and "paused in rehearsal" or "waiting for arm"
+    end
+    return
+  end
+
+  ensure_spawn_hook()
+  local pc = get_pc()
+  if not pc then
+    S.state = "idle"
+    S.reason = "no local PlayerController"
+    return
+  end
+
+  local now = clock_s()
+  local ok_d, d = pcall(function() return pc.Drone end)
+  local has_drone = ok_d and is_valid(d)
+
+  if not has_drone then
+    if S.spawn_attempts < MAX_SPAWN_ATTEMPTS then
+      if now - S.last_spawn_t >= SPAWN_RETRY_S then
+        S.last_spawn_t = now
+        S.spawn_attempts = S.spawn_attempts + 1
+        S.cur = nil
+        if type(pc.ServerSpawnDrone) == "function" then
+          local ok_sp = pcall(function()
+            pc:ServerSpawnDrone(make_fname(DRONE_KEY), make_fname(DRONE_ITEM_KEY))
+          end)
+          if ok_sp then
+            S.spawn_calls = S.spawn_calls + 1
+            S.owned = true
+            S.state = "spawning"
+            S.reason = "spawning anchor drone (" .. tostring(S.spawn_attempts) .. "/" .. tostring(MAX_SPAWN_ATTEMPTS) .. ")"
+          else
+            S.rpc_errors = S.rpc_errors + 1
+            S.state = "failed"
+            S.reason = "ServerSpawnDrone RPC error"
+          end
+        else
+          S.state = "failed"
+          S.reason = "ServerSpawnDrone unavailable"
+        end
+      end
+    elseif now - S.last_spawn_t >= SPAWN_RETRY_S then
+      S.state = "failed"
+      S.reason = "drone did not spawn (step into open sky and re-toggle)"
+    end
+    return
+  end
+
+  -- Drone is live: stabilize, hide drone HUD, keep RaceCam's camera pinned.
+  stabilize_drone(d)
+  if now - S.last_hud_t >= HUD_HIDE_INTERVAL_S then
+    S.last_hud_t = now
+    hide_drone_hud()
+  end
+  if core and type(core.pin_camera) == "function" then
+    local ok_vt, vt = pcall(function() return pc.GetViewTarget and pc:GetViewTarget() end)
+    if not ok_vt or vt ~= core.cam then
+      core.pin_camera(pc)
+    end
+  end
+
+  -- Seed current position on first tick with live drone.
+  if not S.cur then
+    local ok_l, loc = pcall(function() return d:K2_GetActorLocation() end)
+    if ok_l and loc and loc.X and loc.Y and loc.Z then
+      S.cur = { X = loc.X, Y = loc.Y, Z = loc.Z }
+    end
+  end
+
+  -- Step toward active camera position in <= 90 m hops.
+  if S.target and S.cur and (now - S.last_move_t >= HOP_INTERVAL_S) then
+    local dx = S.target.X - S.cur.X
+    local dy = S.target.Y - S.cur.Y
+    local dz = S.target.Z - S.cur.Z
+    local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if dist > DEADBAND_CM then
+      local nx, ny, nz
+      if dist <= MAX_HOP_CM then
+        nx, ny, nz = S.target.X, S.target.Y, S.target.Z
+      else
+        local scale = MAX_HOP_CM / dist
+        nx = S.cur.X + dx * scale
+        ny = S.cur.Y + dy * scale
+        nz = S.cur.Z + dz * scale
+      end
+      local mv = {
+        Location = { X = nx, Y = ny, Z = nz },
+        Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+        Velocity = { X = 0.0, Y = 0.0, Z = 0.0 },
+        AngVel   = { X = 0.0, Y = 0.0, Z = 0.0 },
+        HotData  = { ThrustRatio = 0.0, RateAccel100 = { X = 0.0, Y = 0.0, Z = 0.0 } },
+      }
+      pcall(function() d:K2_SetActorLocation(mv.Location, false, {}, true) end)
+      if type(pc.ServerSetDroneMovement) == "function" then
+        local ok_m = pcall(function() pc:ServerSetDroneMovement(d, mv) end)
+        if ok_m then
+          S.move_calls = S.move_calls + 1
+          S.cur = { X = nx, Y = ny, Z = nz }
+        else
+          S.rpc_errors = S.rpc_errors + 1
+        end
+      end
+      S.last_move_t = now
+    end
+  end
+
+  S.state = "active"
+  S.reason = "anchored (relevancy + streaming follow camera)"
+end
+
+--- Disarmed guard tick (called from http.lua H.tick) to clean up a late-arriving
+--- owned drone if Core.stop() happened while spawn was still in flight.
+function M.guard_tick()
+  if not S.owned then return end
+  local core = _G.RACECAM_CORE
+  if core and core.running and S.enabled and not core.rehearsal then return end
+  local pc = get_pc()
+  if not pc then return end
+  local ok_d, d = pcall(function() return pc.Drone end)
+  if ok_d and is_valid(d) then
+    M.release("late_cleanup")
+  end
+end
+
+--- Plain status snapshot for /api/state (never contains UObjects).
+function M.status()
+  return {
+    enabled = S.enabled,
+    state = S.state,
+    reason = S.reason,
+    owned = S.owned,
+    spawn_attempts = S.spawn_attempts,
+    spawn_calls = S.spawn_calls,
+    move_calls = S.move_calls,
+    destroy_calls = S.destroy_calls,
+    rpc_errors = S.rpc_errors,
+  }
+end
+
+--- Reset all state (unit test seam).
+function M._reset()
+  S = new_state()
+end
+
+return M

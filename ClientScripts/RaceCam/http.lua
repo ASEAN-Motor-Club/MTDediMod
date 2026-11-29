@@ -8,6 +8,8 @@ local ok_ec, EventControl = pcall(require, "RaceCam/event_control")
 if not ok_ec or type(EventControl) ~= "table" then EventControl = nil end
 local ok_ns, NativeSpectate = pcall(require, "RaceCam/native_spectate")
 if not ok_ns or type(NativeSpectate) ~= "table" then NativeSpectate = nil end
+local ok_da, DroneAnchor = pcall(require, "RaceCam/drone_anchor")
+if not ok_da or type(DroneAnchor) ~= "table" then DroneAnchor = nil end
 local H = {}
 local D = Paths.data_dir()
 
@@ -262,6 +264,28 @@ local standings_payload_cache = { key = nil, t = -math.huge, value = nil }
 --- Test seam for the Lua 5.4 harness; production uses the required module.
 H._event_control = EventControl
 H._native_spectate = NativeSpectate
+H._drone_anchor = DroneAnchor
+
+--- Plain drone anchor status for /api/state. Never a UObject.
+local function drone_anchor_state()
+  local da = H._drone_anchor or DroneAnchor
+  if not da or type(da.status) ~= "function" then
+    return '{"enabled":false,"state":"off","reason":"module unavailable","owned":false,"spawn_attempts":0,"spawn_calls":0,"move_calls":0,"destroy_calls":0,"rpc_errors":0}'
+  end
+  local ok, st = pcall(function() return da.status() end)
+  if not ok or type(st) ~= "table" then
+    return '{"enabled":false,"state":"off","reason":"status unavailable","owned":false,"spawn_attempts":0,"spawn_calls":0,"move_calls":0,"destroy_calls":0,"rpc_errors":0}'
+  end
+  return '{"enabled":' .. tostring(st.enabled and true or false) ..
+    ',"state":"' .. jstr(st.state or "off") .. '"' ..
+    ',"reason":"' .. jstr(st.reason or "") .. '"' ..
+    ',"owned":' .. tostring(st.owned and true or false) ..
+    ',"spawn_attempts":' .. tostring(tonumber(st.spawn_attempts) or 0) ..
+    ',"spawn_calls":' .. tostring(tonumber(st.spawn_calls) or 0) ..
+    ',"move_calls":' .. tostring(tonumber(st.move_calls) or 0) ..
+    ',"destroy_calls":' .. tostring(tonumber(st.destroy_calls) or 0) ..
+    ',"rpc_errors":' .. tostring(tonumber(st.rpc_errors) or 0) .. '}'
+end
 
 --- Plain native spectate status for /api/state. Never a UObject.
 local function native_spectate_state()
@@ -399,6 +423,7 @@ local function state_json()
   parts[#parts + 1] = '"hud_mode":"' .. jstr((init and init.hud_mode) or "full") .. '"'
   parts[#parts + 1] = '"overlay_visible":' .. tostring(overlay_visible)
   parts[#parts + 1] = '"native_spectate":' .. native_spectate_state()
+  parts[#parts + 1] = '"drone_anchor":' .. drone_anchor_state()
   local smoothing = (e and e.smoothing_mode) or (init and init.smoothing_mode) or "normal"
   if type(smoothing) ~= "string" or smoothing == "" then smoothing = "normal" end
   parts[#parts + 1] = '"smoothing":"' .. jstr(smoothing) .. '"'
@@ -520,6 +545,9 @@ local function dispatch(item)
     core.rehearsal = (args == "on" or args == "true" or args == "1")
     if core.rehearsal and NativeSpectate and type(NativeSpectate.release) == "function" then
       pcall(function() NativeSpectate.release("rehearsal") end)
+    end
+    if core.rehearsal and DroneAnchor and type(DroneAnchor.release) == "function" then
+      pcall(function() DroneAnchor.release("rehearsal") end)
     end
     e:log("REHEARSAL " .. (core.rehearsal and "on" or "off"))
     return core.rehearsal and "rehearsal on" or "rehearsal off"
@@ -977,6 +1005,30 @@ local function make_response(req)
         end
       end
       log("CMD " .. cmd .. " " .. args .. " -> " .. last_result)
+    elseif cmd == "drone_anchor" then
+      local mode = tostring(args or ""):lower()
+      if mode ~= "on" and mode ~= "off" and mode ~= "toggle" then
+        code, body = 400, '{"ok":false,"error":"invalid mode"}'
+        last_result = "ERR invalid drone_anchor mode"
+        audit("command", cmd, last_result)
+      else
+        local init = get_init()
+        local ok, accepted, applied, st = false, false, nil, nil
+        if init and type(init.set_drone_anchor) == "function" then
+          ok, accepted, applied, st = pcall(function() return init.set_drone_anchor(mode) end)
+        end
+        if not ok or accepted ~= true or type(st) ~= "table" then
+          code, body = 400, '{"ok":false,"error":"drone anchor unavailable"}'
+          last_result = "ERR drone anchor unavailable"
+          audit("command", cmd, last_result)
+        else
+          last_result = "drone_anchor:" .. tostring(applied)
+          code, body = 200, '{"ok":true,"status":"' .. jstr(last_result) ..
+            '","drone_anchor_state":"' .. jstr(applied) .. '"}'
+          audit("command", cmd, last_result)
+        end
+      end
+      log("CMD " .. cmd .. " " .. args .. " -> " .. last_result)
     elseif cmd == "director" then
       -- Off | Shots | Full. init validates case-insensitively; anything else
       -- is rejected here so the operator can never leave a stale mode behind.
@@ -1145,6 +1197,9 @@ function H.tick()
   -- The existing game-thread loop also handles bounded late native callbacks.
   if NativeSpectate and type(NativeSpectate.guard_tick) == "function" then
     pcall(NativeSpectate.guard_tick)
+  end
+  if DroneAnchor and type(DroneAnchor.guard_tick) == "function" then
+    pcall(DroneAnchor.guard_tick)
   end
   if not server then return false end
   for _ = 1, 8 do
