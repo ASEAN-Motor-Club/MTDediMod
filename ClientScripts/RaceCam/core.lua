@@ -18,9 +18,14 @@ local function safe(fn, tag)
   return ok
 end
 
+local function is_callable(v)
+  local t = type(v)
+  return t == "function" or t == "userdata"
+end
+
 local function is_valid(obj)
   if not obj then return false end
-  if type(obj.IsValid) ~= "function" then return true end
+  if not is_callable(obj.IsValid) then return true end
   local ok, v = pcall(function() return obj:IsValid() end)
   return ok and v == true
 end

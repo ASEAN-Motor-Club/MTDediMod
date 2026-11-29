@@ -210,6 +210,52 @@ assert_zero_scans("Core.acquire")
 print("O1_CORE_OK")
 ''', "O1_CORE_OK", "core")
 
+    def test_disconnected_target_never_dereferenced(self) -> None:
+        self._run(r'''
+local Presets = require("RaceCam/presets")
+local Engine = require("RaceCam/shot_engine")
+local Core = { apply_pose = function() end, rehearsal = true }
+local shot = { id = "chase", kind = "follow", preset = "chase_close", name = "Chase" }
+local e = Engine.new(Core, Presets, { shots = { shot } }, nil)
+
+local bad_calls = 0
+local destroyed_pawn = {
+  IsValid = function() return false end,
+  K2_GetActorLocation = function() bad_calls = bad_calls + 1; error("AV on destroyed pawn loc") end,
+  K2_GetActorRotation = function() bad_calls = bad_calls + 1; error("AV on destroyed pawn rot") end,
+  GetVehicle = function() bad_calls = bad_calls + 1; error("AV on destroyed pawn GetVehicle") end,
+}
+local destroyed_ps = {
+  IsValid = function() return false end,
+  PawnPrivate = destroyed_pawn,
+  Location = { X = 1, Y = 2, Z = 3 },
+}
+local tearing_down_pawn = {
+  IsValid = function() return true end,
+  IsActorBeingDestroyed = function() return true end,
+  K2_GetActorLocation = function() bad_calls = bad_calls + 1; error("AV on tearing-down pawn loc") end,
+  K2_GetActorRotation = function() bad_calls = bad_calls + 1; error("AV on tearing-down pawn rot") end,
+  GetVehicle = function() bad_calls = bad_calls + 1; error("AV on tearing-down pawn GetVehicle") end,
+}
+
+-- Case 1: followed player disconnected -> both pawn & PlayerState invalid
+e.target = destroyed_pawn
+e.target_ps = destroyed_ps
+e.target_name = "DisconnectedPlayer"
+e:pose_of(shot)
+assert(bad_calls == 0, "must never dereference destroyed pawn, got " .. tostring(bad_calls))
+assert(e.target ~= destroyed_pawn and e.target_ps ~= destroyed_ps, "stale target UObjects must be cleared on disconnect")
+
+-- Case 2: actor mid-teardown (IsValid=true but IsActorBeingDestroyed=true)
+e.target = tearing_down_pawn
+e.target_ps = nil
+e.target_name = "TearingDownPlayer"
+e:pose_of(shot)
+assert(bad_calls == 0, "must never dereference tearing-down pawn, got " .. tostring(bad_calls))
+assert(e.target ~= tearing_down_pawn, "tearing-down pawn must be cleared")
+print("DISCONNECT_SAFE_OK")
+''', "DISCONNECT_SAFE_OK", "disconnect")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

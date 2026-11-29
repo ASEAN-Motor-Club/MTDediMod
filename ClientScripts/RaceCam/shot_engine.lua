@@ -307,19 +307,25 @@ end
 -- AttachParent resolves to a live actor exposing the UE actor pose API. Every
 -- probe is pcall-guarded: missing methods or pending-kill UE objects must
 -- never abort a camera tick.
-local function is_live(o)
-  if not o then return false end
-  local ok, live = pcall(function()
-    if type(o.IsValid) == "function" then return o:IsValid() ~= false end
-    if o.IsValid ~= nil then return o.IsValid ~= false end
-    return true
-  end)
-  return ok and live ~= false
-end
-
 local function is_callable(v)
   local t = type(v)
   return t == "function" or t == "userdata"
+end
+
+local function is_live(o)
+  if not o then return false end
+  local ok, live = pcall(function()
+    if is_callable(o.IsValid) then
+      if o:IsValid() == false then return false end
+    elseif o.IsValid ~= nil then
+      if o.IsValid == false then return false end
+    end
+    if is_callable(o.IsActorBeingDestroyed) and o:IsActorBeingDestroyed() == true then
+      return false
+    end
+    return true
+  end)
+  return ok and live == true
 end
 
 local function has_actor_pose(o)
@@ -331,16 +337,16 @@ local function has_actor_pose(o)
 end
 
 local function seated_vehicle(p)
-  if not p then return nil end
+  if not is_live(p) then return nil end
   local ok, candidates = pcall(function()
     local out = {}
-    if p.GetVehicle then out[#out + 1] = p:GetVehicle() end
-    if p.Net_Seat and is_live(p.Net_Seat) and p.Net_Seat.GetOwner then
+    if is_callable(p.GetVehicle) then out[#out + 1] = p:GetVehicle() end
+    if p.Net_Seat and is_live(p.Net_Seat) and is_callable(p.Net_Seat.GetOwner) then
       local own = p.Net_Seat:GetOwner()
       if own then out[#out + 1] = own end
     end
     local parent = nil
-    if p.GetAttachParentActor then parent = p:GetAttachParentActor() end
+    if is_callable(p.GetAttachParentActor) then parent = p:GetAttachParentActor() end
     if not is_live(parent) and p.AttachParent then parent = p.AttachParent end
     if parent then out[#out + 1] = parent end
     return out
@@ -360,9 +366,8 @@ local function pose_actor(p)
 end
 
 local function ps_pawn(ps)
-  if not ps then return nil end
+  if not is_live(ps) then return nil end
   local ok, pp = pcall(function()
-    if ps.IsValid and not ps:IsValid() then return nil end
     return ps.PawnPrivate
   end)
   if ok and has_actor_pose(pp) then return pp end
@@ -370,6 +375,15 @@ local function ps_pawn(ps)
 end
 
 local function target_loc(self)
+  -- Guard cached UObjects BEFORE any property/method access: when a followed
+  -- player disconnects, UE frees their Pawn/Vehicle/PlayerState; dereferencing
+  -- stale UE4SS userdata triggers an uncatchable C++ EXCEPTION_ACCESS_VIOLATION.
+  if self.target_ps and not is_live(self.target_ps) then
+    self.target_ps = nil
+  end
+  if self.target and not is_live(self.target) then
+    self.target = nil
+  end
   -- If we hold a PlayerState, prefer its live PawnPrivate (which is the
   -- driven AMTVehicle like Duro_C when driving, or MTPlayerCharacter_C on foot!)
   -- so we always track the full 60 Hz replicated actor instead of 1.5 Hz
@@ -388,37 +402,45 @@ local function target_loc(self)
     resolve_target(self)
   end
   local p = self.target
-  if p then
+  if p and is_live(p) then
     local actor = pose_actor(p)
-    local ok, loc = pcall(function() return actor:K2_GetActorLocation() end)
-    if ok and loc then
-      self.target_lost = false
-      self.target_lost_since = nil
-      return loc
+    if has_actor_pose(actor) then
+      local ok, loc = pcall(function() return actor:K2_GetActorLocation() end)
+      if ok and loc then
+        self.target_lost = false
+        self.target_lost_since = nil
+        return loc
+      end
     end
     -- Pawn despawned or streamed out of relevancy; try re-resolving (which may
     -- fall back to PlayerState.Location).
     self.target = nil
     self.target_retry_at = 0.0
     resolve_target(self)
-    if self.target then
+    if self.target and is_live(self.target) then
       local a2 = pose_actor(self.target)
-      local ok2, loc2 = pcall(function() return a2:K2_GetActorLocation() end)
-      if ok2 and loc2 then
-        self.target_lost = false
-        self.target_lost_since = nil
-        return loc2
+      if has_actor_pose(a2) then
+        local ok2, loc2 = pcall(function() return a2:K2_GetActorLocation() end)
+        if ok2 and loc2 then
+          self.target_lost = false
+          self.target_lost_since = nil
+          return loc2
+        end
       end
       self.target = nil
     end
+  elseif p then
+    self.target = nil
   end
-  if self.target_ps then
+  if self.target_ps and is_live(self.target_ps) then
     local loc = ps_location(self.target_ps)
     if loc then
       self.target_lost = false
       self.target_lost_since = nil
       return loc
     end
+    self.target_ps = nil
+  elseif self.target_ps then
     self.target_ps = nil
   end
   mark_target_lost(self)
@@ -435,14 +457,16 @@ local function target_state(self, s, preset)
   local actor_ref = p or self.target_ps
   local raw = { loc.X or loc[1] or 0.0, loc.Y or loc[2] or 0.0, loc.Z or loc[3] or 0.0 }
   local fx, fy = 1.0, 0.0
-  if p then
+  if p and is_live(p) then
     -- When seated, sample the vehicle root's yaw, not the driver pawn's: long
     -- / tall vehicles otherwise put the camera off by metres on hairpins.
     local pose_a = pose_actor(p)
-    local okr, rot = pcall(function() return pose_a:K2_GetActorRotation() end)
-    if okr and rot then
-      local yaw = math.rad(rot.Yaw or 0.0)
-      fx, fy = math.cos(yaw), math.sin(yaw)
+    if has_actor_pose(pose_a) then
+      local okr, rot = pcall(function() return pose_a:K2_GetActorRotation() end)
+      if okr and rot then
+        local yaw = math.rad(rot.Yaw or 0.0)
+        fx, fy = math.cos(yaw), math.sin(yaw)
+      end
     end
   elseif self.tgt_filter and self.tgt_filter.fwd then
     fx, fy = self.tgt_filter.fwd[1], self.tgt_filter.fwd[2]
@@ -1079,19 +1103,19 @@ local function o1_game_state()
     if type(GetCachedWorld) ~= "function" then return nil end
     return GetCachedWorld()
   end)
-  if ok_world and world and (type(world.IsValid) ~= "function" or world:IsValid()) then
+  if ok_world and is_live(world) then
     local ok_gs, gs = pcall(function() return world.GameState end)
-    if ok_gs and gs and (type(gs.IsValid) ~= "function" or gs:IsValid()) then return gs end
+    if ok_gs and is_live(gs) then return gs end
   end
   local ok_pc, pc = pcall(function()
     if type(GetMyPlayerController) ~= "function" then return nil end
     return GetMyPlayerController()
   end)
-  if ok_pc and pc and (type(pc.IsValid) ~= "function" or pc:IsValid()) then
+  if ok_pc and is_live(pc) then
     local ok_w, w = pcall(function() return pc:GetWorld() end)
-    if ok_w and w and (type(w.IsValid) ~= "function" or w:IsValid()) then
+    if ok_w and is_live(w) then
       local ok_gs2, gs2 = pcall(function() return w.GameState end)
-      if ok_gs2 and gs2 and (type(gs2.IsValid) ~= "function" or gs2:IsValid()) then return gs2 end
+      if ok_gs2 and is_live(gs2) then return gs2 end
     end
   end
   return nil

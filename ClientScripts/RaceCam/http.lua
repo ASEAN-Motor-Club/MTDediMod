@@ -630,16 +630,23 @@ end
 --- missing global or invalid UObject can never break the HTTP tick. `M._pos_provider`
 --- is a test seam for the Lua 5.4 host harness (and harmless in production).
 local function local_pose()
+  local function _callable(v) local t = type(v); return t == "function" or t == "userdata" end
+  local function _live(o)
+    if not o then return false end
+    if _callable(o.IsValid) then
+      local okv, v = pcall(function() return o:IsValid() end)
+      if not okv or v == false then return false end
+    end
+    return true
+  end
   local ok, res = pcall(function()
     local pc = type(GetMyPlayerController) == "function" and GetMyPlayerController() or nil
-    if not pc then return nil end
-    if type(pc.IsValid) == "function" and pc:IsValid() == false then return nil end
+    if not _live(pc) then return nil end
     local pawn = pc.Pawn
-    if not pawn and type(pc.GetPawn) == "function" then pawn = pc:GetPawn() end
-    if not pawn then return nil end
-    if type(pawn.IsValid) == "function" and pawn:IsValid() == false then return nil end
-    local loc = type(pawn.K2_GetActorLocation) == "function" and pawn:K2_GetActorLocation() or nil
-    local rot = type(pawn.K2_GetActorRotation) == "function" and pawn:K2_GetActorRotation() or nil
+    if not pawn and _callable(pc.GetPawn) then pawn = pc:GetPawn() end
+    if not _live(pawn) then return nil end
+    local loc = _callable(pawn.K2_GetActorLocation) and pawn:K2_GetActorLocation() or nil
+    local rot = _callable(pawn.K2_GetActorRotation) and pawn:K2_GetActorRotation() or nil
     return pose_from(loc, rot)
   end)
   if ok and type(res) == "table" then return res end
