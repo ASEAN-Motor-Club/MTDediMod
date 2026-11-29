@@ -193,12 +193,15 @@ function M.release(reason)
   S.stabilized_name = nil
   S.stabilized_t = -math.huge
   S.restabilized = false
+  if reason == "core_stop" or reason == "panic" then
+    S.enabled = false
+  end
   if S.enabled then
     S.state = "idle"
     S.reason = tostring(reason or "waiting for arm")
   else
     S.state = "off"
-    S.reason = tostring(reason or "")
+    S.reason = tostring(reason or "disabled")
   end
   return M.status()
 end
@@ -213,21 +216,23 @@ function M.set_enabled(enabled)
   S.enabled = true
   S.spawn_attempts = 0
   S.last_spawn_t = -math.huge
-  S.state = "idle"
-  S.reason = "armed wait"
+  S.state = "spawning"
+  S.reason = "spawning anchor drone"
   return M.status()
 end
 
---- Per-frame tick called from init.lua M.tick(armed). Internally throttled.
+--- Per-frame tick called from init.lua M.tick(armed) and http.lua H.tick().
+--- When enabled while disarmed (armed == false), spawns & stabilizes the drone
+--- at the player's loaded pawn and keeps ViewTarget on the pawn so PC->Drone
+--- is already live before Arm moves StationaryCamera away.
 function M.tick(core, armed)
   if not S.enabled then return end
-  local is_rehearsal = (core and core.rehearsal == true)
-  if not armed or is_rehearsal then
+  if core and core.rehearsal == true then
     if S.owned then
-      M.release(is_rehearsal and "rehearsal" or "disarmed")
+      M.release("rehearsal")
     else
       S.state = "idle"
-      S.reason = is_rehearsal and "paused in rehearsal" or "waiting for arm"
+      S.reason = "paused in rehearsal"
     end
     return
   end
@@ -235,7 +240,7 @@ function M.tick(core, armed)
   local pc = get_pc()
   if not pc then
     S.state = "idle"
-    S.reason = "no local PlayerController"
+    S.reason = "no player controller"
     return
   end
 
@@ -244,40 +249,40 @@ function M.tick(core, armed)
   local has_drone = ok_d and is_valid(d)
 
   if not has_drone then
-    if S.spawn_attempts < MAX_SPAWN_ATTEMPTS then
-      if now - S.last_spawn_t >= SPAWN_RETRY_S then
-        S.last_spawn_t = now
-        S.spawn_attempts = S.spawn_attempts + 1
-        S.cur = nil
-        if is_callable(pc.ServerSpawnDrone) then
-          local dk = make_fname(DRONE_KEY)
-          local ik = make_fname(DRONE_ITEM_KEY)
-          if dk == nil or ik == nil then
-            S.state = "failed"
-            S.reason = "FName constructor unavailable"
-          else
-            local ok_sp = pcall(function()
-              pc:ServerSpawnDrone(dk, ik)
-            end)
-            if ok_sp then
-              S.spawn_calls = S.spawn_calls + 1
-              S.owned = true
-              S.state = "spawning"
-              S.reason = "spawning anchor drone (" .. tostring(S.spawn_attempts) .. "/" .. tostring(MAX_SPAWN_ATTEMPTS) .. ")"
-            else
-              S.rpc_errors = S.rpc_errors + 1
-              S.state = "failed"
-              S.reason = "ServerSpawnDrone RPC error"
-            end
-          end
-        else
-          S.state = "failed"
-          S.reason = "ServerSpawnDrone unavailable"
-        end
-      end
-    elseif now - S.last_spawn_t >= SPAWN_RETRY_S then
+    S.cur = nil
+    if S.spawn_attempts >= MAX_SPAWN_ATTEMPTS then
       S.state = "failed"
-      S.reason = "drone did not spawn (step into open sky and re-toggle)"
+      S.reason = "drone did not spawn (stand in open sky and retry)"
+      return
+    end
+    if now - S.last_spawn_t >= SPAWN_RETRY_S then
+      S.last_spawn_t = now
+      S.spawn_attempts = S.spawn_attempts + 1
+      if is_callable(pc.ServerSpawnDrone) then
+        local dk = make_fname(DRONE_KEY)
+        local ik = make_fname(DRONE_ITEM_KEY)
+        if dk == nil or ik == nil then
+          S.state = "failed"
+          S.reason = "FName constructor unavailable"
+        else
+          local ok_sp = pcall(function()
+            pc:ServerSpawnDrone(dk, ik)
+          end)
+          if ok_sp then
+            S.spawn_calls = S.spawn_calls + 1
+            S.owned = true
+            S.state = "spawning"
+            S.reason = "spawning anchor drone (" .. tostring(S.spawn_attempts) .. "/" .. tostring(MAX_SPAWN_ATTEMPTS) .. ")"
+          else
+            S.rpc_errors = S.rpc_errors + 1
+            S.state = "failed"
+            S.reason = "ServerSpawnDrone RPC error"
+          end
+        end
+      else
+        S.state = "failed"
+        S.reason = "ServerSpawnDrone unavailable"
+      end
     end
     return
   end
@@ -286,22 +291,38 @@ function M.tick(core, armed)
   -- (+0.25 s) per drone instance — never spam UFunction/FName calls at 60 Hz.
   local ok_dn, dname = pcall(function() return is_callable(d.GetFullName) and d:GetFullName() or "drone" end)
   local drone_id = (ok_dn and type(dname) == "string") and dname or "drone"
+  local function pin_appropriate_view()
+    if armed and core and type(core.pin_camera) == "function" then
+      core.pin_camera(pc)
+    elseif not armed then
+      -- Pre-armed: keep player viewing their own pawn while anchor holds ready.
+      pcall(function()
+        local pawn = pc.K2_GetPawn and pc:K2_GetPawn() or nil
+        if is_valid(pawn) and is_callable(pc.SetViewTargetWithBlend) then
+          pc:SetViewTargetWithBlend(pawn, 0, 0, 0, false)
+        end
+      end)
+    end
+  end
   if S.stabilized_name ~= drone_id then
     stabilize_drone(d)
     hide_drone_hud()
-    if core and type(core.pin_camera) == "function" then
-      core.pin_camera(pc)
-    end
+    pin_appropriate_view()
     S.stabilized_name = drone_id
     S.stabilized_t = now
     S.restabilized = false
   elseif not S.restabilized and (now - S.stabilized_t >= RESTABILIZE_DELAY_S) then
     stabilize_drone(d)
     hide_drone_hud()
-    if core and type(core.pin_camera) == "function" then
-      core.pin_camera(pc)
-    end
+    pin_appropriate_view()
     S.restabilized = true
+  end
+
+  -- While disarmed, hold the anchor ready at the pawn without stepping.
+  if not armed then
+    S.state = "active"
+    S.reason = "anchor ready (pre-armed)"
+    return
   end
 
   -- Seed current position on first tick with live drone.
@@ -352,12 +373,22 @@ function M.tick(core, armed)
   S.reason = "anchored (relevancy + streaming follow camera)"
 end
 
---- Disarmed guard tick (called from http.lua H.tick) to clean up a late-arriving
---- owned drone if Core.stop() happened while spawn was still in flight.
+--- Guard tick called from http.lua H.tick() even while disarmed.
+--- When Drone Anchor is enabled BEFORE Arm (and not in rehearsal), spawns and
+--- stabilizes the anchor drone right at the player's loaded pawn while keeping
+--- ViewTarget on the pawn, so PC->Drone is ALREADY live before Arm moves
+--- StationaryCamera away. When disabled, cleans up any late-arriving owned drone.
 function M.guard_tick()
-  if not S.owned then return end
   local core = _G.RACECAM_CORE
-  if core and core.running and S.enabled and not core.rehearsal then return end
+  local is_rehearsal = (core and core.rehearsal == true)
+  if S.enabled and not is_rehearsal then
+    if not (core and core.running) then
+      M.tick(core, false)
+    end
+    return
+  end
+  if not S.owned then return end
+  if core and core.running and S.enabled and not is_rehearsal then return end
   local pc = get_pc()
   if not pc then return end
   local ok_d, d = pcall(function() return pc.Drone end)

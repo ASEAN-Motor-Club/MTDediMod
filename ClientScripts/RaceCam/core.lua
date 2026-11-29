@@ -156,13 +156,13 @@ function Core.start(mode, resume)
   Core.mode, Core.last_mode = mode, mode
   Core.n = 0
   Core.running = true
-  if not Core.rehearsal then
-    safe(function() Core.pc:SetViewTargetWithBlend(Core.cam, 0, 0, 0, false) end, "pin")
-  end
   if not resume then
     if mode.init then safe(function() mode.init(Core) end, "init") end
     local ok = safe(function() mode.apply(Core) end, "apply")
     if not ok then Core.stop() return "APPLYERR" end
+  end
+  if not Core.rehearsal then
+    safe(function() Core.pc:SetViewTargetWithBlend(Core.cam, 0, 0, 0, false) end, "pin")
   end
   log("start " .. tostring(os.date()) .. " resume=" .. tostring(resume and true or false) .. " mode=" .. tostring(mode.name))
   LoopInGameThreadAfterFrames(1, function()
