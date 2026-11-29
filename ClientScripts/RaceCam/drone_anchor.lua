@@ -77,6 +77,7 @@ end
 local function new_state()
   return {
     enabled = false,
+    paused_until_arm = false,
     state = "off",        -- "off" | "idle" | "spawning" | "active" | "failed"
     reason = "",
     owned = false,        -- true only after we send ServerSpawnDrone
@@ -193,8 +194,13 @@ function M.release(reason)
   S.stabilized_name = nil
   S.stabilized_t = -math.huge
   S.restabilized = false
-  if reason == "core_stop" or reason == "panic" then
+  if reason == "panic" then
     S.enabled = false
+    S.paused_until_arm = false
+  elseif reason == "core_stop" then
+    -- Stay enabled so the next Arm automatically resumes Drone Anchor,
+    -- but pause pre-arm respawning while disarmed so Stop leaves no drone.
+    S.paused_until_arm = true
   end
   if S.enabled then
     S.state = "idle"
@@ -214,6 +220,7 @@ function M.set_enabled(enabled)
     return M.release("disabled")
   end
   S.enabled = true
+  S.paused_until_arm = false
   S.spawn_attempts = 0
   S.last_spawn_t = -math.huge
   S.state = "spawning"
@@ -227,6 +234,11 @@ end
 --- is already live before Arm moves StationaryCamera away.
 function M.tick(core, armed)
   if not S.enabled then return end
+  if armed then
+    S.paused_until_arm = false
+  elseif S.paused_until_arm then
+    return
+  end
   if core and core.rehearsal == true then
     if S.owned then
       M.release("rehearsal")
@@ -381,7 +393,7 @@ end
 function M.guard_tick()
   local core = _G.RACECAM_CORE
   local is_rehearsal = (core and core.rehearsal == true)
-  if S.enabled and not is_rehearsal then
+  if S.enabled and not is_rehearsal and not S.paused_until_arm then
     if not (core and core.running) then
       M.tick(core, false)
     end
