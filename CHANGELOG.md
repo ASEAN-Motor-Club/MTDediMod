@@ -583,6 +583,20 @@ Re-release for test container deployment (no server-side code changes since rc5)
 
 ## Client
 
+### [client/v0.6.3] - 2026-11-29
+
+#### Added
+- RaceCam broadcast framing v2, telephoto trackside director, Auto Director, and opt-in Native Spectate adapter (#105).
+- Fully automated, client-only `MTDrone` ViewTarget Anchor in RaceCam (`ClientSpawnDroneResponse` hook, hold-on-pawn during first-Arm spawn, `1e9` limits, O(1) `DroneHUD` hide, `K2_TeleportTo` + `ServerSetDroneMovement` tracking, auto-respawn on battery expiry, automatic teardown on Stop/Panic/Rehearsal/Native Spectate) (#107).
+
+#### Changed
+- RaceCam `/api/state` now caches the target roster for 2.5 s using a single-pass O(1) `GameState.PlayerArray` walk without `FindAllOf`/`FindFirstOf` fallbacks, and the panel background poll interval is relaxed from 700 ms to 1500 ms to eliminate Game-Thread hitches (#108).
+
+#### Fixed
+- Prevented client crashes when a followed player disconnects mid-shot by guarding UE4SS `userdata` `IsValid` and `IsActorBeingDestroyed()` before dereferencing cached target UObjects (#107).
+- Isolated the `IsActorBeingDestroyed` check inside `shot_engine.lua`'s `is_live()` so non-`AActor` UObjects (`UWorld`) stay valid and `GameState.PlayerArray` populates the panel roster cleanly (#109).
+- Guarded `streamed_pawn()`, `ps_name()`, and `pawn_name()` with `is_live()` and removed the `ps:GetPawn()` UFunction call in `streamed_pawn()` (reading `ps.PawnPrivate` directly) to prevent `UE4SS+0x456d6` access violations when a `PlayerState` in `PlayerArray` tears down (#111).
+
 ### [client/v0.6.2] - 2026-11-28
 
 #### Added
