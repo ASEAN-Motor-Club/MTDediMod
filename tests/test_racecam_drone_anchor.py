@@ -156,14 +156,10 @@ assert(st.enabled == false and st.state == "off", "must default OFF")
 DA.tick(fake_core, true)
 assert(#spawns == 0 and hook_count == 0, "OFF must not spawn or register hooks")
 
--- Even after enabling then disabling, a player's manual drone is untouched.
+-- Even when enabled, must NEVER register NotifyOnNewObject (constructor-time UObject crash hazard).
 DA.set_enabled(true)
-assert(hook_count == 1, "lazy hook registered on enable")
+assert(hook_count == 0, "must not register NotifyOnNewObject")
 DA.set_enabled(false)
-local player_drone = make_drone(0, 0, 0)
-hook_cb(player_drone)
-assert(player_drone.DroneSetting.MaxDistance == 0, "disabled hook must not mutate player drone")
-assert(player_drone.RootBody.sim == true, "disabled hook must not alter player drone physics")
 print("OK_DEFAULT_OFF")
 '''
         self.assertIn("OK_DEFAULT_OFF", _run_lua(code))
@@ -182,8 +178,9 @@ assert(DA.status().state == "spawning" and DA.status().owned == true)
 local d = make_drone(0, 0, 0)
 fake_pc.Drone = d
 cur_vt = d
-hook_cb(d)
 
+-- First tick with live drone stabilizes, hides HUD, pins camera, and sends hop 1
+advance(0.05); DA.tick(fake_core, true)
 assert(d.DroneSetting.MaxDistance == 1e9 and d.DroneSetting.FlightTimeSeconds == 1e9, "limits not lifted")
 assert(d.DroneSetting.MaxHeight == 1e9 and d.DroneSetting.ReturnDistance == 1e9, "height/return not lifted")
 assert(d.tick_enabled == true, "ActorTick MUST stay enabled for World Partition loading clear")
@@ -192,8 +189,7 @@ assert(d.RootBody.sim == false and d.RootBody.grav == false, "RootBody physics/g
 assert(hud_collapsed >= 1, "W_DroneHUD_C must be collapsed")
 assert(pin_calls >= 1 and cur_vt == fake_cam, "camera must re-pin to StationaryCamera")
 
--- Step 3 hops across 200 m (9000, 18000, 20000)
-advance(0.05); DA.tick(fake_core, true)
+-- Step remaining 2 hops across 200 m (9000, 18000, 20000)
 advance(0.05); DA.tick(fake_core, true)
 advance(0.05); DA.tick(fake_core, true)
 assert(#moves == 3, "expected 3 hops, got " .. tostring(#moves))

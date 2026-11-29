@@ -87,7 +87,6 @@ local function new_state()
     move_calls = 0,
     destroy_calls = 0,
     rpc_errors = 0,
-    hook_registered = false,
   }
 end
 
@@ -137,31 +136,6 @@ local function hide_drone_hud()
       end
     end
   end)
-end
-
---- Lazily register a post-BeginPlay stabilizer hook for MTDrone. Strictly no-op
---- unless S.enabled is true so normal player drone flight is never altered.
-local function ensure_spawn_hook()
-  if S.hook_registered then return end
-  if type(NotifyOnNewObject) ~= "function" then return end
-  local ok = pcall(NotifyOnNewObject, "/Script/MotorTown.MTDrone", function(d)
-    if not S.enabled then return end
-    stabilize_drone(d)
-    if type(ExecuteWithDelay) == "function" and type(ExecuteInGameThread) == "function" then
-      ExecuteWithDelay(150, function()
-        ExecuteInGameThread(function()
-          if not S.enabled then return end
-          stabilize_drone(d)
-          hide_drone_hud()
-          local core = _G.RACECAM_CORE
-          if core and core.running and type(core.pin_camera) == "function" then
-            core.pin_camera()
-          end
-        end)
-      end)
-    end
-  end)
-  if ok then S.hook_registered = true end
 end
 
 --- Update desired camera position (called from Core.apply_pose at 60 Hz).
@@ -220,7 +194,6 @@ function M.set_enabled(enabled)
   S.last_spawn_t = -math.huge
   S.state = "idle"
   S.reason = "armed wait"
-  ensure_spawn_hook()
   return M.status()
 end
 
@@ -238,7 +211,6 @@ function M.tick(core, armed)
     return
   end
 
-  ensure_spawn_hook()
   local pc = get_pc()
   if not pc then
     S.state = "idle"
