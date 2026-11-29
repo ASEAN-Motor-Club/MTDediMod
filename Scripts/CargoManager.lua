@@ -151,7 +151,6 @@ local function DeliveryDemandToTable(demand)
 
   data.CargoType = demand.CargoType
   data.CargoKey = demand.CargoKey:ToString()
-  data.CargoGameplayTagQuery = GameplayTagQueryToTable(demand.CargoGameplayTagQuery)
   data.PaymentMultiplier = demand.PaymentMultiplier
   data.MaxStorage = demand.MaxStorage
 

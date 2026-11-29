@@ -35,13 +35,6 @@ Returns all delivery points in-game. Note that this is a bandwith heavy operatio
           "MaxStorage": 10,
           "CargoKey": "MilitarySupplyBox_01_Empty",
           "PaymentMultiplier": 1.0,
-          "CargoGameplayTagQuery": {
-            "UserDescription": "",
-            "AutoDescription": "",
-            "TokenStreamVersion": 0,
-            "TagDictionary": {},
-            "QueryTokenStream": {}
-          },
           "CargoType": 0
         }
       ],
@@ -369,13 +362,6 @@ Returns a delivery point given the guid in-game. Uses the same queries as above.
         "MaxStorage": 10,
         "CargoKey": "MilitarySupplyBox_01_Empty",
         "PaymentMultiplier": 1.0,
-        "CargoGameplayTagQuery": {
-          "UserDescription": "",
-          "AutoDescription": "",
-          "TokenStreamVersion": 0,
-          "TagDictionary": {},
-          "QueryTokenStream": {}
-        },
         "CargoType": 0
       }
     ],

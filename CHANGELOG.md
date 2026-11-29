@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
+### [server/v0.44.3] - 2026-11-29
+
+#### Changed
+- `GET /delivery/points` no longer serializes `DemandConfigs[].CargoGameplayTagQuery`; the backend reads only `CargoKey` and `PaymentMultiplier`. Response drops from ~233 KB to ~121 KB and the handler from ~28 ms to an estimated ~12 ms.
+
 ### [server/v0.44.2] - 2026-11-28
 
 #### Added
