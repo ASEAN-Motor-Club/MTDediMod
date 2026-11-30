@@ -591,26 +591,23 @@ RegisterHook(
       if not ds:IsValid() then
         return nil
       end
-      for i = 1, #ds.Deliveries do
-        local delivery = ds.Deliveries[i]
-        if delivery and delivery.ID == deliveryId then
-          return {
-            CargoKey = delivery.CargoKey:ToString(),
-            SenderPoint = GuidToString(delivery.SenderPoint.DeliveryPointGuid),
-            ReceiverPoint = GuidToString(delivery.ReceiverPoint.DeliveryPointGuid),
-          }
-        end
-      end
-      return nil
+      -- Native walk: the Lua loop marshals every FMTDelivery (~10 ms at 1.4k
+      -- entries) on the game thread. FindDeliveryById does the same search in
+      -- C++ without struct conversion.
+      return FindDeliveryById(ds, deliveryId)
     end)
     -- Merge only a complete set of string fields; a partial/failed extraction
     -- leaves the original two-field payload untouched.
     if ok and route and type(route.CargoKey) == "string"
-        and type(route.SenderPoint) == "string"
-        and type(route.ReceiverPoint) == "string" then
+        and #route.CargoKey > 0
+        and type(route.SenderPoint) == "string" and #route.SenderPoint == 32
+        and type(route.ReceiverPoint) == "string" and #route.ReceiverPoint == 32 then
       data.CargoKey = route.CargoKey
       data.SenderPoint = route.SenderPoint
       data.ReceiverPoint = route.ReceiverPoint
+      if type(route.NumCargos) == "number" then
+        data.NumCargos = route.NumCargos
+      end
     end
 
     EnqueueWebhookEvent("ServerAcceptDelivery", data)
