@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
+### [server/v0.44.4] - 2026-11-30
+
+#### Added
+- `ServerAcceptDelivery` events now include the delivery's `NumCargos`, so `/jobs` can show in-transit cargo units alongside the haul count.
+- Native `FindDeliveryById(deliverySystem, deliveryId)` Lua binding: resolves the accepted delivery in C++ instead of marshalling all ~1.4k `FMTDelivery` entries in Lua (~10 ms game-thread stall per accept).
+
 ### [server/v0.44.3] - 2026-11-29
 
 #### Changed

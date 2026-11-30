@@ -1,5 +1,7 @@
 #include "dllmain.h"
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <Mod/CppUserModBase.hpp>
 #include <DynamicOutput/DynamicOutput.hpp>
 #include <Unreal/UObjectGlobals.hpp>
@@ -1522,6 +1524,91 @@ auto MotorTownMods::on_lua_start(
 
 		return 1;
 		});
+
+	// FindDeliveryById(deliverySystem, deliveryId) -> table | nil
+	// Walks ds.Deliveries natively. The Lua equivalent marshals every
+	// FMTDelivery into a table (~10 ms at ~1.4k deliveries) and stalls the game
+	// thread on each accept; this read-only walk is microseconds.
+	lua.register_function("FindDeliveryById", [](const LuaMadeSimple::Lua& lua_net) -> int {
+		lua_State* L = lua_net.get_lua_state();
+		if (lua_net.get_stack_size() < 2) {
+			lua_pushnil(L);
+			return 1;
+		}
+
+		auto& ds_lua = lua_net.get_userdata<RC::LuaType::UObject>();
+		auto* ds = ds_lua.get_remote_cpp_object();
+		const int32 target = static_cast<int32>(lua_tointeger(L, 2));
+		if (!ds) { lua_pushnil(L); return 1; }
+
+		auto* arr_prop = static_cast<FArrayProperty*>(PropertyCache::GetObjectProp(ds, STR("Deliveries")));
+		auto* arr = arr_prop ? arr_prop->ContainerPtrToValuePtr<FScriptArray>(ds) : nullptr;
+		auto* inner = arr_prop ? static_cast<FStructProperty*>(arr_prop->GetInner()) : nullptr;
+		if (!arr || !inner) { lua_pushnil(L); return 1; }
+
+		auto strct = inner->GetStruct();
+		auto* id_prop = strct ? PropertyCache::GetStructField(strct, STR("ID")) : nullptr;
+		auto* cargo_prop = strct ? PropertyCache::GetStructField(strct, STR("CargoKey")) : nullptr;
+		auto* sender_prop = strct ? static_cast<FObjectProperty*>(PropertyCache::GetStructField(strct, STR("SenderPoint"))) : nullptr;
+		auto* receiver_prop = strct ? static_cast<FObjectProperty*>(PropertyCache::GetStructField(strct, STR("ReceiverPoint"))) : nullptr;
+		auto* num_prop = strct ? PropertyCache::GetStructField(strct, STR("NumCargos")) : nullptr;
+		if (!id_prop || !cargo_prop || !sender_prop || !receiver_prop || !num_prop) {
+			lua_pushnil(L);
+			return 1;
+		}
+
+		const int32 elem_size = inner->GetElementSize();
+		const int32 count = arr->Num();
+		auto* data = static_cast<uint8*>(arr->GetData());
+		if (!data) { lua_pushnil(L); return 1; }
+
+		// FGuid is four uint32s; format exactly like Lua's GuidToString.
+		auto guid_text = [](UObject* point) -> std::string {
+			if (!point) return {};
+			auto* gp = static_cast<FStructProperty*>(PropertyCache::GetObjectProp(point, STR("DeliveryPointGuid")));
+			if (!gp) return {};
+			auto* raw = static_cast<uint8*>(gp->ContainerPtrToValuePtr<void>(point));
+			if (!raw) return {};
+			uint32 a, b, c, d;
+			std::memcpy(&a, raw, 4);
+			std::memcpy(&b, raw + 4, 4);
+			std::memcpy(&c, raw + 8, 4);
+			std::memcpy(&d, raw + 12, 4);
+			char buf[33];
+			std::snprintf(buf, sizeof(buf), "%08X%08X%08X%08X", a, b, c, d);
+			return std::string(buf);
+		};
+
+		for (int32 i = 0; i < count; ++i) {
+			auto* elem = data + static_cast<size_t>(i) * elem_size;
+			auto* id = id_prop->ContainerPtrToValuePtr<int32>(elem);
+			if (!id || *id != target) continue;
+
+			auto* cargo = cargo_prop->ContainerPtrToValuePtr<FName>(elem);
+			auto* num = num_prop->ContainerPtrToValuePtr<int32>(elem);
+			auto* sender_ptr = sender_prop->ContainerPtrToValuePtr<UObject*>(elem);
+			auto* receiver_ptr = receiver_prop->ContainerPtrToValuePtr<UObject*>(elem);
+			if (!cargo || !num || !sender_ptr || !receiver_ptr) break;
+
+			const std::string cargo_str = to_string(cargo->ToString());
+			const std::string sender_str = guid_text(*sender_ptr);
+			const std::string receiver_str = guid_text(*receiver_ptr);
+
+			lua_createtable(L, 0, 4);
+			lua_pushlstring(L, cargo_str.c_str(), cargo_str.size());
+			lua_setfield(L, -2, "CargoKey");
+			lua_pushlstring(L, sender_str.c_str(), sender_str.size());
+			lua_setfield(L, -2, "SenderPoint");
+			lua_pushlstring(L, receiver_str.c_str(), receiver_str.size());
+			lua_setfield(L, -2, "ReceiverPoint");
+			lua_pushinteger(L, *num);
+			lua_setfield(L, -2, "NumCargos");
+			return 1;
+		}
+
+		lua_pushnil(L);
+		return 1;
+	});
 
 	// EnqueueWebhookEvent(event_name, data_table) -> bool
 	// Emits a Lua-constructed event directly into the C++ EventManager SSE/webhook pipeline.
