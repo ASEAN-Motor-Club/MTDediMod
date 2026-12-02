@@ -116,13 +116,15 @@ namespace VehicleFactorySpawner
             UObject* spawn_point;
             UObject* delivery_point;
             std::string cargo_key;
+            UObject* vehicle_class;
         };
 
         std::vector<PendingEntry> g_pending;
 
         // Wire DeliveryPoint + CargoKey on the live ratio component.
         // Empty string means "component not there yet"; otherwise a status line.
-        auto Wire(UObject* spawn_point, UObject* delivery_point, const TCHAR* cargo_key) -> std::string
+        auto Wire(UObject* spawn_point, UObject* delivery_point, const TCHAR* cargo_key,
+                  UObject* vehicle_class) -> std::string
         {
             UObject* ratio = ReadObjectProp(spawn_point, STR("InventoryRatioComponent"));
             if (!ratio)
@@ -133,12 +135,19 @@ namespace VehicleFactorySpawner
             const bool dp_set = SetObjectProp(ratio, STR("DeliveryPoint"), delivery_point);
             const bool key_set = SetNameProp(ratio, STR("CargoKey"), cargo_key);
 
+            // Activate the point only once the gate is in place: a spawn point that
+            // has a VehicleClass but no working ratio spawns unconditionally and
+            // stampedes the game thread (that is what wedged staging).
+            const bool veh_set = vehicle_class ? SetObjectProp(spawn_point, STR("VehicleClass"), vehicle_class) : false;
+
             std::string out = "dp_set=" + std::string(dp_set ? "1" : "0");
             out += " ratio_dp=" + PropText(ratio, STR("DeliveryPoint"));
             out += " key_set=" + std::string(key_set ? "1" : "0");
             out += " ratio_key=" + PropText(ratio, STR("CargoKey"));
             out += " ratio_input=" + PropText(ratio, STR("bInputInventory"));
             out += " ratio_auto=" + PropText(ratio, STR("bAutoFindNearestDeliveryPoint"));
+            out += " veh_set=" + std::string(veh_set ? "1" : "0");
+            out += " veh=" + PropText(spawn_point, STR("VehicleClass"));
             return out;
         }
     }
@@ -204,19 +213,17 @@ namespace VehicleFactorySpawner
                 return 1;
             }
 
-            const bool veh_set = SetObjectProp(spawn_point, STR("VehicleClass"), vehicle_class);
-
+            // NOTE: VehicleClass is deliberately NOT set here. The point is spawned
+            // inert and only becomes a spawner once its ratio gate is wired.
             std::string status = "spawned=" + to_string(spawn_point->GetName());
-            status += " veh_set=" + std::string(veh_set ? "1" : "0");
-            status += " veh=" + PropText(spawn_point, STR("VehicleClass"));
 
             // The ratio component is created at runtime (BeginPlay), so a freshly
             // spawned actor does not have it yet. Keep the pair queued and let
             // MTVehSpawner_Poll retry until it appears.
-            const std::string wire_status = Wire(spawn_point, dp, to_wstring(cargo_key).c_str());
+            const std::string wire_status = Wire(spawn_point, dp, to_wstring(cargo_key).c_str(), vehicle_class);
             if (wire_status.empty())
             {
-                g_pending.push_back({spawn_point, dp, cargo_key});
+                g_pending.push_back({spawn_point, dp, cargo_key, vehicle_class});
                 status += " ratio=pending";
             }
             else
@@ -249,10 +256,12 @@ namespace VehicleFactorySpawner
                 return 1;
             }
 
-            const std::string wire_status = Wire(sp, dp, to_wstring(cargo_key).c_str());
+            // adopt: activate with whatever class the point already carries
+            UObject* existing_class = ReadObjectProp(sp, STR("VehicleClass"));
+            const std::string wire_status = Wire(sp, dp, to_wstring(cargo_key).c_str(), existing_class);
             if (wire_status.empty())
             {
-                g_pending.push_back({sp, dp, cargo_key});
+                g_pending.push_back({sp, dp, cargo_key, existing_class});
                 l.set_string("adopted=" + to_string(sp->GetName()) + " ratio=pending");
                 return 1;
             }
@@ -271,7 +280,7 @@ namespace VehicleFactorySpawner
                     it = g_pending.erase(it);
                     continue;
                 }
-                const std::string wire_status = Wire(it->spawn_point, it->delivery_point, to_wstring(it->cargo_key).c_str());
+                const std::string wire_status = Wire(it->spawn_point, it->delivery_point, to_wstring(it->cargo_key).c_str(), it->vehicle_class);
                 if (wire_status.empty())
                 {
                     ++it;

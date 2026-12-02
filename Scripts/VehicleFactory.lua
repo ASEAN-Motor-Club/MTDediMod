@@ -27,8 +27,18 @@ local warned_no_native = false
 
 local ADOPT_RADIUS = 2500.0 -- cm; one spawn point per factory
 
+local SPAWN_CLASS = "MTDealerVehicleSpawnPoint"
+
+local function all_spawn_points()
+    local ok, points = pcall(FindAllOf, SPAWN_CLASS)
+    if ok and points and #points > 0 then return points end
+    ok, points = pcall(FindAllOf, "/Script/MotorTown." .. SPAWN_CLASS)
+    if ok and points then return points end
+    return {}
+end
+
 local function find_spawn_point_near(x, y, z)
-    local points = FindAllOf("MTDealerVehicleSpawnPoint") or {}
+    local points = all_spawn_points()
     for _, sp in ipairs(points) do
         if sp and sp:IsValid() then
             local ok, loc = pcall(function() return sp:K2_GetActorLocation() end)
