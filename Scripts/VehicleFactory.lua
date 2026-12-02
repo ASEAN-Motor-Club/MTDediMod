@@ -25,6 +25,24 @@ local POLL_MS = 15000
 local attached = {}
 local warned_no_native = false
 
+local ADOPT_RADIUS = 2500.0 -- cm; one spawn point per factory
+
+local function find_spawn_point_near(x, y, z)
+    local points = FindAllOf("MTDealerVehicleSpawnPoint") or {}
+    for _, sp in ipairs(points) do
+        if sp and sp:IsValid() then
+            local ok, loc = pcall(function() return sp:K2_GetActorLocation() end)
+            if ok and loc then
+                local dx, dy = loc.X - x, loc.Y - y
+                if (dx * dx + dy * dy) <= (ADOPT_RADIUS * ADOPT_RADIUS) then
+                    return sp
+                end
+            end
+        end
+    end
+    return nil
+end
+
 local function attach_for(dp, full_name, spec)
     if attached[full_name] then
         return
@@ -44,6 +62,18 @@ local function attach_for(dp, full_name, spec)
     local x = loc.X + ATTACH_OFFSET_X
     local y = loc.Y + ATTACH_OFFSET_Y
     local z = loc.Z + ATTACH_OFFSET_Z
+
+    -- A spawn point may already stand there (e.g. from before a mod reload):
+    -- adopt it instead of spawning a duplicate.
+    local existing = find_spawn_point_near(x, y, z)
+    if existing then
+        local okw, wstatus = pcall(MTVehSpawner_Wire, existing, dp, spec.key)
+        if okw then
+            attached[full_name] = true
+            log("INFO", "VehicleFactory: %s -> %s", full_name, tostring(wstatus))
+            return
+        end
+    end
 
     local ok2, status = pcall(MTVehSpawner_Attach, dp, x, y, z, spec.class, spec.key)
     if not ok2 then
@@ -79,6 +109,17 @@ tick = function()
     if not ok then
         log("ERROR", "VehicleFactory tick: %s", tostring(err))
     end
+
+    -- Spawn points whose ratio component had not appeared yet at spawn time.
+    if type(MTVehSpawner_Poll) == "function" then
+        local okp, res = pcall(MTVehSpawner_Poll)
+        if okp and res and res ~= "none" then
+            log("INFO", "VehicleFactory wired: %s", tostring(res))
+        elseif not okp then
+            log("ERROR", "VehicleFactory poll: %s", tostring(res))
+        end
+    end
+
     schedule()
 end
 

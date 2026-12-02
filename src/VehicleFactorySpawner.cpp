@@ -1,6 +1,7 @@
 #include "VehicleFactorySpawner.h"
 
 #include <string>
+#include <vector>
 
 #include <Unreal/UObject.hpp>
 #include <Unreal/UObjectGlobals.hpp>
@@ -103,6 +104,43 @@ namespace VehicleFactorySpawner
             }
             return *static_cast<UObject**>(value_ptr);
         }
+
+        auto IsLive(UObject* object) -> bool
+        {
+            return object != nullptr &&
+                   !object->HasAnyFlags(static_cast<EObjectFlags>(RF_BeginDestroyed | RF_FinishDestroyed));
+        }
+
+        struct PendingEntry
+        {
+            UObject* spawn_point;
+            UObject* delivery_point;
+            std::string cargo_key;
+        };
+
+        std::vector<PendingEntry> g_pending;
+
+        // Wire DeliveryPoint + CargoKey on the live ratio component.
+        // Empty string means "component not there yet"; otherwise a status line.
+        auto Wire(UObject* spawn_point, UObject* delivery_point, const TCHAR* cargo_key) -> std::string
+        {
+            UObject* ratio = ReadObjectProp(spawn_point, STR("InventoryRatioComponent"));
+            if (!ratio)
+            {
+                return {};
+            }
+
+            const bool dp_set = SetObjectProp(ratio, STR("DeliveryPoint"), delivery_point);
+            const bool key_set = SetNameProp(ratio, STR("CargoKey"), cargo_key);
+
+            std::string out = "dp_set=" + std::string(dp_set ? "1" : "0");
+            out += " ratio_dp=" + PropText(ratio, STR("DeliveryPoint"));
+            out += " key_set=" + std::string(key_set ? "1" : "0");
+            out += " ratio_key=" + PropText(ratio, STR("CargoKey"));
+            out += " ratio_input=" + PropText(ratio, STR("bInputInventory"));
+            out += " ratio_auto=" + PropText(ratio, STR("bAutoFindNearestDeliveryPoint"));
+            return out;
+        }
     }
 
     void RegisterLuaFunctions(RC::LuaMadeSimple::Lua& lua)
@@ -167,28 +205,82 @@ namespace VehicleFactorySpawner
             }
 
             const bool veh_set = SetObjectProp(spawn_point, STR("VehicleClass"), vehicle_class);
-            UObject* ratio = ReadObjectProp(spawn_point, STR("InventoryRatioComponent"));
-            if (!ratio)
-            {
-                l.set_string("spawned=" + to_string(spawn_point->GetName()) +
-                             " veh_set=" + (veh_set ? "1" : "0") + " err:no-ratio-component");
-                return 1;
-            }
-
-            const bool dp_set = SetObjectProp(ratio, STR("DeliveryPoint"), dp);
-            const bool key_set = SetNameProp(ratio, STR("CargoKey"), to_wstring(cargo_key).c_str());
 
             std::string status = "spawned=" + to_string(spawn_point->GetName());
             status += " veh_set=" + std::string(veh_set ? "1" : "0");
             status += " veh=" + PropText(spawn_point, STR("VehicleClass"));
-            status += " dp_set=" + std::string(dp_set ? "1" : "0");
-            status += " ratio_dp=" + PropText(ratio, STR("DeliveryPoint"));
-            status += " key_set=" + std::string(key_set ? "1" : "0");
-            status += " ratio_key=" + PropText(ratio, STR("CargoKey"));
-            status += " ratio_input=" + PropText(ratio, STR("bInputInventory"));
-            status += " ratio_auto=" + PropText(ratio, STR("bAutoFindNearestDeliveryPoint"));
+
+            // The ratio component is created at runtime (BeginPlay), so a freshly
+            // spawned actor does not have it yet. Keep the pair queued and let
+            // MTVehSpawner_Poll retry until it appears.
+            const std::string wire_status = Wire(spawn_point, dp, to_wstring(cargo_key).c_str());
+            if (wire_status.empty())
+            {
+                g_pending.push_back({spawn_point, dp, cargo_key});
+                status += " ratio=pending";
+            }
+            else
+            {
+                status += " " + wire_status;
+            }
 
             l.set_string(status);
+            return 1;
+        });
+
+        // MTVehSpawner_Wire(spawn_point, delivery_point, cargo_key) -> status
+        // Adopt a spawn point that already exists (e.g. one spawned before a mod
+        // reload) instead of spawning a duplicate.
+        lua.register_function("MTVehSpawner_Wire", [](const RC::LuaMadeSimple::Lua& l) -> int {
+            if (l.get_stack_size() < 3)
+            {
+                l.set_string("err:need 3 args (spawnPoint, dp, cargoKey)");
+                return 1;
+            }
+            auto& sp_ud = l.get_userdata<RC::LuaType::UObject>();
+            auto* sp = sp_ud.get_remote_cpp_object();
+            auto& dp_ud = l.get_userdata<RC::LuaType::UObject>();
+            auto* dp = dp_ud.get_remote_cpp_object();
+            const std::string cargo_key = std::string(l.get_string());
+
+            if (!IsLive(sp) || !IsLive(dp))
+            {
+                l.set_string("err:dead-object");
+                return 1;
+            }
+
+            const std::string wire_status = Wire(sp, dp, to_wstring(cargo_key).c_str());
+            if (wire_status.empty())
+            {
+                g_pending.push_back({sp, dp, cargo_key});
+                l.set_string("adopted=" + to_string(sp->GetName()) + " ratio=pending");
+                return 1;
+            }
+            l.set_string("adopted=" + to_string(sp->GetName()) + " " + wire_status);
+            return 1;
+        });
+
+        // MTVehSpawner_Poll() -> status of any pending spawn points that have since
+        // grown their InventoryRatioComponent ("none" when the queue is empty).
+        lua.register_function("MTVehSpawner_Poll", [](const RC::LuaMadeSimple::Lua& l) -> int {
+            std::string out;
+            for (auto it = g_pending.begin(); it != g_pending.end();)
+            {
+                if (!IsLive(it->spawn_point) || !IsLive(it->delivery_point))
+                {
+                    it = g_pending.erase(it);
+                    continue;
+                }
+                const std::string wire_status = Wire(it->spawn_point, it->delivery_point, to_wstring(it->cargo_key).c_str());
+                if (wire_status.empty())
+                {
+                    ++it;
+                    continue;
+                }
+                out += "[" + to_string(it->spawn_point->GetName()) + " " + wire_status + "]";
+                it = g_pending.erase(it);
+            }
+            l.set_string(out.empty() ? std::string("none") : out);
             return 1;
         });
     }
