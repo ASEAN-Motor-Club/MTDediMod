@@ -185,7 +185,7 @@ namespace VehicleFactorySpawner
             }
 
             auto* sp_class = UObjectGlobals::StaticFindObject<UClass*>(
-                nullptr, nullptr, STR("/Script/MotorTown.MTDealerVehicleSpawnPoint"));
+                nullptr, nullptr, STR("/Game/Objects/Interaction/VehicleDealer_Raven_Production.VehicleDealer_Raven_Production_C"));
             if (!sp_class)
             {
                 l.set_string("err:no-spawn-point-class");
