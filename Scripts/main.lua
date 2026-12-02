@@ -30,6 +30,7 @@ local criminalManager = require("CriminalManager")
 local noTeleportManager = require("NoTeleportManager")
 local balanceManager = require("BalanceManager")
 local strapBlockManager = require("StrapBlockManager")
+local vehicleFactory = require("VehicleFactory")
 
 local function LoadWebserver()
   local status, err = pcall(function()

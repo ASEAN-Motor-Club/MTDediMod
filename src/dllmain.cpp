@@ -24,6 +24,7 @@
 #include "PropertyCache.h"
 #include "AdminHide.h"
 #include "TrafficNormalizer.h"
+#include "VehicleFactorySpawner.h"
 
 using namespace RC;
 using namespace RC::Unreal;
@@ -1714,4 +1715,6 @@ auto MotorTownMods::on_lua_start(
 		lua_net.set_bool(true);
 		return 1;
 	});
+
+	VehicleFactorySpawner::RegisterLuaFunctions(lua);
 }
