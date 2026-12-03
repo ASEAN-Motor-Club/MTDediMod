@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
+### [server/v0.44.4] - 2026-12-03
+
+#### Added
+- Automatic in-game house rent: the `ServerRentHouse` / `ServerRentExtendHouse` hooks still cancel the player's in-game transaction, but the emitted webhook event now lets the backend verify the linked Discord account, check the bank, pay the net cost, float the full rent into the wallet and re-execute the rent through `POST /houses/*/rent` / `POST /houses/*/rent/extend`. `POST /houses/*/rent/extend` accepts an optional `Money` charge, and backend-driven executions tag their event `AutoManaged = true` so the accounting is not applied twice.
+
 ### [server/v0.44.3] - 2026-11-29
 
 #### Changed
