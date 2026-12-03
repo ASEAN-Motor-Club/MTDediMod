@@ -3,6 +3,12 @@ local assetManager = require("AssetManager")
 
 local _allowRentHouse = false
 local _allowExtendRentHouse = false
+-- Set when the current allowed execution was requested by the backend over the
+-- mod webserver (not by the player). The hook then tags its event
+-- `AutoManaged = true`, and the backend skips the accounting because the
+-- blocked-event handler already paid for the rent.
+local _autoManagedRentHouse = false
+local _autoManagedExtendRentHouse = false
 
 ---@param houseGuid string
 ---@return AMTHouse?
@@ -367,6 +373,7 @@ local function HandleRentHouse(session)
     if not pc or not pc:IsValid() then resultMsg = "player_offline"; return end
 
     _allowRentHouse = true
+    _autoManagedRentHouse = true
     pc:ServerRentHouse(house)
     resultMsg = "success"
   end)
@@ -383,6 +390,8 @@ local function HandleExtendRent(session)
     return { error = "Missing CharacterGuid or Seconds in payload" }, nil, 400
   end
 
+  local money = tonumber(data.Money) or 0
+
   local resultMsg = "not_executed"
   local ok, err = pcall(function()
     local house = FindHouseByGuid(houseGuid)
@@ -391,7 +400,8 @@ local function HandleExtendRent(session)
     if not pc or not pc:IsValid() then resultMsg = "player_offline"; return end
 
     _allowExtendRentHouse = true
-    pc:ServerRentExtendHouse(house, 0, data.Seconds)
+    _autoManagedExtendRentHouse = true
+    pc:ServerRentExtendHouse(house, money, data.Seconds)
     resultMsg = "success"
   end)
   if not ok then resultMsg = "error: " .. tostring(err) end
@@ -471,6 +481,8 @@ RegisterHook(
       return
     end
     _allowRentHouse = false
+    local autoManaged = _autoManagedRentHouse
+    _autoManagedRentHouse = false
 
     local playerState = playerController.PlayerState
     if not playerState:IsValid() then return end
@@ -480,6 +492,7 @@ RegisterHook(
     LogOutput("INFO", "ServerRentHouse: player=%s guid=%s house=%s", uniqueId, characterGuid, houseGuid)
     EnqueueWebhookEvent("ServerRentHouse", {
       CharacterGuid = characterGuid, PlayerId = uniqueId, HouseGuid = houseGuid,
+      AutoManaged = autoManaged,
     })
   end
 )
@@ -514,12 +527,14 @@ RegisterHook(
       return
     end
     _allowExtendRentHouse = false
+    local autoManaged = _autoManagedExtendRentHouse
+    _autoManagedExtendRentHouse = false
 
     LogOutput("INFO", "ServerRentExtendHouse (system): player=%s guid=%s house=%s money=%d seconds=%.1f",
       uniqueId, characterGuid, houseGuid, money, seconds)
     EnqueueWebhookEvent("ServerRentExtendHouse", {
       CharacterGuid = characterGuid, PlayerId = uniqueId, HouseGuid = houseGuid,
-      Money = money, Seconds = seconds,
+      Money = money, Seconds = seconds, AutoManaged = autoManaged,
     })
   end
 )
