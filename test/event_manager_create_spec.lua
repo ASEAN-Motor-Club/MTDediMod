@@ -40,7 +40,25 @@ function RegisterHook(...) end
 function RegisterConsoleCommandHandler(...) end
 function RegisterKeyBind(...) end
 function LogOutput(...) end
-function ExecuteInGameThread(fn) fn() end
+-- Queue-aware stub: the mod schedules follow-up work on the game thread.
+-- When gameThreadQueue is a table the callbacks are captured instead of run,
+-- so a spec can simulate a concurrent Net_Events mutation (or a player logout)
+-- between the request and the tick.
+local gameThreadQueue = nil
+function ExecuteInGameThread(fn)
+  if gameThreadQueue then
+    gameThreadQueue[#gameThreadQueue + 1] = fn
+    return
+  end
+  fn()
+end
+local function flushGameThread()
+  local q = gameThreadQueue
+  gameThreadQueue = nil
+  local n = 0
+  for _, fn in ipairs(q or {}) do fn(); n = n + 1 end
+  return n
+end
 local webhooks = {}
 local serverAddEventCalls = 0
 local serverSetRaceSetupCalls = 0
@@ -197,7 +215,8 @@ function GetMotorTownGameState()
 end
 
 local PC = {}
-function PC:IsValid() return true end
+local pcValid = true
+function PC:IsValid() return pcValid end
 function PC:ServerAddEvent(evt)
   serverAddEventCalls = serverAddEventCalls + 1
   if addBehavior == "defer" then return end
@@ -209,8 +228,10 @@ function PC:ServerAddEvent(evt)
     netEvents[#netEvents + 1] = shaped
   end
 end
-function PC:ServerSetEventRaceSetup(...)
+local lastRaceSetupArg = nil
+function PC:ServerSetEventRaceSetup(guid, setup)
   serverSetRaceSetupCalls = serverSetRaceSetupCalls + 1
+  lastRaceSetupArg = setup
 end
 function GetPlayerControllerFromUniqueId(...) return PC end
 
@@ -249,6 +270,9 @@ local function reset(count)
   webhooks = {}
   serverAddEventCalls = 0
   serverSetRaceSetupCalls = 0
+  lastRaceSetupArg = nil
+  pcValid = true
+  gameThreadQueue = nil
   for i = #netEvents, 1, -1 do rawset(netEvents, i, nil) end
   for i = 1, count do
     rawset(netEvents, i, fullGameEvent(string.format("%032X", i), "Existing " .. i))
@@ -348,6 +372,36 @@ end)
 check("ownerless create returns 201", ok5 and code5 == 201)
 check("ownerless setup applied", toStr(netEvents[1].RaceSetup.Route.RouteName) == "Test Route" and netEvents[1].RaceSetup.NumLaps == 2)
 check("ownerless emits ServerAddEvent webhook", #webhooks == 1 and webhooks[1].name == "ServerAddEvent")
+
+-- 6. Queued game-thread callback: the index must be re-resolved when the tick
+--    finally runs (a concurrent insert reorders Net_Events in between), and a
+--    PC that went invalid (owner logged out) must be skipped, not thrown at.
+reset(0)
+gameThreadQueue = {}
+local ok6, _, _, code6 = pcall(function() return EM.HandleCreateNewEvent(session) end)
+check("queued create returns 201", ok6 and code6 == 201)
+check("queued callback not run synchronously", serverSetRaceSetupCalls == 0)
+-- simulate a concurrent insert at index 1 before the queued tick
+local concurrent = fullGameEvent("ABCDEF0123456789ABCDEF0123456789", "Concurrent")
+for i = #netEvents, 1, -1 do rawset(netEvents, i + 1, rawget(netEvents, i)) end
+rawset(netEvents, 1, concurrent)
+pcValid = false
+check("queued tick flushed", flushGameThread() == 1)
+check("queued callback skips invalid PC", serverSetRaceSetupCalls == 0 and lastRaceSetupArg == nil)
+-- Same callback with a live PC: it must target the guid-matched entry, which
+-- is no longer at index 1 after the reorder.
+pcValid = true
+lastRaceSetupArg = nil
+gameThreadQueue = {}
+local ok7, _, _, code7 = pcall(function() return EM.HandleCreateNewEvent(session) end)
+for i = #netEvents, 1, -1 do rawset(netEvents, i + 1, rawget(netEvents, i)) end
+rawset(netEvents, 1, concurrent)
+flushGameThread()
+check("queued callback re-resolves index after reorder",
+  ok7 and code7 == 201 and serverSetRaceSetupCalls == 1
+  and lastRaceSetupArg ~= nil
+  and toStr(lastRaceSetupArg.Route.RouteName) == "Test Route"
+  and lastRaceSetupArg.NumLaps == 2)
 
 print(failures == 0 and "RESULT: OK" or ("RESULT: FAIL (" .. failures .. ")"))
 os.exit(failures == 0 and 0 or 1)

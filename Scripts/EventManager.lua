@@ -154,6 +154,10 @@ local function CreateNewEvent(event)
 
   if eventSystem:IsValid() then
     local guid = StringToGuid(event.EventGuid)
+    -- Payloads may omit EventGuid (schema marks it optional). StringToGuid(nil)
+    -- still yields a usable guid, but lookups must compare STRINGS, or the
+    -- match fails after the event was already appended into Net_Events.
+    local guidString = event.EventGuid or GuidToString(guid)
     local eventType = event.EventType or 1
     local Event = {
       EventName = event.EventName,
@@ -188,9 +192,9 @@ local function CreateNewEvent(event)
 
     -- Resolve by guid, NOT by #Net_Events: a concurrent add/remove can resize
     -- or reorder the array, making the last index wrong or out of range.
-    local last = FindEventIndexByGuid(eventSystem, event.EventGuid)
+    local last = FindEventIndexByGuid(eventSystem, guidString)
     if not last then
-      LogOutput("ERROR", "CreateNewEvent: event %s not found in Net_Events after add (count=%d)", event.EventGuid, #eventSystem.Net_Events)
+      LogOutput("ERROR", "CreateNewEvent: event %s not found in Net_Events after add (count=%d)", guidString, #eventSystem.Net_Events)
       return false, nil
     end
 
@@ -218,26 +222,24 @@ local function CreateNewEvent(event)
       end
 
       eventSystem.Net_Events[last].RaceSetup.NumLaps = event.RaceSetup.NumLaps or 0
-      if PC:IsValid() then
-        ExecuteInGameThread(function()
-          local idx = FindEventIndexByGuid(eventSystem, event.EventGuid)
-          if idx then
-            PC:ServerSetEventRaceSetup(guid, eventSystem.Net_Events[idx].RaceSetup)
-          end
-        end)
-      end
+      ExecuteInGameThread(function()
+        local idx = FindEventIndexByGuid(eventSystem, guidString)
+        -- Re-check PC inside the callback: the player can log out between the
+        -- HTTP request and the queued game-thread tick.
+        if idx and PC:IsValid() then
+          PC:ServerSetEventRaceSetup(guid, eventSystem.Net_Events[idx].RaceSetup)
+        end
+      end)
     elseif eventType == 2 then
       event.CaptureTheFlagSetup = event.CaptureTheFlagSetup or {}
       eventSystem.Net_Events[last].CaptureTheFlagSetup.ScoreToWin = event.CaptureTheFlagSetup.ScoreToWin or 0
       eventSystem.Net_Events[last].CaptureTheFlagSetup.Slowness = event.CaptureTheFlagSetup.Slowness or 0
-      if PC:IsValid() then
-        ExecuteInGameThread(function()
-          local idx = FindEventIndexByGuid(eventSystem, event.EventGuid)
-          if idx then
-            PC:ServerSetEventCaptureFlagSetup(guid, eventSystem.Net_Events[idx].CaptureTheFlagSetup)
-          end
-        end)
-      end
+      ExecuteInGameThread(function()
+        local idx = FindEventIndexByGuid(eventSystem, guidString)
+        if idx and PC:IsValid() then
+          PC:ServerSetEventCaptureFlagSetup(guid, eventSystem.Net_Events[idx].CaptureTheFlagSetup)
+        end
+      end)
     end
 
     -- Emit SSE webhook event manually (matching CreateEventWithoutOwner):
