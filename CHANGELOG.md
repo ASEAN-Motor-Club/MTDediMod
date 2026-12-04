@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
+### [server/v0.44.7] - 2026-12-04
+
+#### Fixed
+- `CreateNewEvent` with no `EventGuid` in the payload appended the event and then answered 400 with an unconfigured event left in `Net_Events`: the fallback key came from `GuidToString(StringToGuid(nil))`, which is `"0000"` for a plain Lua table and never matches the native `FGuid` the engine stores. The generated guid words are now formatted into the same 32-hex string the engine produces.
+- The auto-joined owner entry omitted `FMTEventPlayer.PC`, leaving engine-side start/countdown checks with a player that has no controller. It now carries the resolved controller plus the flag/score defaults.
+
 ### [server/v0.44.6] - 2026-12-04
 
 #### Fixed
