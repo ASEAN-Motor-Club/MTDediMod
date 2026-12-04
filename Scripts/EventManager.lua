@@ -155,9 +155,20 @@ local function CreateNewEvent(event)
   if eventSystem:IsValid() then
     local guid = StringToGuid(event.EventGuid)
     -- Payloads may omit EventGuid (schema marks it optional). StringToGuid(nil)
-    -- still yields a usable guid, but lookups must compare STRINGS, or the
-    -- match fails after the event was already appended into Net_Events.
-    local guidString = event.EventGuid or GuidToString(guid)
+    -- still generates a guid, but it comes back as a PLAIN Lua table, and
+    -- GuidToString deliberately maps plain tables to "0000" — using that as the
+    -- lookup key would never match the native FGuid the engine stores after the
+    -- append. Format the generated guid ourselves.
+    local guidString = event.EventGuid
+    if not guidString then
+      local parts = {}
+      for index, key in ipairs({ "A", "B", "C", "D" }) do
+        local value = guid[key] or 0
+        if value < 0 then value = value + 0x100000000 end
+        parts[index] = string.format("%08X", value)
+      end
+      guidString = table.concat(parts)
+    end
     local eventType = event.EventType or 1
     local Event = {
       EventName = event.EventName,
@@ -258,6 +269,11 @@ local function CreateNewEvent(event)
           UniqueNetId = event.OwnerCharacterId.UniqueNetId
         },
         PlayerName = ownerName,
+        -- FMTEventPlayer carries the owning controller; leaving it null makes
+        -- engine-side start/countdown checks see a player without a PC.
+        PC = PC,
+        bIsHoldingFlag = false,
+        CaptureFlagScore = 0,
         Rank = 0,
         SectionIndex = 0,
         Laps = 0,
