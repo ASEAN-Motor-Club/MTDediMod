@@ -40,8 +40,31 @@ function RegisterHook(...) end
 function RegisterConsoleCommandHandler(...) end
 function RegisterKeyBind(...) end
 function LogOutput(...) end
-function ExecuteInGameThread(fn) fn() end
-function EnqueueWebhookEvent(...) end
+-- Queue-aware stub: the mod schedules follow-up work on the game thread.
+-- When gameThreadQueue is a table the callbacks are captured instead of run,
+-- so a spec can simulate a concurrent Net_Events mutation (or a player logout)
+-- between the request and the tick.
+local gameThreadQueue = nil
+function ExecuteInGameThread(fn)
+  if gameThreadQueue then
+    gameThreadQueue[#gameThreadQueue + 1] = fn
+    return
+  end
+  fn()
+end
+local function flushGameThread()
+  local q = gameThreadQueue
+  gameThreadQueue = nil
+  local n = 0
+  for _, fn in ipairs(q or {}) do fn(); n = n + 1 end
+  return n
+end
+local webhooks = {}
+local serverAddEventCalls = 0
+local serverSetRaceSetupCalls = 0
+function EnqueueWebhookEvent(name, data)
+  webhooks[#webhooks + 1] = { name = name, data = data }
+end
 function GetPlayerGuid(...) return "E603C74946EFF3F8834C9AAB3D0E3181" end
 function GetPlayerUniqueId(...) return "76561198378447512" end
 function CreateInvalidObject()
@@ -117,21 +140,7 @@ RouteToTable = function(route)
 end
 
 local netEvents = newArray()
--- Simulate UE TArray conversion of a plain guid table into a native FGuid.
-local rawNew = getmetatable(netEvents).__newindex
-setmetatable(netEvents, { __index = getmetatable(netEvents).__index, __newindex = function(t, k, v)
-  if type(v) == "table" and type(v.EventGuid) == "table" then v.EventGuid = nativeGuid(v.EventGuid) end
-  rawset(t, k, v)
-end })
 local addBehavior = "append" -- append | defer | insert-first
-
-local EventSystem = {}
-function EventSystem:IsValid() return true end
-function EventSystem:IsA() return true end
-EventSystem.Net_Events = netEvents
-function GetMotorTownGameState()
-  return { IsValid = function() return true end, Net_EventSystem = EventSystem }
-end
 
 local noReward = { IsValid = function() return false end }
 local function fullGameEvent(guidStr, name)
@@ -157,9 +166,59 @@ local function fullGameEvent(guidStr, name)
   }
 end
 
+-- Simulate UE TArray<FMTEvent> struct marshalling when assigning a plain Lua table
+-- into Net_Events: FGuid becomes native FGuid, FStrings get :ToString(), TArrays
+-- get :Empty()/:ForEach(). In "insert-first" mode, also simulate a concurrent
+-- reorder placing the newly appended event at index 1.
+local function marshalEvent(v)
+  if type(v) ~= "table" then return v end
+  if type(v.EventGuid) == "table" and v.EventGuid.__nativeGuid then
+    return v
+  end
+  local shaped = fullGameEvent(guidString(v.EventGuid), type(v.EventName) == "string" and v.EventName or "")
+  shaped.EventType = v.EventType or 1
+  if v.OwnerCharacterId then
+    shaped.OwnerCharacterId = {
+      CharacterGuid = nativeGuid(v.OwnerCharacterId.CharacterGuid),
+      UniqueNetId = type(v.OwnerCharacterId.UniqueNetId) == "string"
+        and gstr(v.OwnerCharacterId.UniqueNetId)
+        or v.OwnerCharacterId.UniqueNetId,
+    }
+  end
+  shaped.bInCountdown = v.bInCountdown or false
+  shaped.State = v.State or 1
+  return shaped
+end
+
+setmetatable(netEvents, { __index = getmetatable(netEvents).__index, __newindex = function(t, k, v)
+  if type(k) == "number" and v ~= nil then
+    local shaped = marshalEvent(v)
+    if addBehavior == "insert-first" and not (type(v.EventGuid) == "table" and v.EventGuid.__nativeGuid) then
+      for i = #t, 1, -1 do
+        rawset(t, i + 1, rawget(t, i))
+      end
+      rawset(t, 1, shaped)
+      return
+    end
+    rawset(t, k, shaped)
+    return
+  end
+  rawset(t, k, v)
+end })
+
+local EventSystem = {}
+function EventSystem:IsValid() return true end
+function EventSystem:IsA() return true end
+EventSystem.Net_Events = netEvents
+function GetMotorTownGameState()
+  return { IsValid = function() return true end, Net_EventSystem = EventSystem }
+end
+
 local PC = {}
-function PC:IsValid() return true end
+local pcValid = true
+function PC:IsValid() return pcValid end
 function PC:ServerAddEvent(evt)
+  serverAddEventCalls = serverAddEventCalls + 1
   if addBehavior == "defer" then return end
   local shaped = fullGameEvent(guidString(evt.EventGuid), "AMC Test")
   shaped.RaceSetup.NumLaps = evt.RaceSetup.NumLaps
@@ -169,7 +228,11 @@ function PC:ServerAddEvent(evt)
     netEvents[#netEvents + 1] = shaped
   end
 end
-function PC:ServerSetEventRaceSetup(...) end
+local lastRaceSetupArg = nil
+function PC:ServerSetEventRaceSetup(guid, setup)
+  serverSetRaceSetupCalls = serverSetRaceSetupCalls + 1
+  lastRaceSetupArg = setup
+end
 function GetPlayerControllerFromUniqueId(...) return PC end
 
 local EM = dofile(root .. "/Scripts/EventManager.lua")
@@ -187,7 +250,7 @@ local payload = {
   RaceSetup = {
     NumLaps = 2,
     VehicleKeys = { "Veh_01" },
-    EngineKeys = {},
+    EngineKeys = { "Eng_01" },
     Route = {
       RouteName = "Test Route",
       Waypoints = {
@@ -203,9 +266,16 @@ local payload = {
 local session = { content = json.stringify(payload), pathComponents = {} }
 
 local function reset(count)
-  for i = #netEvents, 1, -1 do netEvents[i] = nil end
+  addBehavior = "append"
+  webhooks = {}
+  serverAddEventCalls = 0
+  serverSetRaceSetupCalls = 0
+  lastRaceSetupArg = nil
+  pcValid = true
+  gameThreadQueue = nil
+  for i = #netEvents, 1, -1 do rawset(netEvents, i, nil) end
   for i = 1, count do
-    netEvents[i] = fullGameEvent(string.format("%032X", i), "Existing " .. i)
+    rawset(netEvents, i, fullGameEvent(string.format("%032X", i), "Existing " .. i))
   end
 end
 
@@ -221,27 +291,117 @@ local function check(name, cond)
   if not cond then failures = failures + 1 end
 end
 
--- 1. Empty server, add succeeds: setup must land on the created event.
+-- 1. Empty server, direct append: setup and webhook must land on the created event.
 reset(0)
 addBehavior = "append"
-local ok1, _, _, code1 = pcall(function() return EM.HandleCreateNewEvent(session) end)
+local ok1, body1, _, code1 = pcall(function() return EM.HandleCreateNewEvent(session) end)
 check("append create returns 201", ok1 and code1 == 201)
-check("setup on created event", toStr(netEvents[1].RaceSetup.Route.RouteName) == "Test Route")
+check("append created exactly 1 event", #netEvents == 1)
+check("append setup on created event", toStr(netEvents[1].RaceSetup.Route.RouteName) == "Test Route")
+check("append NumLaps applied", netEvents[1].RaceSetup.NumLaps == 2)
+check("append VehicleKeys 1-based", toStr(netEvents[1].RaceSetup.VehicleKeys[1]) == "Veh_01" and netEvents[1].RaceSetup.VehicleKeys[0] == nil)
+check("append EngineKeys 1-based", toStr(netEvents[1].RaceSetup.EngineKeys[1]) == "Eng_01" and netEvents[1].RaceSetup.EngineKeys[0] == nil)
+check("append Waypoints 1-based", netEvents[1].RaceSetup.Route.Waypoints[1] ~= nil and netEvents[1].RaceSetup.Route.Waypoints[0] == nil)
+check("append emits ServerAddEvent webhook with RaceSetup", #webhooks == 1 and webhooks[1].name == "ServerAddEvent" and webhooks[1].data.Event.RaceSetup.NumLaps == 2)
+check("append calls ServerSetEventRaceSetup for valid PC", serverSetRaceSetupCalls == 1)
+check("append response contains created event", ok1 and type(body1) == "table" and #body1.data == 1 and body1.data[1].EventGuid == GUID)
 
--- 2. Deferred add (the prod race): clean failure, no index error.
+-- 2. Deferred PC:ServerAddEvent (the prod 2026-12-04 failure):
+-- PC:ServerAddEvent does not append synchronously, but direct Net_Events append
+-- succeeds with 201 and applies RaceSetup on the guid-matched event.
 reset(0)
 addBehavior = "defer"
-local ok2, _, _, code2 = pcall(function() return EM.HandleCreateNewEvent(session) end)
+local ok2, body2, _, code2 = pcall(function() return EM.HandleCreateNewEvent(session) end)
 check("deferred add does not throw", ok2 == true)
-check("deferred add returns 400", ok2 and code2 == 400)
+check("deferred add returns 201", ok2 and code2 == 201)
+check("deferred add creates event in Net_Events", #netEvents == 1 and GuidToString(netEvents[1].EventGuid) == GUID)
+check("deferred add applies RaceSetup on guid-matched event", toStr(netEvents[1].RaceSetup.Route.RouteName) == "Test Route" and netEvents[1].RaceSetup.NumLaps == 2)
+check("deferred add does not rely on PC:ServerAddEvent", serverAddEventCalls == 0)
+check("deferred add emits ServerAddEvent webhook", #webhooks == 1 and webhooks[1].name == "ServerAddEvent")
+check("deferred add response contains created event", ok2 and type(body2) == "table" and #body2.data == 1 and body2.data[1].EventGuid == GUID)
 
 -- 3. Concurrent insert at index 1: setup must follow the GUID, not #Net_Events.
 reset(2)
 addBehavior = "insert-first"
 local ok3, _, _, code3 = pcall(function() return EM.HandleCreateNewEvent(session) end)
 check("insert-first create returns 201", ok3 and code3 == 201)
-check("setup on guid-matched event[1]", toStr(netEvents[1].RaceSetup.Route.RouteName) == "Test Route")
+check("setup on guid-matched event[1]", toStr(netEvents[1].RaceSetup.Route.RouteName) == "Test Route" and netEvents[1].RaceSetup.NumLaps == 2)
 check("existing event[2] untouched", toStr(netEvents[2].RaceSetup.Route.RouteName) == "")
+check("existing event[3] untouched", toStr(netEvents[3].RaceSetup.Route.RouteName) == "")
+
+-- 4. Waypoint Location -> Translation mapping on owner create path.
+reset(0)
+local locPayload = {
+  EventGuid = GUID,
+  EventName = "Location Mapping Test",
+  EventType = 1,
+  OwnerCharacterId = payload.OwnerCharacterId,
+  RaceSetup = {
+    NumLaps = 3,
+    VehicleKeys = {},
+    EngineKeys = {},
+    Route = {
+      RouteName = "Loc Route",
+      Waypoints = {
+        {
+          Location = { X = 10, Y = 20, Z = 30 },
+          Rotation = { X = 0, Y = 0, Z = 0, W = 1 },
+          Scale3D = { X = 1, Y = 1, Z = 10 },
+        },
+      },
+    },
+  },
+}
+local ok4, _, _, code4 = pcall(function()
+  return EM.HandleCreateNewEvent({ content = json.stringify(locPayload), pathComponents = {} })
+end)
+check("location waypoint create returns 201", ok4 and code4 == 201)
+check("location mapped to Translation at index 1", netEvents[1].RaceSetup.Route.Waypoints[1].Translation.X == 10 and netEvents[1].RaceSetup.Route.Waypoints[0] == nil)
+
+-- 5. Ownerless create path stays consistent.
+reset(0)
+local ownerlessPayload = {
+  EventGuid = GUID,
+  EventName = "Ownerless Test",
+  EventType = 1,
+  RaceSetup = payload.RaceSetup,
+}
+local ok5, _, _, code5 = pcall(function()
+  return EM.HandleCreateNewEvent({ content = json.stringify(ownerlessPayload), pathComponents = {} })
+end)
+check("ownerless create returns 201", ok5 and code5 == 201)
+check("ownerless setup applied", toStr(netEvents[1].RaceSetup.Route.RouteName) == "Test Route" and netEvents[1].RaceSetup.NumLaps == 2)
+check("ownerless emits ServerAddEvent webhook", #webhooks == 1 and webhooks[1].name == "ServerAddEvent")
+
+-- 6. Queued game-thread callback: the index must be re-resolved when the tick
+--    finally runs (a concurrent insert reorders Net_Events in between), and a
+--    PC that went invalid (owner logged out) must be skipped, not thrown at.
+reset(0)
+gameThreadQueue = {}
+local ok6, _, _, code6 = pcall(function() return EM.HandleCreateNewEvent(session) end)
+check("queued create returns 201", ok6 and code6 == 201)
+check("queued callback not run synchronously", serverSetRaceSetupCalls == 0)
+-- simulate a concurrent insert at index 1 before the queued tick
+local concurrent = fullGameEvent("ABCDEF0123456789ABCDEF0123456789", "Concurrent")
+for i = #netEvents, 1, -1 do rawset(netEvents, i + 1, rawget(netEvents, i)) end
+rawset(netEvents, 1, concurrent)
+pcValid = false
+check("queued tick flushed", flushGameThread() == 1)
+check("queued callback skips invalid PC", serverSetRaceSetupCalls == 0 and lastRaceSetupArg == nil)
+-- Same callback with a live PC: it must target the guid-matched entry, which
+-- is no longer at index 1 after the reorder.
+pcValid = true
+lastRaceSetupArg = nil
+gameThreadQueue = {}
+local ok7, _, _, code7 = pcall(function() return EM.HandleCreateNewEvent(session) end)
+for i = #netEvents, 1, -1 do rawset(netEvents, i + 1, rawget(netEvents, i)) end
+rawset(netEvents, 1, concurrent)
+flushGameThread()
+check("queued callback re-resolves index after reorder",
+  ok7 and code7 == 201 and serverSetRaceSetupCalls == 1
+  and lastRaceSetupArg ~= nil
+  and toStr(lastRaceSetupArg.Route.RouteName) == "Test Route"
+  and lastRaceSetupArg.NumLaps == 2)
 
 print(failures == 0 and "RESULT: OK" or ("RESULT: FAIL (" .. failures .. ")"))
 os.exit(failures == 0 and 0 or 1)
