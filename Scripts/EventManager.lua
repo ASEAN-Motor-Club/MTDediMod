@@ -181,21 +181,13 @@ local function CreateNewEvent(event)
       },
       State = 1
     }
-    if PC:IsValid() then
-      PC:ServerAddEvent(Event)
-    else
-      eventSystem.Net_Events[#eventSystem.Net_Events + 1] = Event
-      -- PC not found: hook won't fire, emit SSE event manually so backend tracks it
-      EnqueueWebhookEvent("ServerAddEvent", {
-        CharacterGuid = event.OwnerCharacterId and event.OwnerCharacterId.CharacterGuid or "",
-        PlayerId = event.OwnerCharacterId and event.OwnerCharacterId.UniqueNetId or "",
-        Event = EventToTable(eventSystem.Net_Events[#eventSystem.Net_Events]),
-      })
-    end
+    -- Append directly into Net_Events (matching CreateEventWithoutOwner):
+    -- invoking PC:ServerAddEvent(Event) from Lua on a dedicated server does not
+    -- populate Net_Events, leaving the event missing and breaking /setup_event.
+    eventSystem.Net_Events[#eventSystem.Net_Events + 1] = Event
 
-    -- Resolve by guid, NOT by #Net_Events: ServerAddEvent may not have
-    -- appended yet and a concurrent request can resize the array, making the
-    -- last index wrong or out of range.
+    -- Resolve by guid, NOT by #Net_Events: a concurrent add/remove can resize
+    -- or reorder the array, making the last index wrong or out of range.
     local last = FindEventIndexByGuid(eventSystem, event.EventGuid)
     if not last then
       LogOutput("ERROR", "CreateNewEvent: event %s not found in Net_Events after add (count=%d)", event.EventGuid, #eventSystem.Net_Events)
@@ -228,7 +220,10 @@ local function CreateNewEvent(event)
       eventSystem.Net_Events[last].RaceSetup.NumLaps = event.RaceSetup.NumLaps or 0
       if PC:IsValid() then
         ExecuteInGameThread(function()
-          PC:ServerSetEventRaceSetup(guid, eventSystem.Net_Events[last].RaceSetup)
+          local idx = FindEventIndexByGuid(eventSystem, event.EventGuid)
+          if idx then
+            PC:ServerSetEventRaceSetup(guid, eventSystem.Net_Events[idx].RaceSetup)
+          end
         end)
       end
     elseif eventType == 2 then
@@ -237,10 +232,21 @@ local function CreateNewEvent(event)
       eventSystem.Net_Events[last].CaptureTheFlagSetup.Slowness = event.CaptureTheFlagSetup.Slowness or 0
       if PC:IsValid() then
         ExecuteInGameThread(function()
-          PC:ServerSetEventCaptureFlagSetup(guid, eventSystem.Net_Events[last].CaptureTheFlagSetup)
+          local idx = FindEventIndexByGuid(eventSystem, event.EventGuid)
+          if idx then
+            PC:ServerSetEventCaptureFlagSetup(guid, eventSystem.Net_Events[idx].CaptureTheFlagSetup)
+          end
         end)
       end
     end
+
+    -- Emit SSE webhook event manually (matching CreateEventWithoutOwner):
+    -- PC:ServerAddEvent is not called, so the ServerAddEvent hook does not fire.
+    EnqueueWebhookEvent("ServerAddEvent", {
+      CharacterGuid = event.OwnerCharacterId and event.OwnerCharacterId.CharacterGuid or "",
+      PlayerId = event.OwnerCharacterId and event.OwnerCharacterId.UniqueNetId or "",
+      Event = EventToTable(eventSystem.Net_Events[last]),
+    })
 
     return true, GuidToString(eventSystem.Net_Events[last].EventGuid)
   end
