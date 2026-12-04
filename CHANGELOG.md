@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
+### [server/v0.44.5] - 2026-12-04
+
+#### Fixed
+- `POST /events` (the backend `/setup_event` path) answered HTTP 400 on the dedicated server: `CreateNewEvent` relied on `PC:ServerAddEvent` populating `EventSystem.Net_Events`, which it does not do when invoked from Lua on a dedicated server (`Count=0` afterwards), so every event creation failed with `event <guid> not found in Net_Events after add`. The handler now appends the event directly (`Net_Events[#Net_Events + 1] = Event`), the same pattern `CreateEventWithoutOwner` has always used, and emits the `ServerAddEvent` webhook itself. Race setup is still applied from the guid-matched entry, the queued `ServerSetEventRaceSetup` / `ServerSetEventCaptureFlagSetup` callbacks re-resolve that entry and re-check the player controller, and a payload without `EventGuid` no longer leaves an unmatched event behind.
+
 ### [server/v0.44.4] - 2026-12-03
 
 #### Added
