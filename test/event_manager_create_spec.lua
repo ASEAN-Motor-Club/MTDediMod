@@ -85,6 +85,38 @@ local function newArray(init)
   })
 end
 
+-- Matches the engine: a Players array element read back from the game exposes
+-- PlayerName as an FString-like object with :ToString(), never a raw string.
+local function playerArray()
+  local a = newArray()
+  setmetatable(a, {
+    __index = getmetatable(a).__index,
+    __newindex = function(t, k, v)
+      if type(k) == "number" and type(v) == "table" then
+        if type(v.PlayerName) == "string" then v.PlayerName = gstr(v.PlayerName) end
+        if type(v.CharacterId) == "table" and type(v.CharacterId.UniqueNetId) == "string" then
+          v.CharacterId.UniqueNetId = gstr(v.CharacterId.UniqueNetId)
+        end
+        -- TArray<FMTLapTime>: expose :ForEach like the engine does.
+        if type(v.LapTimes) == "table" and not getmetatable(v.LapTimes) then
+          v.LapTimes = newArray(v.LapTimes)
+        end
+        -- UE struct fields the payload does not set come back zero-initialised,
+        -- never nil. Mirror that so a partial entry serialises like the engine's.
+        v.Rank = v.Rank or 0
+        v.SectionIndex = v.SectionIndex or 0
+        v.Laps = v.Laps or 0
+        v.BestLapTime = v.BestLapTime or 0
+        v.LastSectionTotalTimeSeconds = v.LastSectionTotalTimeSeconds or 0
+        v.Reward_RacingExp = v.Reward_RacingExp or 0
+        v.Reward_Money = v.Reward_Money or { IsValid = function() return false end }
+      end
+      rawset(t, k, v)
+    end,
+  })
+  return a
+end
+
 function gstr(s)
   return setmetatable({}, { __index = { ToString = function() return s end } })
 end
@@ -152,7 +184,7 @@ local function fullGameEvent(guidStr, name)
       CharacterGuid = guid("E603C74946EFF3F8834C9AAB3D0E3181"),
       UniqueNetId = gstr("76561198378447512"),
     },
-    Players = newArray(),
+    Players = playerArray(),
     bInCountdown = false,
     State = 1,
     Reward_Money = noReward,
@@ -305,6 +337,14 @@ check("append Waypoints 1-based", netEvents[1].RaceSetup.Route.Waypoints[1] ~= n
 check("append emits ServerAddEvent webhook with RaceSetup", #webhooks == 1 and webhooks[1].name == "ServerAddEvent" and webhooks[1].data.Event.RaceSetup.NumLaps == 2)
 check("append calls ServerSetEventRaceSetup for valid PC", serverSetRaceSetupCalls == 1)
 check("append response contains created event", ok1 and type(body1) == "table" and #body1.data == 1 and body1.data[1].EventGuid == GUID)
+-- The guid tables differ between the engine and the stubs (Helpers.StringToGuid
+-- is a plain table), so assert the identity the backend actually keys on plus
+-- the presence of the guid field and the display name.
+check("append auto-joins the owner", #netEvents[1].Players == 1
+  and toStr(netEvents[1].Players[1].CharacterId.UniqueNetId) == payload.OwnerCharacterId.UniqueNetId
+  and netEvents[1].Players[1].CharacterId.CharacterGuid ~= nil
+  and netEvents[1].Players[1].PlayerName ~= nil)
+check("append does not double-join the owner", #netEvents[1].Players == 1)
 
 -- 2. Deferred PC:ServerAddEvent (the prod 2026-12-04 failure):
 -- PC:ServerAddEvent does not append synchronously, but direct Net_Events append
@@ -372,6 +412,7 @@ end)
 check("ownerless create returns 201", ok5 and code5 == 201)
 check("ownerless setup applied", toStr(netEvents[1].RaceSetup.Route.RouteName) == "Test Route" and netEvents[1].RaceSetup.NumLaps == 2)
 check("ownerless emits ServerAddEvent webhook", #webhooks == 1 and webhooks[1].name == "ServerAddEvent")
+check("ownerless does not invent a Player row", #netEvents[1].Players == 0)
 
 -- 6. Queued game-thread callback: the index must be re-resolved when the tick
 --    finally runs (a concurrent insert reorders Net_Events in between), and a

@@ -242,6 +242,35 @@ local function CreateNewEvent(event)
       end)
     end
 
+    -- The native ServerAddEvent also auto-joined the host into Players; a direct
+    -- append does not. Without that entry the owner has no GameEventCharacter
+    -- row, so backend commands such as /auto_grid and /staggered_start answer
+    -- "No active events" for the very player who created the event. Mirror the
+    -- RPC's behaviour while the owner is online (their PlayerState carries the
+    -- display name); an offline owner cannot race anyway.
+    if PC:IsValid() then
+      local ownerName = ""
+      pcall(function() ownerName = PC.PlayerState:GetPlayerName():ToString() end)
+      local players = eventSystem.Net_Events[last].Players
+      players[#players + 1] = {
+        CharacterId = {
+          CharacterGuid = StringToGuid(event.OwnerCharacterId.CharacterGuid),
+          UniqueNetId = event.OwnerCharacterId.UniqueNetId
+        },
+        PlayerName = ownerName,
+        Rank = 0,
+        SectionIndex = 0,
+        Laps = 0,
+        bDisqualified = false,
+        bFinished = false,
+        bWrongVehicle = false,
+        bWrongEngine = false,
+        LastSectionTotalTimeSeconds = 0,
+        BestLapTime = 0,
+        LapTimes = {}
+      }
+    end
+
     -- Emit SSE webhook event manually (matching CreateEventWithoutOwner):
     -- PC:ServerAddEvent is not called, so the ServerAddEvent hook does not fire.
     EnqueueWebhookEvent("ServerAddEvent", {
