@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
+### [server/v0.44.6] - 2026-12-04
+
+#### Fixed
+- `POST /events` now auto-joins the host into `Event.Players`, which the native `ServerAddEvent` used to do and a direct `Net_Events` append does not. Without that entry the owner has no `GameEventCharacter` row, so backend commands such as `/auto_grid` and `/staggered_start` failed for the very player who created the event. The entry is only added while the owner is online; the ownerless create path is unchanged.
+
 ### [server/v0.44.5] - 2026-12-04
 
 #### Fixed
