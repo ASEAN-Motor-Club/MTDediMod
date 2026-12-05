@@ -207,8 +207,9 @@ hook_cb({ get = function() return fake_pc end }, { get = function() return d end
 assert(d.DroneSetting.MaxDistance == 1e9 and d.DroneSetting.FlightTimeSeconds == 1e9, "ClientSpawnDroneResponse must lift limits immediately")
 assert(d.DroneSetting.MaxHeight == 1e9 and d.DroneSetting.ReturnDistance == 1e9, "ClientSpawnDroneResponse must lift height/return limits")
 
--- First tick with live drone steps hop #1 (9000 cm)
-advance(0.05); DA.tick(fake_core, true)
+-- First tick with live drone steps hop #1 (9000 cm). 0.10 s: hops are paced at
+-- HOP_INTERVAL_S = 0.10 since the km-scale burst rework.
+advance(0.10); DA.tick(fake_core, true)
 assert(d.DroneSetting.MaxDistance == 1e9 and d.DroneSetting.FlightTimeSeconds == 1e9, "limits not lifted")
 assert(d.DroneSetting.MaxHeight == 1e9 and d.DroneSetting.ReturnDistance == 1e9, "height/return not lifted")
 assert(d.tick_enabled == true, "ActorTick MUST stay enabled for World Partition loading clear")
@@ -218,8 +219,8 @@ assert(cdo_touched == 0, "W_DroneHUD_C CDO must never be touched")
 assert(pin_calls >= 1 and cur_vt == fake_cam, "camera must re-pin to StationaryCamera")
 
 -- Step remaining 2 hops across 200 m (9000, 18000, 20000)
-advance(0.05); DA.tick(fake_core, true)
-advance(0.05); DA.tick(fake_core, true)
+advance(0.10); DA.tick(fake_core, true)
+advance(0.10); DA.tick(fake_core, true)
 assert(#moves == 3, "expected 3 hops, got " .. tostring(#moves))
 assert(math.abs(moves[1].X - 9000) < 1, "hop 1 must be 90m")
 assert(math.abs(moves[2].X - 18000) < 1, "hop 2 must be 180m")
@@ -228,7 +229,7 @@ assert(DA.status().state == "active")
 
 -- Within 5 m deadband: no extra RPCs
 DA.update_target({ 20100.0, 0.0, 0.0 })
-advance(0.05); DA.tick(fake_core, true)
+advance(0.10); DA.tick(fake_core, true)
 assert(#moves == 3, "deadband must skip tiny move")
 
 -- Rehearsal releases owned drone cleanly
@@ -239,6 +240,42 @@ assert(DA.status().owned == false and DA.status().state == "off")
 print("OK_LIFECYCLE")
 '''
         self.assertIn("OK_LIFECYCLE", _run_lua(code))
+
+    def test_far_target_releases_anchor_without_hop_burst(self) -> None:
+        """A shot kilometres from the pawn must not generate a hop burst.
+
+        The drone is pawn-anchored (ServerSpawnDrone takes no location and
+        AMTDrone exposes no teleport RPC), so the only way it could reach a far
+        camera is one ServerSetDroneMovement per 90 m - the RPC flood that
+        booted the operator. Past MAX_ANCHOR_CM the anchor is released instead.
+        """
+        code = BASE_PRELUDE.replace("__REPO_ROOT__", str(REPO)) + r'''
+DA.set_enabled(true)
+-- 3 km away: would be 34 hops at 90 m each
+DA.update_target({ 300000.0, 0.0, 0.0 })
+DA.tick(fake_core, true)
+assert(#spawns == 1, "anchor still spawns once on arm")
+
+local d = make_drone(0, 0, 0)
+fake_pc.Drone = d
+cur_vt = d
+hook_cb({ get = function() return fake_pc end }, { get = function() return d end })
+
+-- One tick with a live drone: must release, never step
+advance(0.20); DA.tick(fake_core, true)
+assert(#moves == 0, "far target must not emit hop RPCs, got " .. tostring(#moves))
+assert(#destroys == 1, "far target must destroy the owned drone")
+assert(DA.status().owned == false, "anchor must lose ownership after release")
+assert(DA.status().state == "skipped", "state must report skipped, got " .. tostring(DA.status().state))
+assert(string.find(DA.status().reason, "far") ~= nil or string.find(DA.status().reason, "m from you") ~= nil,
+  "reason must explain the distance, got " .. tostring(DA.status().reason))
+
+-- More ticks stay silent (no repeated RPCs)
+advance(0.20); DA.tick(fake_core, true)
+assert(#moves == 0 and #destroys == 1, "release must be idempotent")
+print("OK_FAR_RELEASE")
+'''
+        self.assertIn("OK_FAR_RELEASE", _run_lua(code))
 
     def test_spawn_retry_cap_and_failed_state(self) -> None:
         code = BASE_PRELUDE.replace("__REPO_ROOT__", str(REPO)) + r'''

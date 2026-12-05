@@ -12,6 +12,10 @@
 ---   * ServerSetDroneMovement checks only delta <= 100 m from the drone's prior
 ---     position (no server battery or character-distance check), so the client
 ---     can step anywhere on the map in <= 90 m hops.
+---   * The drone CANNOT be teleported: ServerSpawnDrone(InDroneKey, InDroneItemKey)
+---     takes no location (types/MotorTown.lua) and AMTDrone exposes no teleport
+---     RPC, so a respawn always lands at the local pawn. A shot kilometres away
+---     from the pawn therefore cannot get an anchor cheaply - see MAX_ANCHOR_CM.
 ---
 --- Safety invariants:
 ---   * OFF by default; zero RPCs and zero hooks touched until explicitly enabled.
@@ -25,8 +29,13 @@ _G.RACECAM_DRONE_ANCHOR = M
 
 local SPAWN_RETRY_S = 2.0
 local MAX_SPAWN_ATTEMPTS = 3
-local HOP_INTERVAL_S = 0.04   -- ~25 Hz while stepping toward camera
+local HOP_INTERVAL_S = 0.10   -- 10 Hz, not 25: a km-scale catch-up used to be a
+                              -- sustained reliable-RPC burst; halving the rate
+                              -- halves the burst without changing the path.
 local MAX_HOP_CM = 9000.0     -- 90 m (server cap is 100 m per RPC)
+local MAX_ANCHOR_CM = 40000.0 -- 400 m from the pawn: beyond this the drone cannot
+                              -- be placed near the camera cheaply, so release it
+                              -- instead of hopping (see the step block).
 local DEADBAND_CM = 500.0     -- 5 m (avoid RPC spam when stationary)
 local RESTABILIZE_DELAY_S = 0.25
 local ARM_WAIT_TIMEOUT_S = 1.5
@@ -474,12 +483,52 @@ function M.tick(core, armed)
     end
   end
 
+  -- Re-assert the physics kill every half second: the game re-enables the
+  -- drone body on its own (spawn, landing, camera-mode switch), and a drone that
+  -- starts simulating falls away from the camera - which is what the operator
+  -- sees as the drone "falling" and what makes every following hop invalid.
+  if now - (S.last_stabilize_t or -1e30) >= 0.5 then
+    S.last_stabilize_t = now
+    stabilize_drone(d)
+    local ok_z, loc = pcall(function() return d:K2_GetActorLocation() end)
+    if ok_z and loc and loc.Z then
+      if S.last_z and (S.last_z - loc.Z) > 200.0 then
+        if type(_G.RACECAM_TRACE_NOTE) == "function" then
+          pcall(_G.RACECAM_TRACE_NOTE, string.format("DA falling dz=%.0fcm z=%.0f", S.last_z - loc.Z, loc.Z))
+        end
+      end
+      S.last_z = loc.Z
+    end
+  end
+
   -- Step toward active camera position in <= 90 m hops via ServerSetDroneMovement.
-  if S.target and S.cur and (now - S.last_move_t >= HOP_INTERVAL_S) then
+  if S.target and S.cur and (now - S.last_move_t >= HOP_INTERVAL_S - 1e-6) then
     local dx = S.target.X - S.cur.X
     local dy = S.target.Y - S.cur.Y
     local dz = S.target.Z - S.cur.Z
     local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if dist > MAX_ANCHOR_CM then
+      -- The drone cannot be placed at the target: ServerSpawnDrone(InDroneKey,
+      -- InDroneItemKey) takes no location and AMTDrone exposes no teleport RPC,
+      -- so a pawn-anchored drone can only reach a distant camera by hopping -
+      -- exactly the RPC burst we must not send for a km-scale shot switch.
+      -- Release it and say why; re-arming spawns a fresh one.
+      if type(_G.RACECAM_TRACE_NOTE) == "function" then
+        pcall(_G.RACECAM_TRACE_NOTE, string.format("DA release_far %.0fm hops=%d",
+          dist / 100, math.ceil(dist / MAX_HOP_CM)))
+      end
+      if S.owned then
+        pcall(function()
+          if is_callable(pc.ServerDestroyDrone) then pc:ServerDestroyDrone(d) end
+        end)
+        S.owned = false
+      end
+      S.paused_until_arm = true
+      S.state = "skipped"
+      S.reason = string.format("target %.0f m from you - anchor released (would need %d hop RPCs)",
+        dist / 100, math.ceil(dist / MAX_HOP_CM))
+      return
+    end
     if dist > DEADBAND_CM then
       local nx, ny, nz
       if dist <= MAX_HOP_CM then
