@@ -243,6 +243,17 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            CHANGELOG.md
+            scripts
+          sparse-checkout-cone-mode: false
+          submodules: false
+          lfs: false
+          persist-credentials: false
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -276,3 +287,17 @@ jobs:
           generate_release_notes: true
           prerelease: ${{ needs.build-client-mod.outputs.prerelease == 'true' }}
           make_latest: false
+
+      - name: Announce on Discord
+        env:
+          DISCORD_CLIENT_RELEASE_WEBHOOK: ${{ secrets.DISCORD_CLIENT_RELEASE_WEBHOOK }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.build-client-mod.outputs.tag }}
+          VERSION: ${{ needs.build-client-mod.outputs.version }}
+          PRERELEASE: ${{ needs.build-client-mod.outputs.prerelease }}
+        run: |
+          python3 scripts/notify_discord_release.py \
+            --channel client \
+            --repo "$REPO" \
+            --tag "$TAG" \
+            --version "$VERSION"
