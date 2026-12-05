@@ -76,10 +76,14 @@ function Resolve-GameBinDir {
     if (-not (Test-Path -LiteralPath $Root -PathType Container)) { return $null }
 
     # Deepest first, so an explicit "<...>\Motor Town" resolves to its Win64
-    # folder instead of being mistaken for the target itself.
+    # folder instead of being mistaken for the target itself. The third entry
+    # is the plain game root: passing "<...>\Motor Town\MotorTown" used to miss
+    # every candidate and fall through to `return $Root`, which then scattered a
+    # whole duplicate ue4ss\ tree one level above Binaries\Win64.
     $candidates = @(
         (Join-Path $Root 'steamapps\common\Motor Town\MotorTown\Binaries\Win64'),
         (Join-Path $Root 'MotorTown\Binaries\Win64'),
+        (Join-Path $Root 'Binaries\Win64'),
         $Root
     )
     foreach ($candidate in $candidates) {
@@ -95,7 +99,9 @@ function Resolve-GameBinDir {
                 return $candidate
             }
         }
-        return $Root
+        # Never return $Root as a last resort: a path that is not a Win64 folder
+        # must fail loudly instead of installing into the wrong directory.
+        return $null
     }
     return $null
 }
@@ -138,6 +144,26 @@ function Copy-ModTree {
         } elseif ((Test-ProtectedPath -Relative $relative) -and
                   (Test-Path -LiteralPath $target -PathType Leaf)) {
             Write-Host "  preserved $relative" -ForegroundColor DarkGray
+        } elseif ($relative -ieq 'ue4ss\Mods\mods.txt' -and
+                  (Test-Path -LiteralPath $target -PathType Leaf)) {
+            # mods.txt belongs to the operator: keep every existing line and add
+            # only the package entries that are missing, so a reinstall can
+            # never silently disable a mod the operator enabled by hand.
+            $existing = Get-Content -LiteralPath $target
+            $have = @{}
+            foreach ($line in $existing) {
+                $m = [regex]::Match($line, '^\s*([^:]+?)\s*:')
+                if ($m.Success) { $have[$m.Groups[1].Value.Trim()] = $true }
+            }
+            $added = 0
+            foreach ($line in (Get-Content -LiteralPath $item.FullName)) {
+                $m = [regex]::Match($line, '^\s*([^:]+?)\s*:')
+                if ($m.Success -and -not $have.ContainsKey($m.Groups[1].Value.Trim())) {
+                    Add-Content -LiteralPath $target -Value $line
+                    $added++
+                }
+            }
+            Write-Host ("  merged   " + $relative + " (+" + $added + ")") -ForegroundColor DarkGray
         } else {
             Copy-Item -LiteralPath $item.FullName -Destination $target -Force
         }
@@ -154,7 +180,9 @@ if (-not (Test-Path -LiteralPath (Join-Path $sourceDir 'ue4ss') -PathType Contai
 
 if ($GameRoot) {
     $targetBin = Resolve-GameBinDir -Root $GameRoot
-    if (-not $targetBin) { throw "GameRoot not found: $GameRoot" }
+    if (-not $targetBin) {
+        throw "GameRoot does not resolve to a Motor Town Binaries\Win64 folder: $GameRoot"
+    }
     Write-Host "  target   : $targetBin (from -GameRoot)"
 } else {
     Write-Host 'Detecting Motor Town from Steam...'
