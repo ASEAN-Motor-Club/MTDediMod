@@ -625,6 +625,7 @@ function statusTextDroneAnchor(){
   if(state==='removed')head='REMOVED';
   if(state==='failed')head='FAILED';
   else if(state==='spawning')head='SPAWNING';
+  else if(state==='catching_up')head='CATCHING UP';
   else if(state==='active')head='ACTIVE';
   else if(state==='idle')head='IDLE';
   const reason=String(daReason||'');
@@ -691,6 +692,8 @@ function syncSelfPlace(sp){
   spError='';
   if(!sp||typeof sp!=='object'){
     spSeen=false;spFlying=false;spPlaced=false;spReasserts=0;spSource='';spPos=null;
+    spAuto=false;spAutoCount=0;
+    {const ab=$('sp_auto');if(ab)ab.checked=false;}
     renderSelfPlace();return false;
   }
   spSeen=true;
@@ -699,7 +702,7 @@ function syncSelfPlace(sp){
   spReasserts=Number(sp.reasserts)||0;
   spSource=String(sp.loc_source||'');
   spPos=(sp.pos&&typeof sp.pos==='object')?sp.pos:null;
-  spAuto=(sp.auto!==false);
+  spAuto=(sp.auto===true);
   spAutoCount=Number(sp.auto_count)||0;
   const ab=$('sp_auto');
   if(ab&&ab.checked!==spAuto)ab.checked=spAuto;
@@ -717,7 +720,7 @@ function syncDroneAnchor(da){
   daState=String(da.state||'off');
   daReason=String(da.reason||'');
   daOwned=!!da.owned;
-  if(daState==='active'||daState==='failed'||daState==='idle'||daState==='off'){
+  if(daState==='active'||daState==='failed'||daState==='idle'||daState==='off'||daState==='catching_up'){
     daPending=false;daDesired=null;
   }
   renderDroneAnchor();return true;

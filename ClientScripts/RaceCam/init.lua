@@ -1050,6 +1050,12 @@ function M.panic_stop()
     if DroneAnchor and type(DroneAnchor.release) == "function" then
         pcall(function() DroneAnchor.release("panic") end)
     end
+    -- Never leave the broadcaster flying: restore() is unconditional (walking
+    -- mode + gravity 1) so a panic stop from a placed state cannot strand the
+    -- pawn in MOVE_Flying after the panel is gone.
+    if SelfPlace and type(SelfPlace.restore) == "function" then
+        pcall(function() SelfPlace.restore() end)
+    end
     return pcall(function() return Core.stop() end) == true
 end
 

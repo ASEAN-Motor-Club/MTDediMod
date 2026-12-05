@@ -1145,7 +1145,7 @@ local function make_response(req)
       -- Put the broadcaster where the camera is, in the air, and keep it there.
       -- args: absent/""/"here" = the shot camera; "here:5000" = +50 m;
       -- "<x> <y> <z>" = explicit; "restore" = back to walking with normal gravity.
-      local sp = SelfPlace
+      local sp = H._selfplace or SelfPlace
       local a = tostring(args or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
       local ok_c, accepted, res = false, false, nil
       if sp == nil then
@@ -1183,7 +1183,8 @@ local function make_response(req)
       audit("command", cmd, last_result)
       log("CMD " .. cmd .. " " .. tostring(args) .. " -> " .. last_result)
     elseif cmd == "selfplace_auto" then
-      -- Auto place on target switch: on|off. Default on.
+      -- Auto place on target switch: on|off. Default OFF (the anchor drone owns
+      -- far shots; an automatic teleport would drag the broadcaster away).
       local sp2 = H._selfplace or SelfPlace
       local want = tostring(args or ""):lower()
       local enabled = (want == "on" or want == "1" or want == "true")

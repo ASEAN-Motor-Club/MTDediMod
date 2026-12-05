@@ -31,6 +31,10 @@ lua_modules/
 .luarocks/
 bp_assets/
 
+# Python bytecode produced by the Lua-harness test runners
+__pycache__/
+*.pyc
+
 # Symbols (regenerated per build)
 symbols/
 symbols-client/

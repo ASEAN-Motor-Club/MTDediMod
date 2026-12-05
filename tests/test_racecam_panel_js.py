@@ -2416,5 +2416,51 @@ class NativeSpectatePanelTests(unittest.TestCase):
         self.assertFalse(result["st"]["enabled"])
 
 
+# ---------------------------------------------------------------------------
+# Self place / anchor-drone status rendering
+# ---------------------------------------------------------------------------
+class SelfPlacePanelTests(unittest.TestCase):
+    """The Place row and the anchor status line are operator-facing diagnostics;
+    a mislabelled state or a silently pre-checked toggle misleads the producer."""
+
+    @classmethod
+    def setUpClass(cls):
+        lua = PANEL.read_text(encoding="utf-8")
+        m = re.search(r"<script>([\s\S]*?)</script>", lua, re.S)
+        assert m, "no <script> block in panel_ui.lua"
+        cls.js = m.group(1)
+
+    def test_catching_up_state_and_missing_auto_key(self):
+        extra = ("globalThis.localStorage.setItem('rc_tok','TESTTOKEN');\n"
+                 "(new Function(PANEL_JS))();\n")
+        result = parse_result(run_node(self.js, r"""
+          await sleep(20);
+          const p = globalThis.racecamPanel;
+          p.syncDroneAnchor({enabled:true, state:'catching_up',
+                             reason:'catching up 14.0 km - 180 m/s, ETA 78 s'});
+          const dr = p.statusTextDroneAnchor();
+
+          // An /api/state fallback payload omits "auto"; that must NOT check the box
+          p.syncSelfPlace({flying:false, placed:false, reasserts:0});
+          const autoOnMissingKey = p.getSelfPlaceState().auto;
+          p.syncSelfPlace(null);
+          const autoOnNull = p.getSelfPlaceState().auto;
+
+          p.syncSelfPlace({flying:true, placed:true, reasserts:2, auto:true,
+                           loc_source:'target', pos:{x:1,y:2,z:3}});
+          const st = p.getSelfPlaceState();
+          const label = p.statusTextSelfPlace();
+          console.log(JSON.stringify({dr:dr, autoOnMissingKey:autoOnMissingKey,
+            autoOnNull:autoOnNull, autoExplicit:st.auto, label:label}));
+        """, extra))
+        self.assertTrue(result["dr"].startswith("CATCHING UP"), result["dr"])
+        self.assertFalse(result["autoOnMissingKey"],
+                         "an /api/state payload without an auto key must read as off")
+        self.assertFalse(result["autoOnNull"], "a null selfplace block must read as off")
+        self.assertTrue(result["autoExplicit"], "explicit auto:true must be honoured")
+        self.assertTrue(result["label"].startswith("PLACED"), result["label"])
+        self.assertIn("target", result["label"])
+
+
 if __name__ == "__main__":
     unittest.main()

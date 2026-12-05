@@ -204,6 +204,7 @@ function M.place(x, y, z, height_cm, is_respawn)
   local loc
   if x and y and z then
     loc = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) }
+    S.loc_source = "explicit"
   else
     -- Prefer the followed player's position: the camera may be orbiting them or
     -- holding a stale pose, and either way the broadcaster belongs next to the
@@ -256,6 +257,9 @@ function M.restore()
   S.flying = false
   S.placed = false
   S.pos = nil
+  -- A queued automatic placement must not fire after the operator released the
+  -- pawn; otherwise the release is silently undone 1.5 s later.
+  S.auto_pending_since = nil
   note("restore fly=false")
   return true, M.status()
 end
@@ -350,6 +354,14 @@ function M._reset()
   S.reassert_t = -1e30
   S.reassert_count = 0
   S.last_error = nil
+  S.loc_source = nil
+  S.auto = false
+  S.auto_pending_since = nil
+  S.auto_last_t = -1e30
+  S.auto_count = 0
+  S.auto_reason = nil
+  S.last_ztrace_t = nil
+  S.last_ztrace_z = nil
 end
 
 return M

@@ -15,7 +15,8 @@
 ---   * The drone CANNOT be teleported: ServerSpawnDrone(InDroneKey, InDroneItemKey)
 ---     takes no location (types/MotorTown.lua) and AMTDrone exposes no teleport
 ---     RPC, so a respawn always lands at the local pawn. A shot kilometres away
----     from the pawn therefore arrives by hopping at 5 Hz (450 m/s), never faster:
+---     from the pawn therefore arrives by hopping at 2 Hz far transit (180 m/s),
+---     10 Hz once within 400 m:
 ---     a fast sweep overflows the reliable channel and silently drops the client.
 ---
 --- Safety invariants:
@@ -540,7 +541,7 @@ function M.tick(core, armed)
     -- reaches a distant camera only by hopping. It always gets there - the rate
     -- is what changes, because each hop is a FUNC_NetReliable RPC and a fast
     -- sweep of a km-scale distance overflows the channel's reliable buffer and
-    -- silently closes the connection. Far transit is 5 Hz = 450 m/s.
+    -- silently closes the connection. Far transit is 2 Hz = 180 m/s.
     local hop_interval = (dist > NEAR_ANCHOR_CM) and (1.0 / far_hop_hz) or HOP_INTERVAL_S
     S.catching = dist > NEAR_ANCHOR_CM
     if S.catching then
