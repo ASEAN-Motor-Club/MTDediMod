@@ -295,6 +295,29 @@ local standings_payload_cache = { key = nil, t = -math.huge, value = nil }
 H._event_control = EventControl
 H._native_spectate = NativeSpectate
 H._drone_anchor = DroneAnchor
+H._selfplace = SelfPlace
+
+--- Plain selfplace status for /api/state. Never a UObject.
+local function selfplace_state()
+  local sp = H._selfplace or SelfPlace
+  if not sp or type(sp.status) ~= "function" then
+    return '{"flying":false,"placed":false,"reasserts":0}'
+  end
+  local ok, st = pcall(function() return sp.status() end)
+  if not ok or type(st) ~= "table" then
+    return '{"flying":false,"placed":false,"reasserts":0}'
+  end
+  local pos = st.pos
+  local pos_json = "null"
+  if type(pos) == "table" and pos.X then
+    pos_json = '{"x":' .. tostring(pos.X) .. ',"y":' .. tostring(pos.Y) ..
+      ',"z":' .. tostring(pos.Z) .. '}'
+  end
+  return '{"flying":' .. tostring(st.flying and true or false) ..
+    ',"placed":' .. tostring(st.placed and true or false) ..
+    ',"reasserts":' .. tostring(tonumber(st.reasserts) or 0) ..
+    ',"pos":' .. pos_json .. '}'
+end
 
 --- Plain drone anchor status for /api/state. Never a UObject.
 local function drone_anchor_state()
@@ -489,6 +512,7 @@ local function state_json()
   parts[#parts + 1] = '"overlay_visible":' .. tostring(overlay_visible)
   parts[#parts + 1] = '"native_spectate":' .. native_spectate_state()
   parts[#parts + 1] = '"drone_anchor":' .. drone_anchor_state()
+  parts[#parts + 1] = '"selfplace":' .. selfplace_state()
   local smoothing = (e and e.smoothing_mode) or (init and init.smoothing_mode) or "normal"
   if type(smoothing) ~= "string" or smoothing == "" then smoothing = "normal" end
   parts[#parts + 1] = '"smoothing":"' .. jstr(smoothing) .. '"'

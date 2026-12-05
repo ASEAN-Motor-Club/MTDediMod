@@ -227,6 +227,18 @@ function M.tick()
     apply_fly(cm, true)
     S.reassert_count = (S.reassert_count or 0) + 1
   end
+  -- Altitude telemetry: proves whether the pawn is held or being pulled down.
+  if (now - (S.last_ztrace_t or -1e30)) >= 1.0 then
+    S.last_ztrace_t = now
+    local ok_z, loc = pcall(function() return pawn:K2_GetActorLocation() end)
+    if ok_z and loc and loc.Z then
+      local drift = S.last_ztrace_z and (loc.Z - S.last_ztrace_z) or 0.0
+      S.last_ztrace_z = loc.Z
+      local ok_g, grav = pcall(function() return cm.GravityScale end)
+      note("z=%.0f dz=%.0f mode=%s grav=%s", loc.Z, drift, tostring(mode),
+        tostring(ok_g and grav or "?"))
+    end
+  end
   return S.flying
 end
 
