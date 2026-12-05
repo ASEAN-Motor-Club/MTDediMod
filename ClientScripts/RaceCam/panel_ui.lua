@@ -614,6 +614,7 @@ function statusTextDroneAnchor(){
   if(!daSeen)return 'Unavailable — drone anchor status not reported by server';
   const state=String(daState||'off');
   let head='OFF';
+  if(state==='removed')head='REMOVED';
   if(state==='failed')head='FAILED';
   else if(state==='spawning')head='SPAWNING';
   else if(state==='active')head='ACTIVE';
@@ -629,10 +630,12 @@ function renderDroneAnchor(){
     s.className='muted';
     return;
   }
+  if(String(daState)==='removed'){ s.textContent=''; s.className='muted'; return; }
   s.textContent='Anchor: '+statusTextDroneAnchor();
   s.className='muted'+((String(daState)==='failed'||daError)?' rc-ns-fail':'');
 }
 async function toggleDroneAnchor(){
+  if(String(daState)==='removed')return null;  /* anchor removed; selfplace replaces it */
   const arg=daDesired?(daDesired==='on'?'off':'on'):(daEnabled?'off':'on');
   daDesired=arg;daPending=true;daError='';
   const j=await cmd('drone_anchor',arg);

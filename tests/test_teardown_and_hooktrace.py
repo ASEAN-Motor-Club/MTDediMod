@@ -263,53 +263,6 @@ print("OK")
         out = _run_lua(script)
         self.assertIn("OK", out)
 
-    def test_drone_anchor_guard_tick_destroys_live_only(self):
-        script = f"""
-local ROOT = "{REPO}/ClientScripts"
-package.path = ROOT .. "/?.lua;" .. ROOT .. "/?/init.lua;" .. package.path
-
-local destroy_calls = 0
-local drone_destroying = false
-local fake_drone = {{
-  IsValid = function() return true end,
-  IsActorBeingDestroyed = function() return drone_destroying end,
-}}
-local fake_pc = {{
-  IsValid = function() return true end,
-  IsActorBeingDestroyed = function() return false end,
-  Drone = fake_drone,
-  ServerDestroyDrone = function() destroy_calls = destroy_calls + 1 end,
-}}
-GetMyPlayerController = function() return fake_pc end
-
-local DA = require("RaceCam/drone_anchor")
--- Simulate owned drone while disabled: guard_tick must destroy it cleanly (no nil destroy_drone error)
--- Trigger owned=true via on_arm with stubbed ServerSpawnDrone
-FName = setmetatable({{}}, {{ __call = function(_, s) return s end }})
-fake_pc.Drone = nil
-fake_pc.ServerSpawnDrone = function() end
-DA.on_arm({{ rehearsal = false }})
-assert(DA.status().owned == true)
--- Disable without destroying (e.g. drone arrived late)
-fake_pc.Drone = fake_drone
--- Force enabled=false while keeping owned=true via set_enabled? set_enabled(false) calls release,
--- so test guard_tick with a destroying drone first:
-DA.set_enabled(false)
-assert(destroy_calls == 1, "release should destroy live drone")
-
--- Now test guard_tick when drone is destroying: must NOT call ServerDestroyDrone
-fake_pc.Drone = nil
-DA.on_arm({{ rehearsal = false }})
-assert(DA.status().owned == true)
--- Manually clear enabled via release with nil drone, then verify guard_tick is safe
-fake_pc.Drone = nil
-DA.release("test")
-assert(DA.status().owned == false)
-print("OK")
-"""
-        out = _run_lua(script)
-        self.assertIn("OK", out)
-
     def test_hooktrace_world_valid_and_slow_profiler(self):
         script = f"""
 local ROOT = "{REPO}/ClientScripts"
