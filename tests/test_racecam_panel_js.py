@@ -44,7 +44,7 @@ VALID_IDS = {
     "sm_tune_btn", "sm_tune_box", "sm_tau_pos", "sm_tau_pos_v",
     "sm_tau_hdg", "sm_tau_hdg_v", "sm_tau_look", "sm_tau_look_v",
     "sm_tau_fov", "sm_tau_fov_v", "sm_predict", "sm_reset",
-    "dir_off", "dir_shots", "dir_full", "dir_badge",
+    "dir_off", "dir_shots", "dir_full", "dir_heli", "dir_badge",
     "hud_full", "hud_tags", "hud_clean", "ov_toggle", "ov_copy",
     "live_current", "live_load_btn", "live_refresh", "live_events", "auto_start",
     "follow_leader", "track_file", "drop_zone", "saved_plans", "plans_refresh",
@@ -1133,8 +1133,8 @@ class SmoothingControlTests(unittest.TestCase):
 
 
 class AutoDirectorControlTests(unittest.TestCase):
-    """Auto Director 3-way control and live reason/override badge."""
-    MODES = ("off", "shots", "full")
+    """Auto Director 4-way control and live reason/override/countdown badge."""
+    MODES = ("off", "shots", "full", "heli")
 
     @classmethod
     def setUpClass(cls):
@@ -1155,7 +1155,7 @@ class AutoDirectorControlTests(unittest.TestCase):
         return {"degraded": False, "target_lost": False, "shots": ["start_line"],
                 "targets": ["Driver"], "rehearsal": False, "running": False,
                 "director_mode": mode, "director_reason": reason,
-                "director_override_s": override}
+                "director_override_s": override, "director_next_cut_in": 0}
 
     def _click(self, mode):
         """Fire the real inline onclick string from the HTML on a live panel."""
@@ -1167,7 +1167,7 @@ class AutoDirectorControlTests(unittest.TestCase):
           const p = globalThis.racecamPanel;
           (new Function('setDirector', CLICK))(p.setDirector);
           await sleep(20);
-          const cls = ['off','shots','full'].map(m =>
+          const cls = ['off','shots','full','heli'].map(m =>
             document.getElementById('dir_'+m).className);
           const b = document.getElementById('dir_badge');
           console.log(JSON.stringify({
@@ -1187,12 +1187,13 @@ class AutoDirectorControlTests(unittest.TestCase):
         for snippet in ['id="dir_badge"']:
             with self.subTest(markup=snippet):
                 self.assertIn(snippet, self.lua)
-        for snippet in ["const DIRECTOR_MODES=['off','shots','full']",
+        for snippet in ["const DIRECTOR_MODES=['off','shots','full','heli']",
                         "return cmd('director',mode)",
                         "highlightDirector(directorMode)",
                         "s.director_mode", "s.director_reason",
                         "s.director_override_s", "'OVERRIDE ('+secs+'s)'",
-                        "'AUTO: '+(reason||'idle')"]:
+                        "s.director_next_cut_in", "'HELI: '",
+                        "(directorMode==='heli'?'HELI: ':'AUTO: ')+(reason||'idle')"]:
             with self.subTest(js=snippet):
                 self.assertIn(snippet, self.js)
         self.assertIsNone(re.search(r"\bD:[\\/]", self.lua))
@@ -1208,7 +1209,8 @@ class AutoDirectorControlTests(unittest.TestCase):
                                   for m in self.MODES])
                 self.assertEqual(result["badge"]["hidden"], mode == "off")
                 if mode != "off":
-                    self.assertEqual(result["badge"]["text"], "AUTO: idle")
+                    want = "HELI: idle" if mode == "heli" else "AUTO: idle"
+                    self.assertEqual(result["badge"]["text"], want)
 
     def test_poll_syncs_mode_reason_and_override_into_badge(self):
         shots_state = self._state("shots", "P1-P2 battle (18m) · pack_battle", 0)
@@ -1223,7 +1225,7 @@ class AutoDirectorControlTests(unittest.TestCase):
           const p = globalThis.racecamPanel;
           const read = () => ({
             mode: p.getDirectorMode(), state: p.getDirectorState(),
-            cls: ['off','shots','full'].map(m =>
+            cls: ['off','shots','full','heli'].map(m =>
               document.getElementById('dir_'+m).className),
             badge: (() => { const b = document.getElementById('dir_badge');
               return {text:b.textContent, hidden:b.style.display === 'none', cls:b.className}; })()
@@ -1239,7 +1241,7 @@ class AutoDirectorControlTests(unittest.TestCase):
         """, extra=extra))
         self.assertEqual(result["shots"]["mode"], "shots")
         self.assertEqual(result["shots"]["cls"],
-                         ["sm-btn", "sm-btn on", "sm-btn"])
+                         ["sm-btn", "sm-btn on", "sm-btn", "sm-btn"])
         self.assertFalse(result["shots"]["badge"]["hidden"])
         self.assertEqual(result["shots"]["badge"]["text"],
                          "AUTO: P1-P2 battle (18m) · pack_battle")
@@ -1247,15 +1249,43 @@ class AutoDirectorControlTests(unittest.TestCase):
         self.assertEqual(result["full"]["mode"], "full")
         self.assertEqual(result["full"]["state"]["override_s"], 12.4)
         self.assertEqual(result["full"]["cls"],
-                         ["sm-btn", "sm-btn", "sm-btn on"])
+                         ["sm-btn", "sm-btn", "sm-btn on", "sm-btn"])
         self.assertEqual(result["full"]["badge"]["text"], "OVERRIDE (12s)")
         self.assertFalse(result["full"]["badge"]["hidden"])
 
         self.assertEqual(result["off"]["mode"], "off")
         self.assertEqual(result["off"]["cls"],
-                         ["sm-btn on", "sm-btn", "sm-btn"])
+                         ["sm-btn on", "sm-btn", "sm-btn", "sm-btn"])
         self.assertTrue(result["off"]["badge"]["hidden"])
         self.assertEqual(result["off"]["badge"]["text"], "")
+
+
+    def test_heli_badge_shows_factors_and_countdown(self):
+        heli_state = self._state("heli", "group of 3 · in vehicle", 0)
+        heli_state["director_next_cut_in"] = 7
+        extra = ("globalThis.__stateOverride = " + json.dumps(heli_state) + ";\n"
+                 "(new Function(PANEL_JS))();\n")
+        result = parse_result(run_node(self.js, r"""
+          await sleep(20);
+          await globalThis.racecamPanel.poll(); await sleep(10);
+          const b = document.getElementById('dir_badge');
+          console.log(JSON.stringify({text:b.textContent,
+                                      hidden:b.style.display === 'none'}));
+        """, extra=extra))
+        self.assertFalse(result["hidden"])
+        self.assertEqual(result["text"], "HELI: group of 3 · in vehicle · next 7s")
+
+        # A countdown of 1 s or less is suppressed (nothing useful to show).
+        heli_state["director_next_cut_in"] = 0.4
+        extra2 = ("globalThis.__stateOverride = " + json.dumps(heli_state) + ";\n"
+                  "(new Function(PANEL_JS))();\n")
+        result2 = parse_result(run_node(self.js, r"""
+          await sleep(20);
+          await globalThis.racecamPanel.poll(); await sleep(10);
+          const b = document.getElementById('dir_badge');
+          console.log(JSON.stringify({text:b.textContent}));
+        """, extra=extra2))
+        self.assertEqual(result2["text"], "HELI: group of 3 · in vehicle")
 
 
 class BroadcastDeskTests(unittest.TestCase):

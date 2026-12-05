@@ -61,6 +61,26 @@ local function get_init()
   return nil
 end
 
+--- Refuse a driver name that is no longer in the live roster BEFORE any UE4SS
+--- object resolution. A panel click carries a name that was true up to 1.5 s
+--- ago; in a populated server that player may have disconnected since, and
+--- resolving a stale name walks PlayerArray UObjects that can die mid-walk,
+--- which faults inside UE4SS ProcessEvent and is uncatchable from Lua.
+--- Returns true (allow) whenever the roster is unavailable, so a build without
+--- the API is never blocked by this guard.
+local function roster_has(e, name)
+  if type(name) ~= "string" or name == "" then return false end
+  if not e or type(e.list_targets) ~= "function" then return true end
+  local ok, list = pcall(function() return e:list_targets(false) end)
+  if not ok or type(list) ~= "table" then return true end
+  for _, entry in ipairs(list) do
+    local n = entry
+    if type(entry) == "table" then n = entry.name or entry[1] end
+    if type(n) == "string" and n == name then return true end
+  end
+  return false
+end
+
 local function json_encode(v)
   if Json and type(Json.stringify) == "function" then
     local ok, s = pcall(Json.stringify, v)
@@ -420,6 +440,8 @@ local function state_json()
   parts[#parts + 1] = '"director_reason":"' .. jstr((init and init.director_reason) or "") .. '"'
   parts[#parts + 1] = '"director_override_s":' ..
     tostring(tonumber((init and init.director_override_s) or 0) or 0)
+  parts[#parts + 1] = '"director_next_cut_in":' ..
+    tostring(tonumber((init and init.director_next_cut_in) or 0) or 0)
   parts[#parts + 1] = '"hud_mode":"' .. jstr((init and init.hud_mode) or "full") .. '"'
   parts[#parts + 1] = '"overlay_visible":' .. tostring(overlay_visible)
   parts[#parts + 1] = '"native_spectate":' .. native_spectate_state()
@@ -553,6 +575,7 @@ local function dispatch(item)
     return core.rehearsal and "rehearsal on" or "rehearsal off"
   elseif cmd == "trigger" or cmd == "shot" or cmd == "cue" then return e:manual(args)
   elseif cmd == "select" then
+    if not roster_has(e, args) then return "ERR target not in roster" end
     local name_err = "no target API"
     if type(e.set_target_by_name) == "function" then
       local ok, selok, msg = pcall(function() return e:set_target_by_name(args) end)
@@ -1037,7 +1060,7 @@ local function make_response(req)
       end
       log("CMD " .. cmd .. " " .. args .. " -> " .. last_result)
     elseif cmd == "director" then
-      -- Off | Shots | Full. init validates case-insensitively; anything else
+      -- Off | Shots | Full | Heli. init validates case-insensitively; anything else
       -- is rejected here so the operator can never leave a stale mode behind.
       local init = get_init()
       local mode = nil
@@ -1104,6 +1127,10 @@ local function make_response(req)
     local name = json_field(req.body, "name") or json_field(req.body, "target")
     if type(name) ~= "string" or name == "" then
       code, body = 400, '{"error":"invalid target"}'
+    elseif not roster_has(_G.RACECAM_SHOTS, name) then
+      -- The name came from a roster the panel fetched up to 1.5 s ago; it has
+      -- since left. Never resolve it: that walk can touch a dying UObject.
+      code, body = 400, '{"error":"target not in roster"}'
     else
       local e = _G.RACECAM_SHOTS
       local ok, selok, msg = false, nil, nil

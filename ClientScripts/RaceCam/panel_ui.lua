@@ -231,11 +231,12 @@ hr{border:0;border-top:1px solid var(--line);margin:8px 0}
           <label class="tog" title="Auto-Start on Green Light"><input id="auto_start" type="checkbox" onchange="postAutoFlags()"> Auto-Start on Green Light</label>
           <button id="auto_follow" class="tog" title="Follow Race Leader" onclick="toggleFollow()">Follow Leader</button>
           <input id="follow_leader" type="checkbox" onchange="postAutoFlags()" style="display:none">
-          <span class="dir-ctl" title="Auto Director: hands-off camera / contestant selection">
+          <span class="dir-ctl" title="Auto Director: hands-off camera / contestant selection; Auto Heli rotates the followed driver with the Heli shot locked">
             <span class="muted">Auto:</span>
             <button id="dir_off" class="sm-btn on" onclick="setDirector('off')">Off</button>
             <button id="dir_shots" class="sm-btn" onclick="setDirector('shots')">Auto Shots</button>
             <button id="dir_full" class="sm-btn" onclick="setDirector('full')">Auto Full</button>
+            <button id="dir_heli" class="sm-btn" onclick="setDirector('heli')" title="Auto Heli: rotate drivers on the Heli shot, weighted by groups, vehicles and motion (prioritises non-AFK)">Auto Heli</button>
           </span>
         </span>
       </div>
@@ -379,6 +380,7 @@ hr{border:0;border-top:1px solid var(--line);margin:8px 0}
 <ul>
 <li><strong>One-click Live Leaderboard:</strong> the contestant card refreshes every 1500 ms. Each driver button shows <code>P1</code>/<code>P2</code>/<code>P3</code> (gold/silver/bronze) or <code>DQ</code>, lap/gate progress, best lap and a live gap; the active target gets a green border and a <code>● ON AIR</code> pill. Click a driver (or press <code>Alt+1</code>–<code>Alt+9</code>) to switch targets: this automatically unticks <strong>Follow Race Leader</strong> so auto-follow cannot yank the camera back after your cut — tick it again to re-engage. Off-list names go in <strong>Manual target</strong> then <strong>Lock</strong>.</li>
 <li><strong>Automation:</strong> <strong>Auto-Start on Green Light</strong> starts the timed cue sequence when the in-game countdown goes green; <strong>Follow Race Leader</strong> keeps the shot on P1. Both are opt-in — flags are only sent when you tick them.</li>
+<li><strong>Auto Director &amp; Auto Heli:</strong> the <strong>Auto</strong> row sets who owns the camera. <strong>Auto Shots</strong> rotates angles only; <strong>Auto Full</strong> picks contestant <em>and</em> angle for a race; <strong>Auto Heli</strong> locks the Heli shot and rotates the followed player by interest — bigger group, in a vehicle, moving, never <code>bAFK</code>. Auto Heli is free-roam only: while an event is running it rotates nothing and says so in the badge, so it can never quietly replace the race director. The badge names the winning factors and the seconds left before the next cut, and <code>remote only</code> means nobody near the action is streamed in — that framing is degraded (positions arrive at ~1.5 Hz), not a smoothing problem.</li>
 <li><strong>Target Lost:</strong> if the followed player disconnects or respawns, RaceCam holds the last camera pose, shows a red <code>TARGET LOST</code> banner, and retries the name every 0.5 s. Select another driver or cut to a non-follow shot (<code>1</code>, <code>2</code>, <code>9</code>) to clear it.</li>
 <li><strong>Rehearsal (<code>R</code>):</strong> cues and timing run but the live camera does not move. OBS <strong>Start record</strong> is blocked while rehearsal is on; <strong>Stop record</strong> still works so a dry run cannot pollute a real recording.</li>
 <li><strong>Safety &amp; fail-safes:</strong> <code>X</code> is the instant Panic Stop. If the browser tab closes or crashes for more than 120 s, the Lua server stops the camera and marks the session <code>DEGRADED</code>; reconnect, read the red banner and press <code>A</code> to re-arm. Watch the status strip for active shot, FOV, plan, countdown, heartbeat age and camera state — and the <code>out</code> log when something looks wrong.</li>
@@ -449,11 +451,11 @@ async function resetSmoothingTune(){
   if(r&&r.smoothing_cfg)syncSmoothingCfg(r.smoothing_cfg);
 }
 
-/* ---- Auto Director: Off / Auto Shots / Auto Full ----
+/* ---- Auto Director: Off / Auto Shots / Auto Full / Auto Heli ----
    Lua owns every decision; the panel only sends the chosen mode and mirrors
    the live reason / manual-override countdown from /api/state. */
-const DIRECTOR_MODES=['off','shots','full'];
-let directorMode='off',directorReason='',directorOverrideS=0;
+const DIRECTOR_MODES=['off','shots','full','heli'];
+let directorMode='off',directorReason='',directorOverrideS=0,directorNextCutIn=0;
 function highlightDirector(mode){
   DIRECTOR_MODES.forEach(m=>{const el=$('dir_'+m);if(el)el.className='sm-btn'+(m===mode?' on':'')});
 }
@@ -466,7 +468,9 @@ function renderDirBadge(){
   const secs=Math.max(0,Math.round(Number(directorOverrideS)||0));
   if(secs>0){b.textContent='OVERRIDE ('+secs+'s)';b.className='badge tally-on-prev';return}
   const reason=String(directorReason||'');
-  b.textContent='AUTO: '+(reason||'idle');
+  const nxt=Math.ceil(Number(directorNextCutIn)||0);
+  const tail=(directorMode==='heli'&&nxt>1)?(' · next '+nxt+'s'):'';
+  b.textContent=(directorMode==='heli'?'HELI: ':'AUTO: ')+(reason||'idle')+tail;
   b.className='badge '+(reason?'tally-on-prog':'tally-off');
 }
 async function setDirector(mode){
@@ -996,6 +1000,7 @@ async function poll(){
     directorMode=DIRECTOR_MODES.indexOf(s.director_mode)>=0?s.director_mode:'off';
     directorReason=String(s.director_reason||'');
     directorOverrideS=Number(s.director_override_s)||0;
+    directorNextCutIn=Number(s.director_next_cut_in)||0;
     highlightDirector(directorMode);renderDirBadge();
     const hMode=HUD_MODES.indexOf(s.hud_mode)>=0?s.hud_mode:'full';
     hudMode=hMode;highlightHud(hMode);

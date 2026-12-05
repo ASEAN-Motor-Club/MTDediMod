@@ -1613,7 +1613,242 @@ local function mk_snap(over)
   return s
 end
 local function contains(s, needle) return s:find(needle, 1, true) ~= nil end
+local function free_car(x, spd, veh, afk, streamed)
+  return { pos = { x = x, y = 0, z = 0 }, spd_cm_s = spd,
+           in_vehicle = veh or false, afk = afk or false,
+           streamed_in = streamed ~= false }
+end
+local function free_snap(cars, over)
+  local s = { now = 0, mode = "heli", event_state = "LOBBY", standings = {},
+              cars = cars, available_shots = ALL, self_name = "OPERATOR",
+              current_target = nil, current_shot = nil }
+  for k, v in pairs(over or {}) do s[k] = v end
+  return s
+end
 '''
+
+# Scenario: Auto Heli free-roam scoring, smoothing, 10 s floor and fallbacks.
+AUTO_DIRECTOR_HELI_HARNESS = r"""
+local function feed(d, snap, t)
+  snap.now = t
+  local r = d:step(snap)
+  if r.target then snap.current_target = r.target end
+  return r, snap
+end
+
+-- 1a. A 3-player streamed on-foot moving cluster beats a lone moving driver.
+local d = D.new()
+local r = d:step(free_snap({
+  A = free_car(0, 200), B = free_car(2000, 200), C = free_car(4000, 200),
+  Dd = free_car(50000, 800, true) }))
+assert(r.target == "A" or r.target == "B" or r.target == "C",
+       "3-cluster should win: " .. tostring(r.target))
+assert(contains(r.reason, "group of"), "group reason missing: " .. r.reason)
+
+-- 1a2. A mere pair must NOT beat the lone moving driver.
+local d2 = D.new()
+local r2 = d2:step(free_snap({
+  A = free_car(0, 200), B = free_car(2000, 200), Dd = free_car(50000, 800, true) }))
+assert(r2.target == "Dd", "pair must not beat lone driver: " .. tostring(r2.target))
+
+-- 1b. A big REMOTE cluster must not steal the shot from a streamed player.
+local d3 = D.new()
+local r3 = d3:step(free_snap({
+  A = free_car(0, 800, true),
+  B = free_car(50000, 900, true, false, false), C = free_car(50100, 900, true, false, false),
+  Dd = free_car(50200, 900, true, false, false), E = free_car(50300, 900, true, false, false),
+  F = free_car(50400, 900, true, false, false) }))
+assert(r3.target == "A", "remote cluster must not win: " .. tostring(r3.target))
+
+-- 1c. Remote neighbours still boost a streamed target (global neighbour pool).
+local d4 = D.new()
+local r4 = d4:step(free_snap({
+  A = free_car(0, 200),
+  B = free_car(1000, 0, false, false, false), C = free_car(2000, 0, false, false, false),
+  Dd = free_car(3000, 0, false, false, false), E = free_car(4000, 0, false, false, false),
+  Z = free_car(50000, 800, true) }))
+assert(r4.target == "A", "remote neighbours must boost A: " .. tostring(r4.target))
+
+-- 2. EMA: a single spike does not win; sustained score does.
+local d5 = D.new()
+local s5 = free_snap({ A = free_car(0, 800, true), B = free_car(50000, 0) })
+for t = 0, 2.5, 0.5 do feed(d5, s5, t) end
+assert(s5.current_target == "A", "baseline should be A: " .. tostring(s5.current_target))
+local spike = free_snap({
+  A = free_car(0, 800, true),
+  B = free_car(50000, 800, true),
+  N1 = free_car(51000, 0, false, false, false),
+  N2 = free_car(52000, 0, false, false, false) }, { current_target = "A" })
+local rs = d5:step(spike)
+assert(rs.target == nil, "single spike must not switch: " .. tostring(rs.target))
+assert((d5.heli_ema.B or 0) < 30,
+       "single spike must be smoothed, ema=" .. tostring(d5.heli_ema.B))
+-- sustain the same high score
+for t = 3.5, 13.0, 0.5 do
+  spike.now = t
+  local rr = d5:step(spike)
+  if rr.target then spike.current_target = rr.target end
+end
+assert(d5.target == "B", "sustained score should win: " .. tostring(d5.target))
+
+-- 3. Hard 10 s floor for routine rotation.
+local d6 = D.new()
+local s6 = free_snap({ A = free_car(0, 0), B = free_car(1000, 0) })
+feed(d6, s6, 0)
+assert(s6.current_target == "A", "floor baseline A: " .. tostring(s6.current_target))
+local hot = free_snap({ A = free_car(0, 0), B = free_car(1000, 900, true),
+                        N1 = free_car(1000, 0, false, false, false),
+                        N2 = free_car(1200, 0, false, false, false) },
+                      { current_target = "A" })
+for t = 1, 9 do
+  local rr = feed(d6, hot, t)
+  assert(rr.target == nil, "floor broken at t=" .. t .. ": " .. tostring(rr.target))
+end
+
+-- 4. AFK current target switches immediately, even inside a 15 s override.
+local d7 = D.new()
+d7.target, d7.target_since, d7.target_override_until = "A", 0, 15.0
+local r7 = d7:step(free_snap({ A = free_car(0, 0, false, true), B = free_car(1000, 800, true) },
+  { current_target = "A", current_shot = "heli_follow" }))
+assert(r7.target == "B", "AFK target must switch during override: " .. tostring(r7.target))
+
+-- 5. Disconnect (engine cleared current_target) switches immediately.
+local d8 = D.new()
+d8.target, d8.target_since = "A", 0
+local r8 = d8:step(free_snap({ B = free_car(1000, 800, true) },
+  { current_target = nil, current_shot = "heli_follow" }))
+assert(r8.target == "B", "disconnected target must switch: " .. tostring(r8.target))
+
+-- 6. All AFK -> still a target, reason surfaced.
+local d9 = D.new()
+local r9 = d9:step(free_snap({ A = free_car(0, 0, false, true), B = free_car(1000, 0, false, true) },
+  { current_shot = "heli_follow" }))
+assert(r9.target ~= nil, "all-AFK must still produce a target")
+assert(contains(r9.reason, "all players AFK"), "all-AFK reason missing: " .. r9.reason)
+
+-- 7. Only the operator online -> self is the last resort.
+local d10 = D.new()
+local r10 = d10:step(free_snap({ OPERATOR = free_car(0, 0) }, { current_shot = "heli_follow" }))
+assert(r10.target == "OPERATOR", "solo fallback target: " .. tostring(r10.target))
+assert(contains(r10.reason, "only operator online"), "solo reason: " .. r10.reason)
+
+-- 8. Empty roster -> no target, no crash.
+local d11 = D.new()
+local r11 = d11:step(free_snap({}, { current_shot = "heli_follow" }))
+assert(r11.target == nil, "empty roster must have no target")
+assert(contains(r11.reason, "no players"), "empty roster reason: " .. r11.reason)
+
+-- 9. Missing heli_follow -> do not rotate targets with the wrong camera.
+local d12 = D.new()
+local limited = {}
+for k, v in pairs(ALL) do if k ~= "heli_follow" then limited[k] = v end end
+local r12 = d12:step(free_snap({ A = free_car(0, 800, true) },
+  { available_shots = limited }))
+assert(r12.target == nil and r12.shot == nil, "missing heli must not rotate: "
+       .. tostring(r12.target) .. "/" .. tostring(r12.shot))
+assert(contains(r12.reason, "heli_follow unavailable"), "guard reason: " .. r12.reason)
+
+-- 10. Heli shot locked on entry; manual shot change pauses for 15 s.
+local d13 = D.new()
+local s13 = free_snap({ A = free_car(0, 800, true), B = free_car(50000, 400) },
+  { current_shot = "chase_wide" })
+local r13 = d13:step(s13)
+assert(r13.shot == "heli_follow", "heli shot must lock: " .. tostring(r13.shot))
+d13:note_manual_shot(s13.now or 0)
+s13.current_shot = "chase_wide"
+s13.now = 5
+local r13b = d13:step(s13)
+assert(r13b.shot == nil, "manual shot override must pause heli: " .. tostring(r13b.shot))
+
+-- 11. Mode normalization accepts heli.
+assert(D.normalize_mode("Heli") == "heli", "normalize_mode must accept heli")
+assert(D.normalize_mode("bogus") == nil, "normalize_mode must reject bogus")
+
+-- 12. A player streaming in must NOT bypass the 10 s floor: a tier change is
+-- not an AFK/disconnect, so the cadence promise still applies.
+local d14 = D.new()
+local r14 = d14:step(free_snap({ A = free_car(0, 0, false, false, false) },
+  { current_shot = "heli_follow" }))
+assert(r14.target == "A", "remote-only start target: " .. tostring(r14.target))
+local r14b = d14:step(free_snap({
+  A = free_car(0, 0, false, false, false),
+  B = free_car(2000, 600, true),
+}, { now = 2, current_shot = "heli_follow", current_target = "A" }))
+assert(d14.target == "A", "streamed arrival cut inside the floor: "
+       .. tostring(d14.target))
+d14:step(free_snap({
+  A = free_car(0, 0, false, false, false),
+  B = free_car(2000, 600, true),
+}, { now = 10, current_shot = "heli_follow", current_target = "A" }))
+assert(d14.target == "B", "floor expiry must hand over to the streamed driver: "
+       .. tostring(d14.target))
+
+-- 13. All-AFK lobby: every candidate is AFK, so AFK is the only tier there is.
+-- It must stop acting as an early-cut reason, otherwise the 10 s floor and the
+-- manual override are both off by construction while next_cut_in still claims
+-- 10 s.
+local d15 = D.new()
+local s15 = free_snap({ A = free_car(0, 900, true, true), B = free_car(40000, 0, true, true) },
+  { current_shot = "heli_follow" })
+local r15 = d15:step(s15)
+assert(r15.target ~= nil, "all-AFK lobby must still produce a target")
+assert(contains(r15.reason, "all players AFK"), "all-AFK reason missing: " .. r15.reason)
+local held_ok = r15.target == "A"
+d15.heli_ema[held_ok and "B" or "A"] = 500.0        -- decisive advantage for the other
+local r15b = d15:step(free_snap({ A = free_car(0, 900, true, true),
+                                  B = free_car(40000, 0, true, true) },
+  { now = 1, current_target = r15.target, current_shot = "heli_follow" }))
+assert(r15b.target == nil, "all-AFK must hold the 10 s floor, cut to "
+       .. tostring(r15b.target))
+assert(r15b.next_cut_in > 8.0, "all-AFK next_cut_in must report the floor: "
+       .. tostring(r15b.next_cut_in))
+local r15c = d15:step(free_snap({ A = free_car(0, 900, true, true),
+                                  B = free_car(40000, 0, true, true) },
+  { now = 11, current_target = r15.target, current_shot = "heli_follow" }))
+assert(r15c.target ~= nil, "all-AFK floor expiry must allow the handover")
+
+-- 13b. A manual target pick must also survive an all-AFK lobby.
+local d16 = D.new()
+local s16 = free_snap({ A = free_car(0, 900, true, true), B = free_car(40000, 0, true, true) },
+  { current_shot = "heli_follow" })
+local r16 = d16:step(s16)
+d16:note_manual_target(0)
+d16.heli_ema[r16.target == "A" and "B" or "A"] = 500.0
+local r16b = d16:step(free_snap({ A = free_car(0, 900, true, true),
+                                  B = free_car(40000, 0, true, true) },
+  { now = 2, current_target = r16.target, current_shot = "heli_follow" }))
+assert(r16b.target == nil, "all-AFK must honour the manual override, cut to "
+       .. tostring(r16b.target))
+
+-- 14. Auto Heli is free-roam only: during an event it must rotate nothing and
+-- say why, instead of silently replacing the race-aware director.
+local d17 = D.new()
+local r17 = d17:step(free_snap({ A = free_car(0, 900, true) }, { event_state = "RACING" }))
+assert(r17.target == nil and r17.shot == nil, "heli must not rotate during RACING")
+assert(contains(r17.reason, "free-roam only"), "event gate reason missing: " .. r17.reason)
+local r17b = d17:step(free_snap({ A = free_car(0, 900, true) }, { event_state = "COUNTDOWN" }))
+assert(r17b.target == nil, "heli must not rotate during COUNTDOWN")
+local r17c = d17:step(free_snap({ A = free_car(0, 900, true) }, { event_state = "LOBBY" }))
+assert(r17c.target == "A", "LOBBY must still select: " .. tostring(r17c.target))
+
+-- 15. A first-seen player is seeded from the mean of the smoothed candidates,
+-- not from its raw instantaneous score: in free roam players re-enter the
+-- relevancy bubble constantly, and alpha = 1 every time lets a one-tick spike
+-- win the shot at the floor boundary.
+local d18 = D.new()
+d18:step(free_snap({ A = free_car(0, 0, true) },
+  { current_shot = "heli_follow" }))                     -- A: vehicle + streamed = 35
+assert(d18.heli_ema["A"] == 35.0, "baseline seed: " .. tostring(d18.heli_ema["A"]))
+d18:step(free_snap({ A = free_car(0, 0, true), B = free_car(1500, 900, true) },
+  { now = 0.5, current_target = "A", current_shot = "heli_follow" }))
+local b_ema = d18.heli_ema["B"]
+assert(b_ema ~= nil, "B must be seeded")
+assert(b_ema < 45.0, "new candidate entered at its raw spike: " .. tostring(b_ema))
+assert(b_ema > 35.0, "new candidate must move toward its score, not stick: " .. tostring(b_ema))
+assert(d18.target == "A", "a first-sample spike must not take the shot: " .. tostring(d18.target))
+
+print("AUTO_DIRECTOR_HELI_OK")
+"""
 
 # Scenario 1: a close midfield battle outscores a lonely (air-time-decayed)
 # leader, and cars stationary for >4 s are never selected during RACING.
@@ -1880,6 +2115,240 @@ if r4.shot then
 end
 print("AUTO_DIRECTOR_REMOTE_OK remote_shots=" .. table.concat(shots, ","))
 '''
+
+# Integration harness for init.lua's roster sampler. The unit tests feed
+# director.lua synthetic tables, so the UE4SS seam itself (colon vs dot calls,
+# userdata UFunctions, a position-less pawn shadowing its PlayerState) had no
+# coverage -- which is how three production bugs shipped green.
+SAMPLER_PRELUDE = r'''
+local DATA_DIR = "__DATA_DIR__"
+local ROOT = "__REPO_ROOT__/ClientScripts"
+package.path = ROOT .. "/?.lua;" .. ROOT .. "/?/init.lua;" .. package.path
+
+local real_getenv = os.getenv
+os.getenv = function(k)
+  if k == "RACECAM_DIR" then return DATA_DIR end
+  return real_getenv(k)
+end
+
+RequireSafe = function() return nil end
+CreateInvalidObject = function() return { IsValid = function() return false end } end
+FindAllOf = function() return {} end
+FindFirstOf = function() return nil end
+StaticFindObject = function() return nil end
+GetCachedWorld = function() return CreateInvalidObject() end
+LogOutput = function() end
+LoopInGameThreadWithDelay = function() return true end
+LoopInGameThreadAfterFrames = function() return true end
+IsValid = function(o) return o ~= nil end
+package.preload["socket"] = function()
+  return { bind = function() error("socket.bind must not be called in this test") end }
+end
+
+local Init = require("RaceCam/init")
+local Engine = require("RaceCam/shot_engine")
+
+-- A genuine Lua `userdata` that is also callable: exactly what UE4SS hands back
+-- for a bound UFunction. `type(v) == "function"` is false for it, which is the
+-- whole point of the guard under test.
+local function ud_callable(fn)
+  local ud = io.tmpfile()
+  assert(ud, "tmpfile unavailable; cannot model userdata UFunctions")
+  debug.setmetatable(ud, { __call = function(_, ...) return fn(...) end })
+  return ud
+end
+local function vec(x, y, z) return { X = x, Y = y, Z = z } end
+local function klass(name, super)
+  return {
+    GetFName = function() return { ToString = function() return name end } end,
+    GetSuperClass = function() return super end,
+  }
+end
+local VEH_CLASS = klass("Duro_C", klass("MTVehicle", klass("Pawn", nil)))
+local CHR_CLASS = klass("MTPlayerCharacter_C", klass("MTCharacter", klass("Pawn", nil)))
+
+local function actor(name, pos, cls)
+  local o = { test_name = name, GetClass = function() return cls end }
+  o.K2_GetActorLocation = ud_callable(function() return pos and vec(pos[1], pos[2], pos[3]) or nil end)
+  o.K2_GetActorRotation = ud_callable(function() return { Pitch = 0, Yaw = 0, Roll = 0 } end)
+  o.GetVelocity = ud_callable(function() return vec(0, 0, 0) end)
+  return o
+end
+
+-- A driving player: PlayerState.PawnPrivate IS the AMTVehicle.
+local DRIVEN = actor("Driven", { 1000, 0, 0 }, VEH_CLASS)
+-- A seated character whose pose must be read from the vehicle root.
+local CABIN = actor("Cabin", { 2000, 0, 0 }, VEH_CLASS)
+local SEATED = actor("Seated", nil, CHR_CLASS)
+SEATED.GetVehicle = ud_callable(function() return CABIN end)
+-- An on-foot character that is not seated.
+local WALKER = actor("Walker", { 3000, 0, 0 }, CHR_CLASS)
+WALKER.GetVehicle = ud_callable(function() return nil end)
+-- A streamed pawn with no readable pose and no seat: must degrade to its
+-- PlayerState instead of shadowing it out of the roster.
+local GHOST = actor("Ghost", nil, CHR_CLASS)
+
+local PAWNS = { DRIVEN, SEATED, WALKER, GHOST }
+local PSS = {
+  { test_name = "Ghost", Net_bAFK = false, Location = vec(9000, 0, 0) },
+  { test_name = "Driven", Net_bAFK = false },
+  { test_name = "Seated", Net_bAFK = true },
+}
+
+local e = {
+  pawns = function() return PAWNS end,
+  pawn_name = function(_, o) return o and o.test_name or nil end,
+  ps_name = function(_, o) return o and o.test_name or nil end,
+  player_states = function() return PSS end,
+  seated_vehicle = Engine.seated_vehicle,     -- the real module function
+  is_vehicle_actor = Engine.is_vehicle_actor,
+}
+
+-- The guard itself: a userdata UFunction must read as callable.
+assert(Init._test_is_callable(ud_callable(function() end)) == true,
+       "userdata UFunctions must be callable")
+assert(Init._test_is_callable({}) == false, "a plain table is not a UFunction")
+
+-- seated_vehicle is a PLAIN function: a colon call must return nil forever, so
+-- the sampler can never be fooled into reporting in_vehicle from one.
+local colon_ok, colon_ret = pcall(function() return e:seated_vehicle(DRIVEN) end)
+assert(not (colon_ok and colon_ret ~= nil),
+       "seated_vehicle must never work through a colon call")
+
+local cars = Init._test_sample_cars(e, 10.0)
+
+assert(cars.Driven, "driving player missing from the roster")
+assert(cars.Driven.streamed_in == true, "vehicle pawn must be streamed_in")
+assert(cars.Driven.in_vehicle == true,
+       "an AMTVehicle PawnPrivate must count as in_vehicle")
+assert(cars.Driven.pos and cars.Driven.pos.x == 1000,
+       "vehicle pawn position lost: " .. tostring(cars.Driven.pos and cars.Driven.pos.x))
+
+assert(cars.Seated, "seated character missing from the roster")
+assert(cars.Seated.in_vehicle == true, "seated character must be in_vehicle")
+assert(cars.Seated.pos and cars.Seated.pos.x == 2000,
+       "seated pose must come from the vehicle root, got "
+       .. tostring(cars.Seated.pos and cars.Seated.pos.x))
+assert(cars.Seated.afk == true, "Net_bAFK must propagate onto the row")
+
+assert(cars.Walker, "on-foot player missing from the roster")
+assert(cars.Walker.in_vehicle == false, "walking character must not be in_vehicle")
+
+assert(cars.Ghost, "position-less pawn must fall back to its PlayerState")
+assert(cars.Ghost.pos and cars.Ghost.pos.x == 9000,
+       "PlayerState.Location fallback lost: " .. tostring(cars.Ghost.pos and cars.Ghost.pos.x))
+assert(cars.Ghost.streamed_in == false, "fallback row must be marked remote")
+
+print("SAMPLER_OK drove=" .. tostring(#PAWNS) .. " rows=" .. tostring(#cars))
+'''
+
+# Roster gate: a panel click carries a name that was true up to 1.5 s ago. The
+# HTTP layer must refuse a name that has since left the roster before any UE4SS
+# object resolution happens -- resolving a dead name walks PlayerArray UObjects
+# that can die mid-walk and fault inside UE4SS ProcessEvent (uncatchable).
+ROSTER_GATE_PRELUDE = r'''
+local DATA_DIR = "__DATA_DIR__"
+local ROOT = "__REPO_ROOT__/ClientScripts"
+package.path = ROOT .. "/?.lua;" .. ROOT .. "/?/init.lua;" .. package.path
+
+local real_getenv = os.getenv
+os.getenv = function(k)
+  if k == "RACECAM_DIR" then return DATA_DIR end
+  return real_getenv(k)
+end
+
+RequireSafe = function() return nil end
+CreateInvalidObject = function() return { IsValid = function() return false end } end
+FindAllOf = function() return {} end
+FindFirstOf = function() return nil end
+StaticFindObject = function() return nil end
+GetCachedWorld = function() return CreateInvalidObject() end
+LogOutput = function() end
+LoopInGameThreadWithDelay = function() return true end
+LoopInGameThreadAfterFrames = function() return true end
+IsValid = function(o) return o ~= nil end
+GetMyPlayerController = function() return { IsValid = function() return true end } end
+package.preload["socket"] = function()
+  return { bind = function() error("socket.bind must not be called in this test") end }
+end
+package.loaded["JsonParser"] = (function()
+  local function encode(v)
+    if type(v) == "table" then
+      if #v > 0 then
+        local parts = {}
+        for _, x in ipairs(v) do parts[#parts + 1] = encode(x) end
+        return "[" .. table.concat(parts, ",") .. "]"
+      end
+      local keys = {}
+      for k in pairs(v) do keys[#keys + 1] = k end
+      table.sort(keys)
+      local parts = {}
+      for _, k in ipairs(keys) do
+        parts[#parts + 1] = '"' .. tostring(k) .. '":' .. encode(v[k])
+      end
+      return "{" .. table.concat(parts, ",") .. "}"
+    elseif type(v) == "string" then
+      return '"' .. v:gsub("\\", "\\\\"):gsub('"', '\\"') .. '"'
+    end
+    return tostring(v)
+  end
+  return { stringify = encode, parse = function() return nil end, null = {} }
+end)()
+
+local Paths = require("RaceCam/paths")
+local Http = require("RaceCam/http")
+local tok = Paths.ensure_token()
+assert(type(tok) == "string" and #tok == 64, "token setup failed")
+
+local function post(path, json)
+  return Http._make_response({
+    method = "POST", path = path,
+    headers = { ["x-racecam-token"] = tok, ["content-type"] = "application/json" },
+    body = json,
+  })
+end
+local function status(resp) return tonumber(resp:match("^HTTP/1.1 (%d+)")) end
+local function body(resp) return resp:match("\r\n\r\n(.*)$") or "" end
+local function has(hay, needle) return hay:find(needle, 1, true) ~= nil end
+
+local calls = {}
+local ROSTER = { "sangre0", "[R] RanRAN", "[L11] MrMoo6000" }
+_G.RACECAM_SHOTS = {
+  log = function() end,
+  list_targets = function(_, _allow_slow) return ROSTER end,
+  set_target_by_name = function(_, name)
+    calls[#calls + 1] = name
+    return true, "target " .. name
+  end,
+}
+
+-- A live name goes through and resolves exactly once.
+local r = post("/api/target", '{"name":"sangre0"}')
+assert(status(r) == 200, "live target must succeed: " .. tostring(status(r)) .. " " .. body(r))
+assert(#calls == 1 and calls[1] == "sangre0", "live target must resolve once")
+
+-- A name that has left the roster must be refused, and never resolved.
+r = post("/api/target", '{"name":"GoneDriver"}')
+assert(status(r) == 400, "stale target must be refused: " .. tostring(status(r)))
+assert(has(body(r), "target not in roster"), "stale target reason: " .. body(r))
+assert(#calls == 1, "stale target must not reach set_target_by_name: " .. tostring(#calls))
+
+-- The /api/command select path is gated too.
+local c = post("/api/command", '{"cmd":"select","args":"GoneDriver"}')
+assert(has(body(c), "target not in roster"), "select must refuse a stale name: " .. body(c))
+assert(#calls == 1, "select must not reach set_target_by_name for a stale name")
+c = post("/api/command", '{"cmd":"select","args":"sangre0"}')
+assert(#calls == 2 and calls[2] == "sangre0", "select must resolve a live name: " .. body(c))
+
+-- Builds without the roster API keep working (guard must not block).
+_G.RACECAM_SHOTS.list_targets = nil
+r = post("/api/target", '{"name":"Anything"}')
+assert(status(r) == 200 and #calls == 3, "missing roster API must not block: "
+       .. tostring(status(r)))
+
+print("ROSTER_GATE_OK")
+'''
+
 
 class RaceCamLuaTests(unittest.TestCase):
     @classmethod
@@ -2477,7 +2946,11 @@ print("PLAYER_ARRAY_ROSTER_OK count=3 upgraded=true")
         """director.lua is pure Lua and exports the agreed wiring contract."""
         src = (RACECAM / "director.lua").read_text(encoding="utf-8")
         for needle in (
-            "D.MODES = { off = true, shots = true, full = true }",
+            "D.MODES = { off = true, shots = true, full = true, heli = true }",
+            "function D:_choose_target_heli(",
+            "function D:_step_heli(",
+            "heli_min_change_s",
+            "math.exp",
             "function D.normalize_mode(",
             "function D.new(",
             "function D:reset()",
@@ -2524,6 +2997,76 @@ print("PLAYER_ARRAY_ROSTER_OK count=3 upgraded=true")
         self._run_director_harness(
             AUTO_DIRECTOR_REMOTE_HARNESS, "AUTO_DIRECTOR_REMOTE_OK", "autoremote"
         )
+
+    def test_lua_director_heli_free_roam(self) -> None:
+        """Auto Heli scoring, EMA smoothing, 10 s floor, pool split and fallbacks."""
+        self._run_director_harness(
+            AUTO_DIRECTOR_HELI_HARNESS, "AUTO_DIRECTOR_HELI_OK", "autoheli"
+        )
+
+    def _run_sampler_harness(self) -> None:
+        """Run the init.lua roster-sampler integration harness on the host."""
+        tmpdir = Path(tempfile.mkdtemp(prefix="racecam_sampler_", dir=SCRATCH))
+        try:
+            harness = SAMPLER_PRELUDE.replace("__DATA_DIR__", str(tmpdir)).replace(
+                "__REPO_ROOT__", str(REPO)
+            )
+            harness_path = tmpdir / "harness.lua"
+            harness_path.write_text(harness, encoding="utf-8")
+            wrapper_path = tmpdir / f"run_{tmpdir.name}.sh"
+            wrapper_path.write_text(
+                "#!/usr/bin/env bash\nset -u\n"
+                f'nix shell nixpkgs#lua5_4 -c lua "{harness_path}"\n',
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [str(HOSTRUN), str(wrapper_path)],
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            self.assertEqual(
+                0, proc.returncode, f"sampler harness failed:\n{proc.stdout}\n{proc.stderr}"
+            )
+            self.assertIn("SAMPLER_OK", proc.stdout, f"{proc.stdout}\n{proc.stderr}")
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_lua_sample_cars_integration(self) -> None:
+        """sample_cars() against the real shot_engine helpers and UE4SS userdata."""
+        self._run_sampler_harness()
+
+    def _run_harness_with(self, prelude: str, token: str, prefix: str) -> None:
+        """Run a standalone Lua prelude that loads real modules with stubs."""
+        tmpdir = Path(tempfile.mkdtemp(prefix=f"racecam_{prefix}_", dir=SCRATCH))
+        try:
+            harness = prelude.replace("__DATA_DIR__", str(tmpdir)).replace(
+                "__REPO_ROOT__", str(REPO)
+            )
+            harness_path = tmpdir / "harness.lua"
+            harness_path.write_text(harness, encoding="utf-8")
+            wrapper_path = tmpdir / f"run_{tmpdir.name}.sh"
+            wrapper_path.write_text(
+                "#!/usr/bin/env bash\nset -u\n"
+                f'nix shell nixpkgs#lua5_4 -c lua "{harness_path}"\n',
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [str(HOSTRUN), str(wrapper_path)],
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            self.assertEqual(
+                0, proc.returncode, f"{prefix} harness failed:\n{proc.stdout}\n{proc.stderr}"
+            )
+            self.assertIn(token, proc.stdout, f"{proc.stdout}\n{proc.stderr}")
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_lua_target_roster_gate(self) -> None:
+        """A panel click for a name that already left the roster is refused."""
+        self._run_harness_with(ROSTER_GATE_PRELUDE, "ROSTER_GATE_OK", "rostergate")
 
 
 if __name__ == "__main__":

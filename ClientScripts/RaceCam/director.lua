@@ -6,8 +6,8 @@
 -- exercised under plain Lua 5.4 (see tests/test_racecam_lua.py).
 --
 -- Public surface (kept in sync with init.lua wiring):
---   D.MODES                     -- { off=true, shots=true, full=true }
---   D.normalize_mode(m)         -- "off"|"shots"|"full"|nil
+--   D.MODES                     -- { off=true, shots=true, full=true, heli=true }
+--   D.normalize_mode(m)         -- "off"|"shots"|"full"|"heli"|nil
 --   D.new(opts)                 -- instance d
 --   d:reset()
 --   d:note_manual_shot(now)     -- pause auto shot switching for 15 s
@@ -18,7 +18,7 @@
 local D = {}
 D.__index = D
 
-D.MODES = { off = true, shots = true, full = true }
+D.MODES = { off = true, shots = true, full = true, heli = true }
 
 local DEFAULTS = {
   override_cooldown_s = 15.0,
@@ -27,6 +27,17 @@ local DEFAULTS = {
   max_shot_hold_s     = 12.0,
   trackside_hold_s    = 16.0,
   phase_hold_s        = 7.0,   -- 6-8 s LOBBY / COUNTDOWN cycle
+  -- Auto Heli (free-roam interestingness)
+  heli_ema_tau_s      = 8.0,
+  heli_min_change_s   = 10.0,
+  heli_stickiness     = 0.15,
+  heli_near_radius_cm = 15000.0,
+  heli_near_cap       = 3,
+  heli_move_ref_cm_s  = 800.0,
+  w_nearby            = 90.0,
+  w_vehicle           = 25.0,
+  w_moving            = 25.0,
+  w_streamed          = 10.0,
 }
 
 local CLOSE_CM            = 3500.0   -- 35 m = "close battle"
@@ -140,6 +151,9 @@ function D:reset()
   self.phase_state = nil
   self.phase_idx = 1
   self.phase_since = 0.0
+  self.heli_ema = {}        -- name -> smoothed interestingness
+  self.heli_seen = {}       -- name -> last seen timestamp
+  self.heli_last = nil      -- last sample time for dt-invariant EMA
 end
 
 function D:note_manual_shot(now)
@@ -436,6 +450,230 @@ function D:_choose_target(snap, now)
 end
 
 -- ---------------------------------------------------------------------------
+-- AUTO HELI: free-roam interestingness target picker (mode == "heli")
+-- ---------------------------------------------------------------------------
+
+-- Score every eligible free-roam player and follow the best smoothed score.
+-- Group proximity, being in a vehicle and moving are the priorities; AFK and
+-- the operator's own car are only used when nobody else is available.
+
+-- Tier split shared by the scorer and the liveness gate in _step_heli. Two
+-- separate copies drift: one re-opens the "stream-in looks like a disconnect"
+-- early cut, the other disables the floor in an all-AFK lobby.
+--   pool      = everyone with a position, not the operator, not AFK. Neighbour
+--               counting only, so a group is still detected when its members
+--               are outside network relevancy.
+--   streamed  = frameable at 60 Hz, the only normal selection tier.
+--   remote    = positioned but out of relevancy; framing is degraded.
+--   idle      = AFK players and the operator, the last resort.
+--   idle_only = nobody else is available, so "AFK" stops being a reason to
+--               switch early.
+local function heli_tiers(cars, self_name)
+  local all, pool, streamed, remote, idle = {}, {}, {}, {}, {}
+  for name, c in pairs(cars) do
+    if type(name) == "string" and name ~= "" and type(c) == "table"
+       and type(c.pos) == "table" then
+      all[#all + 1] = name
+      if name ~= self_name and c.afk ~= true then
+        pool[#pool + 1] = name
+        if c.streamed_in == true then streamed[#streamed + 1] = name
+        else remote[#remote + 1] = name end
+      else
+        idle[#idle + 1] = name
+      end
+    end
+  end
+  for _, t in ipairs({ all, pool, streamed, remote, idle }) do table.sort(t) end
+  return {
+    all = all, pool = pool, streamed = streamed, remote = remote, idle = idle,
+    idle_only = (#streamed == 0 and #remote == 0),
+  }
+end
+
+function D:_choose_target_heli(snap, now)
+  local cars = type(snap.cars) == "table" and snap.cars or nil
+  if not cars then return nil, "no targets" end
+
+  local T = heli_tiers(cars, snap.self_name)
+  local pool = T.pool
+  local names, relaxed = T.streamed, nil
+  if #names == 0 then
+    names = T.remote
+    relaxed = "remote only"
+    if #names == 0 then
+      names = T.idle
+      relaxed = nil
+      if #names == 0 then return nil, "no players" end
+      local all_afk = true
+      for _, name in ipairs(names) do
+        if cars[name].afk ~= true then all_afk = false end
+      end
+      relaxed = all_afk and "all players AFK" or "only operator online"
+    end
+  end
+
+  -- Instantaneous interestingness. Neighbour count uses the global pool, so a
+  -- group is detected even when only part of it is streamed in.
+  local inst, bits = {}, {}
+  for _, name in ipairs(names) do
+    local c = cars[name]
+    local neighbours = 0
+    for _, other in ipairs(pool) do
+      if other ~= name then
+        local d = dist3(c.pos, cars[other].pos)
+        if d and d < self.heli_near_radius_cm then neighbours = neighbours + 1 end
+      end
+    end
+    local near   = math.min(neighbours / self.heli_near_cap, 1.0)
+    local moving = math.min(num(c.spd_cm_s or c.speed, 0.0) / self.heli_move_ref_cm_s, 1.0)
+    local v = self.w_nearby * near
+            + self.w_vehicle * (c.in_vehicle == true and 1.0 or 0.0)
+            + self.w_moving * moving
+            + self.w_streamed * (c.streamed_in == true and 1.0 or 0.0)
+    inst[name] = v
+    bits[name] = {}
+    if neighbours > 0 then bits[name][#bits[name] + 1] = "group of " .. neighbours end
+    if c.in_vehicle == true then bits[name][#bits[name] + 1] = "in vehicle" end
+    if moving > 0.15 then bits[name][#bits[name] + 1] = "moving" end
+  end
+
+  -- dt-invariant weighted average: score = (1-alpha)*prev + alpha*instant.
+  -- A player seen for the first time is seeded from the MEAN of the candidates
+  -- that are already smoothed, not from its raw instantaneous score: in free
+  -- roam players drop in and out of the ~300-500 m relevancy bubble constantly,
+  -- so alpha = 1 on every re-entry lets a one-tick spike win the shot the
+  -- moment the floor expires.
+  local dt = self.heli_last and math.max(0.0, math.min(now - self.heli_last, 5.0)) or nil
+  self.heli_last = now
+  local alpha = dt and (1.0 - math.exp(-dt / self.heli_ema_tau_s)) or 1.0
+  local seed_sum, seed_n = 0.0, 0
+  for _, name in ipairs(names) do
+    local prev = self.heli_ema[name]
+    if prev then seed_sum, seed_n = seed_sum + prev, seed_n + 1 end
+  end
+  local seed = (seed_n > 0) and (seed_sum / seed_n) or nil
+  for _, name in ipairs(names) do
+    local prev = self.heli_ema[name]
+    if prev then
+      self.heli_ema[name] = prev + alpha * (inst[name] - prev)
+    elseif seed then
+      self.heli_ema[name] = seed + alpha * (inst[name] - seed)
+    else
+      self.heli_ema[name] = inst[name]   -- nothing to blend with yet
+    end
+    self.heli_seen[name] = now
+  end
+  for name, t in pairs(self.heli_seen) do
+    if t < now and now - t > self.heli_ema_tau_s * 3 then
+      self.heli_ema[name], self.heli_seen[name] = nil, nil
+    end
+  end
+
+  -- Pick highest smoothed score with mild stickiness for the current target.
+  local cur = self.target
+  -- Liveness, NOT pool membership: a live target that merely dropped out of the
+  -- candidate tier (e.g. a remote player while someone else streams in) must
+  -- still hold the 10 s floor. Only AFK/disconnect may cut early — and in an
+  -- idle-only lobby (all-AFK / operator alone) AFK is the only tier there is,
+  -- so it stops being an early-cut reason and the floor applies again.
+  local cur_car = cur ~= nil and type(cars[cur]) == "table" and cars[cur] or nil
+  local cur_ok = cur_car ~= nil and type(cur_car.pos) == "table"
+                 and (T.idle_only or cur_car.afk ~= true)
+  local best, best_v = nil, -math.huge
+  for _, name in ipairs(names) do
+    local v = self.heli_ema[name] or 0.0
+    if name == cur then v = v * (1.0 + self.heli_stickiness) end
+    if v > best_v or (v == best_v and name == cur) then best, best_v = name, v end
+  end
+  if not best then return nil, "no targets" end
+
+  -- HARD 10 s floor for routine changes. An ineligible current target is the
+  -- only immediate-switch exception (see _step_heli).
+  local within_floor = cur_ok and self.target_since ~= nil
+                       and (now - self.target_since) < self.heli_min_change_s
+  if within_floor and best ~= cur then best = cur end
+
+  if best ~= cur then
+    self.target, self.target_since = best, now
+  end
+
+  local reason = bits[best] and table.concat(bits[best], " · ") or ""
+  if within_floor and best == cur and reason ~= "" then
+    reason = reason .. " (holding 10s)"
+  elseif reason == "" then
+    reason = "holding"
+  end
+  if relaxed then reason = relaxed .. " — " .. reason end
+  return best, reason
+end
+
+-- One Auto Heli decision. The Heli shot is locked; only the target rotates.
+function D:_step_heli(snap, now, override_s)
+  -- Free-roam only. During an event the race director owns target and shot
+  -- choice; scoring players as if nobody were racing would pin Heli on a
+  -- random driver and silently drop the race-aware path, so refuse and say why.
+  local state = snap.event_state
+  if state ~= nil and state ~= "LOBBY" then
+    return { target = nil, shot = nil,
+             reason = "event running (" .. tostring(state) .. ") — Auto Heli is free-roam only",
+             next_cut_in = 0.0, override_s = override_s or 0.0 }
+  end
+
+  -- Without the Heli shot this mode cannot do its job. Do NOT rotate targets
+  -- while some other camera is live — that would be auto-follow with the wrong
+  -- shot, which is worse than no automation at all.
+  if not avail_ok(snap.available_shots, "heli_follow") then
+    return { target = nil, shot = nil, reason = "heli_follow unavailable",
+             next_cut_in = 0.0, override_s = override_s or 0.0 }
+  end
+
+  -- Operator override pauses ROUTINE rotation, but must not pin an AFK or
+  -- disconnected target: the confirmed rule is immediate switch on either.
+  -- _sync_current leaves self.target at the old name when the engine clears
+  -- snap.current_target after a disconnect, so prefer it for the liveness test.
+  local cars_t = type(snap.cars) == "table" and snap.cars or {}
+  local T = heli_tiers(cars_t, snap.self_name)
+  local cur = self.target or snap.current_target
+  local cur_ineligible = false
+  if cur then
+    local c = cars_t[cur]
+    if type(c) == "table" then
+      cur_ineligible = type(c.pos) ~= "table"
+                       or (c.afk == true and not T.idle_only)
+    else
+      cur_ineligible = true          -- no longer in the roster: disconnected
+    end
+  end
+
+  local target_out, target_reason = nil, nil
+  if (self.target_override_until or 0.0) <= now or cur_ineligible then
+    local wanted, reason = self:_choose_target_heli(snap, now)
+    target_reason = reason
+    if wanted and wanted ~= snap.current_target then target_out = wanted end
+  end
+
+  local shot_out = nil
+  if (self.shot_override_until or 0.0) <= now
+     and snap.current_shot ~= "heli_follow" then
+    shot_out = "heli_follow"
+    self.shot, self.shot_since = "heli_follow", now
+  end
+
+  local parts = {}
+  if (override_s or 0) > 0 then
+    parts[#parts + 1] = string.format("override (%ds)", math.ceil(override_s))
+  end
+  if target_reason then parts[#parts + 1] = target_reason end
+  local reason = table.concat(parts, " · ")
+  if reason == "" then reason = "holding" end
+
+  local target_wait = math.max(0.0, (self.target_since or now) + self.heli_min_change_s - now)
+  return { target = target_out, shot = shot_out, reason = reason,
+           next_cut_in = math.max(target_wait, override_s or 0.0),
+           override_s = override_s or 0.0 }
+end
+
+-- ---------------------------------------------------------------------------
 -- WHICH ANGLE: contextual shot picker (mode == "shots" or "full")
 -- ---------------------------------------------------------------------------
 
@@ -532,6 +770,10 @@ function D:step(snap)
   local shot_rem = math.max(0.0, (self.shot_override_until or 0.0) - now)
   local target_rem = math.max(0.0, (self.target_override_until or 0.0) - now)
   local override_s = math.max(shot_rem, target_rem, 0.0)
+
+  if mode == "heli" then
+    return self:_step_heli(snap, now, override_s)
+  end
 
   local state = snap.event_state
   local phase_changed = state ~= self.last_state
