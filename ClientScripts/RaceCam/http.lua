@@ -196,6 +196,12 @@ local function touch()
   end
 end
 
+local function trace_note(text)
+  if type(_G.RACECAM_TRACE_NOTE) == "function" then
+    pcall(_G.RACECAM_TRACE_NOTE, text)
+  end
+end
+
 -- Fail-safe: if no authenticated request inside the timeout window, stop the
 -- shot engine exactly once and flip to degraded until the heartbeat returns.
 local function fail_safe_tick()
@@ -204,9 +210,11 @@ local function fail_safe_tick()
     degraded = true
     local e = _G.RACECAM_SHOTS
     if e and type(e.stop) == "function" then
+      trace_note("FAILSAFE stop")
       pcall(function() e:stop() end)
     end
     if _G.RACECAM_CORE and type(_G.RACECAM_CORE.stop) == "function" then
+      trace_note("FAILSAFE stop")
       pcall(function() _G.RACECAM_CORE:stop() end)
     end
     last_result = "FAILSAFE no heartbeat"
@@ -403,6 +411,39 @@ local function standings_payload_json(event_guid)
   return value
 end
 
+local function is_callable_v(v)
+  local t = type(v)
+  return t == "function" or t == "userdata"
+end
+
+local function is_live_uobj(obj)
+  if not obj then return false end
+  if is_callable_v(obj.IsValid) then
+    local ok, v = pcall(function() return obj:IsValid() end)
+    if not ok or v == false then return false end
+  end
+  local ok_d, destroying = pcall(function()
+    return is_callable_v(obj.IsActorBeingDestroyed) and obj:IsActorBeingDestroyed() == true
+  end)
+  if ok_d and destroying == true then return false end
+  return true
+end
+
+--- True while the local session/PC is alive. On disconnect/teardown,
+--- GetMyPlayerController() becomes invalid or IsActorBeingDestroyed: skip
+--- UE4SS UObject walks so /api/state and guard ticks cannot touch dying actors.
+local function world_alive()
+  if type(GetMyPlayerController) == "function" then
+    local ok_pc, pc = pcall(GetMyPlayerController)
+    return ok_pc and is_live_uobj(pc)
+  end
+  if type(GetCachedWorld) == "function" then
+    local ok_w, w = pcall(GetCachedWorld)
+    return ok_w and is_live_uobj(w)
+  end
+  return true
+end
+
 local function state_json()
   local e = _G.RACECAM_SHOTS
   local st = engine_status()
@@ -455,7 +496,11 @@ local function state_json()
       parts[#parts + 1] = '"smoothing_cfg":' .. json_encode(sc)
     end
   end
-  local ok_ev, ev = pcall(function() return LiveEvents.current_event() end)
+  local live = world_alive()
+  local ok_ev, ev = false, nil
+  if live then
+    ok_ev, ev = pcall(function() return LiveEvents.current_event() end)
+  end
   parts[#parts + 1] = '"active_event":' ..
     ((ok_ev and ev and ev.name and ev.name ~= "") and ('"' .. jstr(ev.name) .. '"') or "null")
   -- Event Control: ownership / membership of the active event so the panel
@@ -472,10 +517,13 @@ local function state_json()
   end
   parts[#parts + 1] = '"last_remove_response":' .. remove_response_json()
   -- Live leaderboard: cached 500 ms in live_events.lua, no waypoints copied.
-  local ok_s, active_standings = pcall(function() return LiveEvents.active_standings() end)
+  local ok_s, active_standings = false, nil
+  if live then
+    ok_s, active_standings = pcall(function() return LiveEvents.active_standings() end)
+  end
   parts[#parts + 1] = '"standings":' .. (ok_s and standings_json(active_standings) or "null")
   local targets = {}
-  if e and type(e.list_targets) == "function" then
+  if live and e and type(e.list_targets) == "function" then
     local ok, found = pcall(function() return e:list_targets(false) end)
     if ok and type(found) == "table" then targets = found end
   end
@@ -694,6 +742,10 @@ local function local_pose()
 end
 
 local function make_response(req)
+  if req and req.method and req.path then
+    local clean_path = tostring(req.path):gsub("%?.*$", "")
+    trace_note("REQ " .. tostring(req.method) .. " " .. clean_path)
+  end
   if req.too_large then
     local b = '{"error":"body too large"}'
     return "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: " ..
@@ -1229,11 +1281,13 @@ end
 
 function H.tick()
   -- The existing game-thread loop also handles bounded late native callbacks.
-  if NativeSpectate and type(NativeSpectate.guard_tick) == "function" then
-    pcall(NativeSpectate.guard_tick)
-  end
-  if DroneAnchor and type(DroneAnchor.guard_tick) == "function" then
-    pcall(DroneAnchor.guard_tick)
+  if world_alive() then
+    if NativeSpectate and type(NativeSpectate.guard_tick) == "function" then
+      pcall(NativeSpectate.guard_tick)
+    end
+    if DroneAnchor and type(DroneAnchor.guard_tick) == "function" then
+      pcall(DroneAnchor.guard_tick)
+    end
   end
   if not server then return false end
   for _ = 1, 8 do

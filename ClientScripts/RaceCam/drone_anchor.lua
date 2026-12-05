@@ -53,16 +53,37 @@ local function is_valid(obj)
   return ok and v == true
 end
 
+local function is_actor_live(obj)
+  if not is_valid(obj) then return false end
+  local ok_d, destroying = pcall(function()
+    return is_callable(obj.IsActorBeingDestroyed) and obj:IsActorBeingDestroyed() == true
+  end)
+  if ok_d and destroying == true then return false end
+  return true
+end
+
 local function get_pc()
   if type(GetMyPlayerController) == "function" then
     local ok, pc = pcall(GetMyPlayerController)
-    if ok and is_valid(pc) then return pc end
+    if ok and is_actor_live(pc) then return pc end
   end
   if type(FindFirstOf) == "function" then
     local ok, pc = pcall(FindFirstOf, "MotorTownPlayerController")
-    if ok and is_valid(pc) then return pc end
+    if ok and is_actor_live(pc) then return pc end
   end
   return nil
+end
+
+local function destroy_drone(pc, d)
+  if not is_actor_live(pc) or not is_actor_live(d) then return false end
+  if not is_callable(pc.ServerDestroyDrone) then return false end
+  local ok_rm = pcall(function() pc:ServerDestroyDrone(d) end)
+  if ok_rm then
+    S.destroy_calls = S.destroy_calls + 1
+    return true
+  end
+  S.rpc_errors = S.rpc_errors + 1
+  return false
 end
 
 local function make_fname(s)
@@ -506,9 +527,12 @@ end
 function M.guard_tick()
   if S.enabled or not S.owned then return end
   local pc = get_pc()
-  if not is_valid(pc) then return end
+  if not is_actor_live(pc) then return end
   local ok_d, d = pcall(function() return pc.Drone end)
-  if ok_d and is_valid(d) then
+  if ok_d and is_actor_live(d) then
+    if type(_G.RACECAM_TRACE_NOTE) == "function" then
+      pcall(_G.RACECAM_TRACE_NOTE, "DA destroy_drone")
+    end
     destroy_drone(pc, d)
   end
   S.owned = false
