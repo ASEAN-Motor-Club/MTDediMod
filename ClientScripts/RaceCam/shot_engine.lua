@@ -378,12 +378,27 @@ local VEHICLE_CLASS_DEPTH = 8
 local function class_chain_has(a, needle)
   local ok, hit = pcall(function()
     local cls = a:GetClass()
+    if not cls then return nil end        -- cannot even start: unresolved
     for _ = 1, VEHICLE_CLASS_DEPTH do
-      if not cls then return nil end
       local n = cls:GetFName()
       if is_callable(n and n.ToString) then n = n:ToString() end
       if type(n) == "string" and n:find(needle, 1, true) then return true end
-      cls = cls:GetSuperClass()
+      -- UE4SS Lua exposes GetSuperStruct() on UStruct/UClass. GetSuperClass()
+      -- does not exist there, and calling it inside pcall silently marked the
+      -- whole walk as unresolved, which made every Blueprint vehicle
+      -- (Duro_C, Stinger_C, ...) look like a player on foot and drop out of
+      -- the contestant list. Keep GetSuperClass as a mock-only fallback.
+      if type(cls.GetSuperStruct) == "function" then
+        cls = cls:GetSuperStruct()
+      elseif type(cls.GetSuperClass) == "function" then
+        cls = cls:GetSuperClass()
+      else
+        return nil                        -- no super API at all: unresolved
+      end
+      -- Walked past the root without a match: this IS a resolved "no".
+      -- Returning nil here made a plain character class look unresolved, and
+      -- the member fallback then reported it as a vehicle.
+      if not cls then return false end
     end
     return false
   end)
@@ -403,8 +418,11 @@ local function is_passenger_seat(character)
   if not ok or seat_type == nil then return nil end
   local n = tonumber(seat_type)
   if not n then return nil end
-  if n == 2 then return true end
-  if n == 1 then return false end
+  -- EMTSeatType: 0 None, 1 Driver, 2 Passenger, 3 Bed, 4 CraneOperator,
+  -- 5 ControlPanel. A person lying in the bed is cargo, not a driver; crane and
+  -- control-panel seats still operate the vehicle, so they stay contestants.
+  if n == 2 or n == 3 then return true end
+  if n == 1 or n == 4 or n == 5 then return false end
   return nil
 end
 E.is_passenger_seat = is_passenger_seat
@@ -413,13 +431,17 @@ local function is_vehicle_actor(a)
   if not a then return false end
   local hit, resolved = class_chain_has(a, "Vehicle")
   if resolved then return hit end
-  -- Class walk unavailable: fall back to "exposes no character-only member".
-  local ok, res = pcall(function()
-    if is_callable(a.GetVehicle) then return false end
-    if a.Net_Seat ~= nil then return false end
-    return true
-  end)
-  return ok and res == true
+  -- Class walk unavailable: decide from the members. Each probe is isolated --
+  -- reading a property the object does not have raises in UE4SS, so one shared
+  -- pcall would turn "no GetVehicle" into "unknown" and drop the actor.
+  local function has_member(name)
+    local ok, v = pcall(function() return a[name] end)
+    return ok and v ~= nil
+  end
+  local ok, callable = pcall(function() return is_callable(a.GetVehicle) end)
+  if ok and callable then return false end
+  if has_member("Net_Seat") then return false end
+  return true
 end
 E.is_vehicle_actor = is_vehicle_actor
 E.class_chain_has = class_chain_has
@@ -1002,25 +1024,19 @@ function E.pose_of(self, s)
     end
     local now = self:clock()
     -- Hard floor between inner camera switches: the operator wants at most one
-    -- visual cut every 5 s, and this switcher is the one that was cutting every
-    -- 1.2-2.8 s (it also fires on the along/dist early-release below).
+    -- visual cut every 5 s.
     local min_hold_s = s.min_hold_s or 5.0
+    local max_auto_cm = s.max_range_cm or 25000.0
+    -- Hysteresis. Coming back from the chase fallback needs the car 15% closer
+    -- than the exit threshold; otherwise a target cruising along the 250 m line
+    -- flips trackside <-> chase_close every few metres (measured on quarryv4:
+    -- 24 m, 42 m and 107 m apart on the same lap).
+    local enter_cm = self.auto_fallback and (max_auto_cm * 0.85) or max_auto_cm
     local held = now - (self.auto_cam_since or now)
-    local current = nil
-    if self.auto_cam_id and held >= 0.0 and held < min_hold_s then
-      for _, c in ipairs(cands) do
-        if c.id == self.auto_cam_id then current = c break end
-      end
-      -- No early release inside the hold window. A car that has already passed
-      -- this lens used to drop the camera immediately (along < -35 m), which is
-      -- what produced 1.2-2.8 s cuts; the floor wins and the shot is held to
-      -- min_hold_s instead.
-      if current then
-        local chosen = {}
-        for k, v in pairs(current) do chosen[k] = v end
-        return self:pose_of(chosen)
-      end
-    end
+    local in_hold = held >= 0.0 and held < min_hold_s
+
+    -- Score BEFORE the hold decision: a hold must never pin a lens the car has
+    -- driven 400 m away from.
     local best, best_score, best_dist = nil, math.huge, math.huge
     for _, c in ipairs(cands) do
       local dx, dy = c.location[1] - tx, c.location[2] - ty
@@ -1048,23 +1064,43 @@ function E.pose_of(self, s)
       if c.id == self.auto_cam_id then score = score - 800.0 end
       if score < best_score then best, best_score, best_dist = c, score, raw_dist end
     end
-    -- If the target car is nowhere near any trackside camera (e.g. >250 m off
-    -- track or on a different part of the island), fall back to a follow shot
-    -- instead of parking at an empty corner staring across hills.
-    local max_auto_cm = s.max_range_cm or 25000.0
-    -- Hysteresis. Coming back from the chase fallback needs the car 15% closer
-    -- than the exit threshold; otherwise a target cruising along the 250 m line
-    -- flips trackside <-> chase_close every few metres (measured on quarryv4:
-    -- 24 m, 42 m and 107 m apart on the same lap).
-    local enter_cm = self.auto_fallback and (max_auto_cm * 0.85) or max_auto_cm
-    if not best or (st and best_dist > enter_cm) then
+
+    local function fallback_pose()
+      local fb = {}
+      for k, v in pairs(s) do fb[k] = v end
+      fb.kind = "follow"
+      fb.preset = fb.preset or "chase_close"
+      return fb
+    end
+
+    -- No trackside lens within reach: chase the car instead of parking at an
+    -- empty corner. This is a cut, so it is stamped and held for the floor too.
+    if (not best) or (st ~= nil and best_dist > enter_cm) then
+      if not self.auto_fallback then self.auto_cam_since = now end
       self.auto_cam_id = nil
       self.auto_fallback = true
-      local fallback = {}
-      for k, v in pairs(s) do fallback[k] = v end
-      fallback.kind = "follow"
-      fallback.preset = fallback.preset or "chase_close"
-      return self:pose_of(fallback)
+      return self:pose_of(fallback_pose())
+    end
+
+    -- Still inside the floor after cutting to the fallback: stay there.
+    if in_hold and self.auto_fallback and st then
+      return self:pose_of(fallback_pose())
+    end
+
+    if in_hold and self.auto_cam_id then
+      local current = nil
+      for _, c in ipairs(cands) do
+        if c.id == self.auto_cam_id then current = c break end
+      end
+      -- No early release inside the window. A car that has already passed this
+      -- lens used to drop the camera immediately (along < -35 m), which is what
+      -- produced 1.2-2.8 s cuts; the floor wins unless the lens is out of range,
+      -- which the fallback branch above has already handled.
+      if current then
+        local chosen = {}
+        for k, v in pairs(current) do chosen[k] = v end
+        return self:pose_of(chosen)
+      end
     end
     self.auto_fallback = false
     if best.id ~= self.auto_cam_id then
@@ -1358,6 +1394,26 @@ local LIST_TARGETS_TTL = 2.5
 local function list_targets_clock()
   if type(os) == "table" and type(os.clock) == "function" then return os.clock() end
   return 0.0
+end
+
+--- Is this name a connected player right now, whatever they are doing?
+--- Deliberately ignores the contestant filters (on foot, passenger, no streamed
+--- pawn): the operator is allowed to point the camera at anyone in the server,
+--- and this is what /api/target validates against. Returns nil when the roster
+--- cannot be read at all, so callers fail open.
+function E.player_connected(self, name)
+  if type(name) ~= "string" or name == "" then return false end
+  local gs = o1_game_state()
+  if not gs then return nil end
+  local pss = {}
+  if not collect_player_array(gs, pss) or #pss == 0 then return nil end
+  for _, ps in ipairs(pss) do
+    if is_live(ps) then
+      local ok, n = pcall(function() return self:ps_name(ps) end)
+      if ok and n == name then return true end
+    end
+  end
+  return false
 end
 
 function E.list_targets(self, allow_slow_scan)

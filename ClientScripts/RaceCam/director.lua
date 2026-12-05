@@ -142,13 +142,17 @@ function D:reset()
   self.target = nil
   self.target_since = nil
   self.pending_shot = nil
+  self.foreign_target, self.foreign_target_since = nil, nil
   -- Keep the shot and its timestamp. The picture on screen does not change when
   -- the operator re-enters a mode, so the 5 s visual-cut floor must not restart:
   -- clearing shot_since made the next step() see "no shot" and cut immediately.
   -- (set_director_mode() also early-returns for an unchanged mode.)
   self.shot_override_until = 0.0
   self.target_override_until = 0.0
-  self.last_state = nil
+  -- Keep last_state. Clearing it made the first step() after ANY mode change
+  -- see phase_changed = true, which forces a cut -- so Auto Full off -> on cut
+  -- the picture immediately instead of being a no-op.
+  self.foreign_id, self.foreign_since = nil, nil
   self.prev_ranks = {}
   self.prev_speed = {}
   self.prev_gaps = {}
@@ -186,8 +190,17 @@ end
 function D:_sync_current(snap, now)
   local ct = snap.current_target
   if type(ct) == "string" and ct ~= self.target then
-    self.target = ct
-    self.target_since = now
+    -- Same debounce as current_shot: if a set_target RPC failed, the snapshot
+    -- keeps reporting the old driver and this would reset target_since every
+    -- tick, so min_target_hold_s never elapses and the director never retries.
+    if self.foreign_target ~= ct then
+      self.foreign_target, self.foreign_target_since = ct, now
+    elseif (now - (self.foreign_target_since or now)) >= FOREIGN_ADOPT_S then
+      self.target, self.target_since = ct, now
+      self.foreign_target, self.foreign_target_since = nil, nil
+    end
+  else
+    self.foreign_target, self.foreign_target_since = nil, nil
   end
   -- Adopt an external cut (operator click, trigger, tween end) only after the
   -- engine has reported the SAME foreign shot for FOREIGN_ADOPT_S. Adopting on
@@ -804,10 +817,21 @@ function D:step(snap)
 
   -- WHO ----------------------------------------------------------------------
   local target_out, target_reason, target_meta = nil, nil, nil
+  -- A target switch changes the picture exactly like a shot change does, so it
+  -- obeys the same floor. Without this an overtake or an incident swapped the
+  -- followed car on the very frame it was scored, and because set_target
+  -- resets the engine's smoothing it also zeroed auto_cam_since -- so the next
+  -- cut could come straight away.
+  local target_floor_ok = (self.shot_since == nil)
+                         or (now - math.max(self.shot_since or 0.0,
+                                            num(snap.auto_cam_since, 0.0) or 0.0)) >= self.min_shot_hold_s
   if mode == "full" and target_rem <= 0.0 then
     local wanted, reason, _, meta = self:_choose_target(snap, now)
     target_reason, target_meta = reason, meta
-    if wanted and wanted ~= snap.current_target then target_out = wanted end
+    if wanted and wanted ~= snap.current_target and target_floor_ok then
+      target_out = wanted
+      self.shot_since = now
+    end
   end
 
   -- WHICH ANGLE --------------------------------------------------------------

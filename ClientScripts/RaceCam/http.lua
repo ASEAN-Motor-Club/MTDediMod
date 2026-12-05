@@ -72,7 +72,19 @@ end
 --- the API is never blocked by this guard.
 local function roster_has(e, name)
   if type(name) ~= "string" or name == "" then return false end
-  if not e or type(e.list_targets) ~= "function" then return true end
+  if not e then return true end
+  -- Contestant filters (on foot, passenger) are for AUTOMATIC cutting. A manual
+  -- click is allowed to follow anyone still connected, otherwise a driver
+  -- walking back from the grid -- or the very player the operator wants a
+  -- close-up of -- is rejected as "not in roster".
+  if type(e.player_connected) == "function" then
+    local okc, conn = pcall(function() return e:player_connected(name) end)
+    if okc then
+      if conn == true then return true end
+      if conn == false then return false end
+    end
+  end
+  if type(e.list_targets) ~= "function" then return true end
   local ok, list = pcall(function() return e:list_targets(false) end)
   if not ok or type(list) ~= "table" then return true end
   for _, entry in ipairs(list) do

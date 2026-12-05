@@ -1012,15 +1012,26 @@ async function setTargetByName(name){
   if(!name)return null;
   const fl=$('follow_leader');
   if(fl&&fl.checked){fl.checked=false;try{await postAutoFlags()}catch(e){}}
+  const prevTarget=lastState?lastState.target_name:null;
   if(lastState){lastState.target_name=name;renderContestants(lastState)}
   try{
     const r=await fetch('/api/target',{method:'POST',
       headers:Object.assign({'content-type':'application/json'},hdr()),
       body:JSON.stringify({name:name})});
     const j=await r.json();
+    if(!r.ok||j===null||j.ok===false||j.error){
+      // The click was refused (player left, wrong name). Put the old target
+      // back instead of leaving the row painted ON AIR for a camera that never
+      // moved -- that used to look like the selection silently reverting.
+      if(lastState){lastState.target_name=prevTarget;renderContestants(lastState)}
+      $('out').textContent='TARGET '+name+' REFUSED: '+JSON.stringify(j)+'\n'+$('out').textContent;
+      return j;
+    }
     $('out').textContent='TARGET '+name+' → '+JSON.stringify(j)+'\n'+$('out').textContent;
     return j;
-  }catch(e){$('out').textContent='TARGET ERR '+e+'\n'+$('out').textContent;return null}
+  }catch(e){
+    if(lastState){lastState.target_name=prevTarget;renderContestants(lastState)}
+    $('out').textContent='TARGET ERR '+e+'\n'+$('out').textContent;return null}
 }
 function lockTyped(){const n=$('tgt_name').value.trim();return n?setTargetByName(n):null}
 document.addEventListener('keydown',e=>{

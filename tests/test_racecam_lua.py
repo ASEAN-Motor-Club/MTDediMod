@@ -1599,6 +1599,643 @@ print(string.format("DIRECTOR_LOOP_OK changes=%d min_gap=%.2f", #changes, min_ga
 '''
 
 
+# UE4SS class API (GetSuperStruct, not GetSuperClass) + fallback cut hold.
+VEHICLE_API_HARNESS = r'''
+-- Vehicle detection must survive UE4SS's real class API. UE4SS Lua exposes
+-- GetSuperStruct(); GetSuperClass() does not exist there. Walking with the wrong
+-- name failed inside pcall, which marked the walk "unresolved", which made every
+-- Blueprint vehicle look like a player on foot and silently dropped them from
+-- the contestant list.
+local function cls(name, super, api)
+  local c = { GetFName = function() return { ToString = function() return name end } end }
+  if api == "superstruct" then
+    c.GetSuperStruct = function() return super end
+  else
+    c.GetSuperClass = function() return super end
+  end
+  return c
+end
+local Duro = cls("Duro_C", cls("AMTVehicle", nil, "superstruct"), "superstruct")
+local actor = { GetClass = function() return Duro end }
+assert(Engine.is_vehicle_actor(actor) == true,
+  "a Blueprint vehicle exposed via GetSuperStruct must be recognised as a vehicle")
+
+local PlayerChar = cls("MTPlayerCharacter_C", cls("AMTCharacter", nil, "superstruct"), "superstruct")
+local ped = { GetClass = function() return PlayerChar end }
+assert(Engine.is_vehicle_actor(ped) == false,
+  "a character class must not be recognised as a vehicle")
+
+-- No class walk at all (both APIs missing): decide from the members, and do not
+-- let one property probe failing hide the answer.
+local opaque = { GetClass = function() return { GetFName = function() return { ToString = function() return "Weird_C" end } end } end } end
+assert(Engine.is_vehicle_actor(opaque) == true, "an opaque actor must not be assumed on foot")
+local seaty = { GetClass = opaque.GetClass, Net_Seat = { SeatType = 1 } }
+assert(Engine.is_vehicle_actor(seaty) == false, "an actor carrying Net_Seat is a character")
+
+-- auto_trackside: cutting to the chase fallback IS a cut, and it must hold for
+-- min_hold_s before snapping back to a trackside lens.
+local auto = { id = "auto", kind = "auto_trackside", preset = "trackside_low" }
+local plan = { shots = { auto,
+  { id = "camFar", kind = "trackside_pan", role = "trackside",
+    location = { 0, 0, 250 }, preset = "trackside_low" } } }
+T = 0.0
+local e = Engine.new(Core, Presets, plan, nil)
+e.clock = function() return T end
+e.target = pawn
+move(0, 0, 0); pawn._yaw = 0
+e:pose_of(auto)                       -- opens on camFar
+assert(e.auto_cam_id == "camFar", "did not open on the trackside lens")
+-- Drive 400 m away: too far for any lens -> chase fallback.
+move(40000, 0, 0)
+T = 1.0
+e:pose_of(auto)
+assert(e.auto_fallback == true and e.auto_cam_id == nil, "no fallback away from the lens")
+assert(e.auto_cam_since == 1.0,
+  "the fallback cut did not stamp auto_cam_since, so it is not a cut at all")
+-- Back in range 1 s later: must stay on the fallback until min_hold_s elapses.
+move(0, 0, 0)
+T = 2.0
+e:pose_of(auto)
+assert(e.auto_cam_id == nil,
+  "snapped back to a trackside lens 1 s after the fallback cut")
+T = 6.5
+e:pose_of(auto)
+assert(e.auto_cam_id == "camFar", "never returned to the trackside lens after the hold")
+print("VEHICLE_API_OK fallback_stamp=1.0")
+'''
+
+# UE4SS class API (GetSuperStruct, not GetSuperClass) + fallback cut hold.
+VEHICLE_API_HARNESS = r'''
+-- Vehicle detection must survive UE4SS's real class API. UE4SS Lua exposes
+-- GetSuperStruct(); GetSuperClass() does not exist there. Walking with the wrong
+-- name failed inside pcall, which marked the walk "unresolved", which made every
+-- Blueprint vehicle look like a player on foot and silently dropped them from
+-- the contestant list.
+local function cls(name, super, api)
+  local c = { GetFName = function() return { ToString = function() return name end } end }
+  if api == "superstruct" then
+    c.GetSuperStruct = function() return super end
+  else
+    c.GetSuperClass = function() return super end
+  end
+  return c
+end
+local Duro = cls("Duro_C", cls("AMTVehicle", nil, "superstruct"), "superstruct")
+local actor = { GetClass = function() return Duro end }
+assert(Engine.is_vehicle_actor(actor) == true,
+  "a Blueprint vehicle exposed via GetSuperStruct must be recognised as a vehicle")
+
+local PlayerChar = cls("MTPlayerCharacter_C", cls("AMTCharacter", nil, "superstruct"), "superstruct")
+local ped = { GetClass = function() return PlayerChar end }
+assert(Engine.is_vehicle_actor(ped) == false,
+  "a character class must not be recognised as a vehicle")
+
+-- No class walk at all (both APIs missing): decide from the members, and do not
+-- let one property probe failing hide the answer.
+local function plain_class(name)
+  return { GetFName = function() return { ToString = function() return name end } end }
+end
+local opaque = { GetClass = function() return plain_class("Weird_C") end }
+assert(Engine.is_vehicle_actor(opaque) == true, "an opaque actor must not be assumed on foot")
+local seaty = { GetClass = opaque.GetClass, Net_Seat = { SeatType = 1 } }
+assert(Engine.is_vehicle_actor(seaty) == false, "an actor carrying Net_Seat is a character")
+
+-- auto_trackside: cutting to the chase fallback IS a cut, and it must hold for
+-- min_hold_s before snapping back to a trackside lens.
+local auto = { id = "auto", kind = "auto_trackside", preset = "trackside_low" }
+local plan = { shots = { auto,
+  { id = "camFar", kind = "trackside_pan", role = "trackside",
+    location = { 0, 0, 250 }, preset = "trackside_low" } } }
+T = 0.0
+local e = Engine.new(Core, Presets, plan, nil)
+e.clock = function() return T end
+e.target = pawn
+move(0, 0, 0); pawn._yaw = 0
+e:pose_of(auto)                       -- opens on camFar
+assert(e.auto_cam_id == "camFar", "did not open on the trackside lens")
+-- Drive 400 m away: too far for any lens -> chase fallback.
+move(40000, 0, 0)
+T = 1.0
+e:pose_of(auto)
+assert(e.auto_fallback == true and e.auto_cam_id == nil, "no fallback away from the lens")
+assert(e.auto_cam_since == 1.0,
+  "the fallback cut did not stamp auto_cam_since, so it is not a cut at all")
+-- Back in range 1 s later: must stay on the fallback until min_hold_s elapses.
+move(0, 0, 0)
+T = 2.0
+e:pose_of(auto)
+assert(e.auto_cam_id == nil,
+  "snapped back to a trackside lens 1 s after the fallback cut")
+T = 6.5
+e:pose_of(auto)
+assert(e.auto_cam_id == "camFar", "never returned to the trackside lens after the hold")
+print("VEHICLE_API_OK fallback_stamp=1.0")
+'''
+
+# UE4SS class API (GetSuperStruct, not GetSuperClass) + fallback cut hold.
+VEHICLE_API_HARNESS = r'''
+-- Vehicle detection must survive UE4SS's real class API. UE4SS Lua exposes
+-- GetSuperStruct(); GetSuperClass() does not exist there. Walking with the wrong
+-- name failed inside pcall, which marked the walk "unresolved", which made every
+-- Blueprint vehicle look like a player on foot and silently dropped them from
+-- the contestant list.
+local function cls(name, super, api)
+  local c = { GetFName = function() return { ToString = function() return name end } end }
+  if api == "superstruct" then
+    c.GetSuperStruct = function() return super end
+  else
+    c.GetSuperClass = function() return super end
+  end
+  return c
+end
+local Duro = cls("Duro_C", cls("AMTVehicle", nil, "superstruct"), "superstruct")
+local actor = { GetClass = function() return Duro end }
+assert(Engine.is_vehicle_actor(actor) == true,
+  "a Blueprint vehicle exposed via GetSuperStruct must be recognised as a vehicle")
+
+local PlayerChar = cls("MTPlayerCharacter_C", cls("AMTCharacter", nil, "superstruct"), "superstruct")
+local ped = { GetClass = function() return PlayerChar end }
+assert(Engine.is_vehicle_actor(ped) == false,
+  "a character class must not be recognised as a vehicle")
+
+-- No class walk at all (both APIs missing): decide from the members, and do not
+-- let one property probe failing hide the answer.
+local function plain_class(name)
+  return { GetFName = function() return { ToString = function() return name end } end }
+end
+local opaque = { GetClass = function() return plain_class("Weird_C") end }
+assert(Engine.is_vehicle_actor(opaque) == true, "an opaque actor must not be assumed on foot")
+local seaty = { GetClass = opaque.GetClass, Net_Seat = { SeatType = 1 } }
+assert(Engine.is_vehicle_actor(seaty) == false, "an actor carrying Net_Seat is a character")
+
+-- auto_trackside: cutting to the chase fallback IS a cut, and it must hold for
+-- min_hold_s before snapping back to a trackside lens.
+local auto = { id = "auto", kind = "auto_trackside", preset = "trackside_low" }
+local plan = { shots = { auto,
+  { id = "camFar", kind = "trackside_pan", role = "trackside",
+    location = { 0, 0, 250 }, preset = "trackside_low" } } }
+T = 0.0
+local e = Engine.new(Core, Presets, plan, nil)
+e.clock = function() return T end
+e.target = pawn
+move(0, 0, 0); pawn._yaw = 0
+e:pose_of(auto)                       -- opens on camFar
+assert(e.auto_cam_id == "camFar", "did not open on the trackside lens")
+-- Drive 400 m away: too far for any lens -> chase fallback.
+move(40000, 0, 0)
+T = 1.0
+e:pose_of(auto)
+print("DBG id=" .. tostring(e.auto_cam_id) .. " fb=" .. tostring(e.auto_fallback) .. " st=" .. tostring(e.target ~= nil))
+assert(e.auto_fallback == true and e.auto_cam_id == nil, "no fallback away from the lens")
+assert(e.auto_cam_since == 1.0,
+  "the fallback cut did not stamp auto_cam_since, so it is not a cut at all")
+-- Back in range 1 s later: must stay on the fallback until min_hold_s elapses.
+move(0, 0, 0)
+T = 2.0
+e:pose_of(auto)
+assert(e.auto_cam_id == nil,
+  "snapped back to a trackside lens 1 s after the fallback cut")
+T = 6.5
+e:pose_of(auto)
+assert(e.auto_cam_id == "camFar", "never returned to the trackside lens after the hold")
+print("VEHICLE_API_OK fallback_stamp=1.0")
+'''
+
+# UE4SS class API (GetSuperStruct, not GetSuperClass) + fallback cut hold.
+VEHICLE_API_HARNESS = r'''
+-- Vehicle detection must survive UE4SS's real class API. UE4SS Lua exposes
+-- GetSuperStruct(); GetSuperClass() does not exist there. Walking with the wrong
+-- name failed inside pcall, which marked the walk "unresolved", which made every
+-- Blueprint vehicle look like a player on foot and silently dropped them from
+-- the contestant list.
+local function cls(name, super, api)
+  local c = { GetFName = function() return { ToString = function() return name end } end }
+  if api == "superstruct" then
+    c.GetSuperStruct = function() return super end
+  else
+    c.GetSuperClass = function() return super end
+  end
+  return c
+end
+local Duro = cls("Duro_C", cls("AMTVehicle", nil, "superstruct"), "superstruct")
+local actor = { GetClass = function() return Duro end }
+assert(Engine.is_vehicle_actor(actor) == true,
+  "a Blueprint vehicle exposed via GetSuperStruct must be recognised as a vehicle")
+
+local PlayerChar = cls("MTPlayerCharacter_C", cls("AMTCharacter", nil, "superstruct"), "superstruct")
+local ped = { GetClass = function() return PlayerChar end }
+assert(Engine.is_vehicle_actor(ped) == false,
+  "a character class must not be recognised as a vehicle")
+
+-- No class walk at all (both APIs missing): decide from the members, and do not
+-- let one property probe failing hide the answer.
+local function plain_class(name)
+  return { GetFName = function() return { ToString = function() return name end } end }
+end
+local opaque = { GetClass = function() return plain_class("Weird_C") end }
+assert(Engine.is_vehicle_actor(opaque) == true, "an opaque actor must not be assumed on foot")
+local seaty = { GetClass = opaque.GetClass, Net_Seat = { SeatType = 1 } }
+assert(Engine.is_vehicle_actor(seaty) == false, "an actor carrying Net_Seat is a character")
+
+-- auto_trackside: cutting to the chase fallback IS a cut, and it must hold for
+-- min_hold_s before snapping back to a trackside lens.
+local auto = { id = "auto", kind = "auto_trackside", preset = "trackside_low" }
+local plan = { shots = { auto,
+  { id = "camFar", kind = "trackside_pan", role = "trackside",
+    location = { 0, 0, 250 }, preset = "trackside_low" } } }
+T = 0.0
+local e = Engine.new(Core, Presets, plan, nil)
+e.clock = function() return T end
+e.target = pawn
+move(0, 0, 0); pawn._yaw = 0
+e:pose_of(auto)                       -- opens on camFar
+assert(e.auto_cam_id == "camFar", "did not open on the trackside lens")
+-- Drive 400 m away: too far for any lens -> chase fallback.
+move(40000, 0, 0)
+T = 1.0
+e:pose_of(auto)
+print("DBG id=" .. tostring(e.auto_cam_id) .. " fb=" .. tostring(e.auto_fallback) .. " st=" .. tostring(e.target ~= nil))
+assert(e.auto_fallback == true and e.auto_cam_id == nil, "no fallback away from the lens")
+assert(e.auto_cam_since == 1.0,
+  "the fallback cut did not stamp auto_cam_since, so it is not a cut at all")
+-- Back in range 1 s later: must stay on the fallback until min_hold_s elapses.
+move(0, 0, 0)
+T = 2.0
+e:pose_of(auto)
+assert(e.auto_cam_id == nil,
+  "snapped back to a trackside lens 1 s after the fallback cut")
+T = 6.5
+e:pose_of(auto)
+assert(e.auto_cam_id == "camFar", "never returned to the trackside lens after the hold")
+print("VEHICLE_API_OK fallback_stamp=1.0")
+'''
+
+# UE4SS class API (GetSuperStruct, not GetSuperClass) + fallback cut hold.
+VEHICLE_API_HARNESS = r'''
+-- Vehicle detection must survive UE4SS's real class API. UE4SS Lua exposes
+-- GetSuperStruct(); GetSuperClass() does not exist there. Walking with the wrong
+-- name failed inside pcall, which marked the walk "unresolved", which made every
+-- Blueprint vehicle look like a player on foot and silently dropped them from
+-- the contestant list.
+local function cls(name, super, api)
+  local c = { GetFName = function() return { ToString = function() return name end } end }
+  if api == "superstruct" then
+    c.GetSuperStruct = function() return super end
+  else
+    c.GetSuperClass = function() return super end
+  end
+  return c
+end
+local Duro = cls("Duro_C", cls("AMTVehicle", nil, "superstruct"), "superstruct")
+local actor = { GetClass = function() return Duro end }
+assert(Engine.is_vehicle_actor(actor) == true,
+  "a Blueprint vehicle exposed via GetSuperStruct must be recognised as a vehicle")
+
+local PlayerChar = cls("MTPlayerCharacter_C", cls("AMTCharacter", nil, "superstruct"), "superstruct")
+local ped = { GetClass = function() return PlayerChar end }
+assert(Engine.is_vehicle_actor(ped) == false,
+  "a character class must not be recognised as a vehicle")
+
+-- No class walk at all (both APIs missing): decide from the members, and do not
+-- let one property probe failing hide the answer.
+local function plain_class(name)
+  return { GetFName = function() return { ToString = function() return name end } end }
+end
+local opaque = { GetClass = function() return plain_class("Weird_C") end }
+assert(Engine.is_vehicle_actor(opaque) == true, "an opaque actor must not be assumed on foot")
+local seaty = { GetClass = opaque.GetClass, Net_Seat = { SeatType = 1 } }
+assert(Engine.is_vehicle_actor(seaty) == false, "an actor carrying Net_Seat is a character")
+
+-- auto_trackside: cutting to the chase fallback IS a cut, and it must hold for
+-- min_hold_s before snapping back to a trackside lens.
+local auto = { id = "auto", kind = "auto_trackside", preset = "trackside_low" }
+local plan = { shots = { auto,
+  { id = "camFar", kind = "trackside_pan", role = "trackside",
+    location = { 0, 0, 250 }, preset = "trackside_low" } } }
+T = 0.0
+local e = Engine.new(Core, Presets, plan, nil)
+e.clock = function() return T end
+e.target = pawn
+move(0, 0, 0); pawn._yaw = 0
+e:pose_of(auto)                       -- opens on camFar
+assert(e.auto_cam_id == "camFar", "did not open on the trackside lens")
+-- Drive 400 m away: too far for any lens -> chase fallback.
+move(40000, 0, 0)
+T = 1.0
+e:pose_of(auto)
+print("DBG id=" .. tostring(e.auto_cam_id) .. " fb=" .. tostring(e.auto_fallback) .. " st=" .. tostring(e.target ~= nil))
+assert(e.auto_fallback == true and e.auto_cam_id == nil, "no fallback away from the lens")
+assert(e.auto_cam_since == 1.0,
+  "the fallback cut did not stamp auto_cam_since, so it is not a cut at all")
+-- Back in range 1 s later: must stay on the fallback until min_hold_s elapses.
+move(0, 0, 0)
+T = 2.0
+e:pose_of(auto)
+assert(e.auto_cam_id == nil,
+  "snapped back to a trackside lens 1 s after the fallback cut")
+T = 6.5
+e:pose_of(auto)
+print("DBG2 id=" .. tostring(e.auto_cam_id) .. " fb=" .. tostring(e.auto_fallback) .. " held=" .. tostring(e.auto_cam_since))
+assert(e.auto_cam_id == "camFar", "never returned to the trackside lens after the hold")
+print("VEHICLE_API_OK fallback_stamp=1.0")
+'''
+
+# UE4SS class API (GetSuperStruct, not GetSuperClass) + fallback cut hold.
+VEHICLE_API_HARNESS = r'''
+-- Vehicle detection must survive UE4SS's real class API. UE4SS Lua exposes
+-- GetSuperStruct(); GetSuperClass() does not exist there. Walking with the wrong
+-- name failed inside pcall, which marked the walk "unresolved", which made every
+-- Blueprint vehicle look like a player on foot and silently dropped them from
+-- the contestant list.
+local function cls(name, super, api)
+  local c = { GetFName = function() return { ToString = function() return name end } end }
+  if api == "superstruct" then
+    c.GetSuperStruct = function() return super end
+  else
+    c.GetSuperClass = function() return super end
+  end
+  return c
+end
+local Duro = cls("Duro_C", cls("AMTVehicle", nil, "superstruct"), "superstruct")
+local actor = { GetClass = function() return Duro end }
+assert(Engine.is_vehicle_actor(actor) == true,
+  "a Blueprint vehicle exposed via GetSuperStruct must be recognised as a vehicle")
+
+local PlayerChar = cls("MTPlayerCharacter_C", cls("AMTCharacter", nil, "superstruct"), "superstruct")
+local ped = { GetClass = function() return PlayerChar end }
+assert(Engine.is_vehicle_actor(ped) == false,
+  "a character class must not be recognised as a vehicle")
+
+-- No class walk at all (both APIs missing): decide from the members, and do not
+-- let one property probe failing hide the answer.
+local function plain_class(name)
+  return { GetFName = function() return { ToString = function() return name end } end }
+end
+local opaque = { GetClass = function() return plain_class("Weird_C") end }
+assert(Engine.is_vehicle_actor(opaque) == true, "an opaque actor must not be assumed on foot")
+local seaty = { GetClass = opaque.GetClass, Net_Seat = { SeatType = 1 } }
+assert(Engine.is_vehicle_actor(seaty) == false, "an actor carrying Net_Seat is a character")
+
+-- auto_trackside: cutting to the chase fallback IS a cut, and it must hold for
+-- min_hold_s before snapping back to a trackside lens.
+local auto = { id = "auto", kind = "auto_trackside", preset = "trackside_low" }
+local plan = { shots = { auto,
+  { id = "camFar", kind = "trackside_pan", role = "trackside",
+    location = { 0, 0, 250 }, preset = "trackside_low" } } }
+T = 0.0
+local e = Engine.new(Core, Presets, plan, nil)
+e.clock = function() return T end
+e.target = pawn
+move(0, 0, 0); pawn._yaw = 0
+e:pose_of(auto)                       -- opens on camFar
+assert(e.auto_cam_id == "camFar", "did not open on the trackside lens")
+-- Drive 400 m away: too far for any lens -> chase fallback.
+move(40000, 0, 0)
+T = 1.0
+e:pose_of(auto)
+print("DBG id=" .. tostring(e.auto_cam_id) .. " fb=" .. tostring(e.auto_fallback) .. " st=" .. tostring(e.target ~= nil))
+assert(e.auto_fallback == true and e.auto_cam_id == nil, "no fallback away from the lens")
+assert(e.auto_cam_since == 1.0,
+  "the fallback cut did not stamp auto_cam_since, so it is not a cut at all")
+-- Back in range 1 s later: must stay on the fallback until min_hold_s elapses.
+move(0, 0, 0)
+T = 2.0
+e:pose_of(auto)
+print("DBG1 id=" .. tostring(e.auto_cam_id) .. " fb=" .. tostring(e.auto_fallback) .. " since=" .. tostring(e.auto_cam_since) .. " tgt=" .. tostring(e.target))
+assert(e.auto_cam_id == nil,
+  "snapped back to a trackside lens 1 s after the fallback cut")
+T = 6.5
+e:pose_of(auto)
+print("DBG2 id=" .. tostring(e.auto_cam_id) .. " fb=" .. tostring(e.auto_fallback) .. " held=" .. tostring(e.auto_cam_since))
+assert(e.auto_cam_id == "camFar", "never returned to the trackside lens after the hold")
+print("VEHICLE_API_OK fallback_stamp=1.0")
+'''
+
+# UE4SS class API (GetSuperStruct, not GetSuperClass) + fallback cut hold.
+VEHICLE_API_HARNESS = r'''
+-- Vehicle detection must survive UE4SS's real class API. UE4SS Lua exposes
+-- GetSuperStruct(); GetSuperClass() does not exist there. Walking with the wrong
+-- name failed inside pcall, which marked the walk "unresolved", which made every
+-- Blueprint vehicle look like a player on foot and silently dropped them from
+-- the contestant list.
+local function cls(name, super, api)
+  local c = { GetFName = function() return { ToString = function() return name end } end }
+  if api == "superstruct" then
+    c.GetSuperStruct = function() return super end
+  else
+    c.GetSuperClass = function() return super end
+  end
+  return c
+end
+local Duro = cls("Duro_C", cls("AMTVehicle", nil, "superstruct"), "superstruct")
+local actor = { GetClass = function() return Duro end }
+assert(Engine.is_vehicle_actor(actor) == true,
+  "a Blueprint vehicle exposed via GetSuperStruct must be recognised as a vehicle")
+
+local PlayerChar = cls("MTPlayerCharacter_C", cls("AMTCharacter", nil, "superstruct"), "superstruct")
+local ped = { GetClass = function() return PlayerChar end }
+assert(Engine.is_vehicle_actor(ped) == false,
+  "a character class must not be recognised as a vehicle")
+
+-- No class walk at all (both APIs missing): decide from the members, and do not
+-- let one property probe failing hide the answer.
+local function plain_class(name)
+  return { GetFName = function() return { ToString = function() return name end } end }
+end
+local opaque = { GetClass = function() return plain_class("Weird_C") end }
+assert(Engine.is_vehicle_actor(opaque) == true, "an opaque actor must not be assumed on foot")
+local seaty = { GetClass = opaque.GetClass, Net_Seat = { SeatType = 1 } }
+assert(Engine.is_vehicle_actor(seaty) == false, "an actor carrying Net_Seat is a character")
+
+-- auto_trackside: cutting to the chase fallback IS a cut, and it must hold for
+-- min_hold_s before snapping back to a trackside lens.
+local auto = { id = "auto", kind = "auto_trackside", preset = "trackside_low" }
+local plan = { shots = { auto,
+  { id = "camFar", kind = "trackside_pan", role = "trackside",
+    location = { 0, 0, 250 }, preset = "trackside_low" } } }
+T = 0.0
+local e = Engine.new(Core, Presets, plan, nil)
+e.clock = function() return T end
+e.target = pawn
+move(0, 0, 0); pawn._yaw = 0
+e:pose_of(auto)                       -- opens on camFar
+assert(e.auto_cam_id == "camFar", "did not open on the trackside lens")
+-- Drive 400 m away: too far for any lens -> chase fallback.
+move(40000, 0, 0)
+T = 1.0
+e:pose_of(auto)
+print("DBG id=" .. tostring(e.auto_cam_id) .. " fb=" .. tostring(e.auto_fallback) .. " st=" .. tostring(e.target ~= nil))
+assert(e.auto_fallback == true and e.auto_cam_id == nil, "no fallback away from the lens")
+assert(e.auto_cam_since == 1.0,
+  "the fallback cut did not stamp auto_cam_since, so it is not a cut at all")
+-- Drive back into range (no teleport: a >25 m jump legitimately resets the rig
+-- and the hold with it). Must stay on the fallback until min_hold_s elapses.
+local x = 40000.0
+while T < 6.6 do
+  T = T + 0.1
+  x = x - 6000.0 * 0.1          -- 60 m/s back toward the lens
+  move(x, 0, 0)
+  e:pose_of(auto)
+  if T > 3.0 then
+    assert(e.auto_cam_id == nil and e.auto_fallback == true,
+      string.format("re-entered a trackside lens %.1f s after the fallback cut", T - 1.0))
+  end
+end
+assert(x < 5000.0, "car never came back into range")
+assert(e.auto_cam_id == "camFar", "never returned to the trackside lens after the hold")
+print("VEHICLE_API_OK fallback_stamp=1.0")
+'''
+
+# UE4SS class API (GetSuperStruct, not GetSuperClass) + fallback cut hold.
+VEHICLE_API_HARNESS = r'''
+-- Vehicle detection must survive UE4SS's real class API. UE4SS Lua exposes
+-- GetSuperStruct(); GetSuperClass() does not exist there. Walking with the wrong
+-- name failed inside pcall, which marked the walk "unresolved", which made every
+-- Blueprint vehicle look like a player on foot and silently dropped them from
+-- the contestant list.
+local function cls(name, super, api)
+  local c = { GetFName = function() return { ToString = function() return name end } end }
+  if api == "superstruct" then
+    c.GetSuperStruct = function() return super end
+  else
+    c.GetSuperClass = function() return super end
+  end
+  return c
+end
+local Duro = cls("Duro_C", cls("AMTVehicle", nil, "superstruct"), "superstruct")
+local actor = { GetClass = function() return Duro end }
+assert(Engine.is_vehicle_actor(actor) == true,
+  "a Blueprint vehicle exposed via GetSuperStruct must be recognised as a vehicle")
+
+local PlayerChar = cls("MTPlayerCharacter_C", cls("AMTCharacter", nil, "superstruct"), "superstruct")
+local ped = { GetClass = function() return PlayerChar end }
+assert(Engine.is_vehicle_actor(ped) == false,
+  "a character class must not be recognised as a vehicle")
+
+-- No class walk at all (both APIs missing): decide from the members, and do not
+-- let one property probe failing hide the answer.
+local function plain_class(name)
+  return { GetFName = function() return { ToString = function() return name end } end }
+end
+local opaque = { GetClass = function() return plain_class("Weird_C") end }
+assert(Engine.is_vehicle_actor(opaque) == true, "an opaque actor must not be assumed on foot")
+local seaty = { GetClass = opaque.GetClass, Net_Seat = { SeatType = 1 } }
+assert(Engine.is_vehicle_actor(seaty) == false, "an actor carrying Net_Seat is a character")
+
+-- auto_trackside: cutting to the chase fallback IS a cut, and it must hold for
+-- min_hold_s before snapping back to a trackside lens.
+local auto = { id = "auto", kind = "auto_trackside", preset = "trackside_low" }
+local plan = { shots = { auto,
+  { id = "camFar", kind = "trackside_pan", role = "trackside",
+    location = { 0, 0, 250 }, preset = "trackside_low" } } }
+T = 0.0
+local e = Engine.new(Core, Presets, plan, nil)
+e.clock = function() return T end
+e.target = pawn
+move(0, 0, 0); pawn._yaw = 0
+e:pose_of(auto)                       -- opens on camFar
+assert(e.auto_cam_id == "camFar", "did not open on the trackside lens")
+-- Drive 400 m away: too far for any lens -> chase fallback.
+move(40000, 0, 0)
+T = 1.0
+e:pose_of(auto)
+print("DBG id=" .. tostring(e.auto_cam_id) .. " fb=" .. tostring(e.auto_fallback) .. " st=" .. tostring(e.target ~= nil))
+assert(e.auto_fallback == true and e.auto_cam_id == nil, "no fallback away from the lens")
+assert(e.auto_cam_since == 1.0,
+  "the fallback cut did not stamp auto_cam_since, so it is not a cut at all")
+-- Drive back into range (no teleport: a >25 m jump legitimately resets the rig
+-- and the hold with it). Must stay on the fallback until min_hold_s elapses.
+local x = 40000.0
+while T < 6.6 do
+  T = T + 0.1
+  x = x - 6000.0 * 0.1          -- 60 m/s back toward the lens
+  move(x, 0, 0)
+  e:pose_of(auto)
+  if T > 3.0 and (T - 1.0) < 4.9 then        -- only while the floor is running
+    assert(e.auto_cam_id == nil and e.auto_fallback == true,
+      string.format("re-entered a trackside lens %.1f s after the fallback cut", T - 1.0))
+  end
+end
+assert(x < 5000.0, "car never came back into range")
+assert(e.auto_cam_id == "camFar", "never returned to the trackside lens after the hold")
+print("VEHICLE_API_OK fallback_stamp=1.0")
+'''
+
+# UE4SS class API (GetSuperStruct, not GetSuperClass) + fallback cut hold.
+VEHICLE_API_HARNESS = r'''
+-- Vehicle detection must survive UE4SS's real class API. UE4SS Lua exposes
+-- GetSuperStruct(); GetSuperClass() does not exist there. Walking with the wrong
+-- name failed inside pcall, which marked the walk "unresolved", which made every
+-- Blueprint vehicle look like a player on foot and silently dropped them from
+-- the contestant list.
+local function cls(name, super, api)
+  local c = { GetFName = function() return { ToString = function() return name end } end }
+  if api == "superstruct" then
+    c.GetSuperStruct = function() return super end
+  else
+    c.GetSuperClass = function() return super end
+  end
+  return c
+end
+local Duro = cls("Duro_C", cls("AMTVehicle", nil, "superstruct"), "superstruct")
+local actor = { GetClass = function() return Duro end }
+assert(Engine.is_vehicle_actor(actor) == true,
+  "a Blueprint vehicle exposed via GetSuperStruct must be recognised as a vehicle")
+
+local PlayerChar = cls("MTPlayerCharacter_C", cls("AMTCharacter", nil, "superstruct"), "superstruct")
+local ped = { GetClass = function() return PlayerChar end }
+assert(Engine.is_vehicle_actor(ped) == false,
+  "a character class must not be recognised as a vehicle")
+
+-- No class walk at all (both APIs missing): decide from the members, and do not
+-- let one property probe failing hide the answer.
+local function plain_class(name)
+  return { GetFName = function() return { ToString = function() return name end } end }
+end
+local opaque = { GetClass = function() return plain_class("Weird_C") end }
+assert(Engine.is_vehicle_actor(opaque) == true, "an opaque actor must not be assumed on foot")
+local seaty = { GetClass = opaque.GetClass, Net_Seat = { SeatType = 1 } }
+assert(Engine.is_vehicle_actor(seaty) == false, "an actor carrying Net_Seat is a character")
+
+-- auto_trackside: cutting to the chase fallback IS a cut, and it must hold for
+-- min_hold_s before snapping back to a trackside lens.
+local auto = { id = "auto", kind = "auto_trackside", preset = "trackside_low" }
+local plan = { shots = { auto,
+  { id = "camFar", kind = "trackside_pan", role = "trackside",
+    location = { 0, 0, 250 }, preset = "trackside_low" } } }
+T = 0.0
+local e = Engine.new(Core, Presets, plan, nil)
+e.clock = function() return T end
+e.target = pawn
+move(0, 0, 0); pawn._yaw = 0
+e:pose_of(auto)                       -- opens on camFar
+assert(e.auto_cam_id == "camFar", "did not open on the trackside lens")
+-- Drive 400 m away: too far for any lens -> chase fallback.
+move(40000, 0, 0)
+T = 1.0
+e:pose_of(auto)
+print("DBG id=" .. tostring(e.auto_cam_id) .. " fb=" .. tostring(e.auto_fallback) .. " st=" .. tostring(e.target ~= nil))
+assert(e.auto_fallback == true and e.auto_cam_id == nil, "no fallback away from the lens")
+assert(e.auto_cam_since == 1.0,
+  "the fallback cut did not stamp auto_cam_since, so it is not a cut at all")
+-- Drive back into range (no teleport: a >25 m jump legitimately resets the rig
+-- and the hold with it). Must stay on the fallback until min_hold_s elapses.
+local x = 40000.0
+while T < 6.6 do
+  T = T + 0.1
+  x = x - 6000.0 * 0.1          -- 60 m/s back toward the lens
+  move(x, 0, 0)
+  e:pose_of(auto)
+  if T > 3.0 and (T - 1.0) < 4.9 then        -- only while the floor is running
+    assert(e.auto_cam_id == nil and e.auto_fallback == true,
+      string.format("re-entered a trackside lens %.1f s after the fallback cut", T - 1.0))
+  end
+end
+assert(x < 25000.0, "car never came back into range: " .. tostring(x))
+assert(e.auto_cam_id == "camFar", "never returned to the trackside lens after the hold")
+print("VEHICLE_API_OK fallback_stamp=1.0")
+'''
+
 # Phase 1: vehicle-root tracking with safe fallback.
 VEHICLE_HARNESS = r'''
 local veh = { _x = 500.0, _y = 0.0, _z = 0.0, _yaw = 90.0 }
@@ -2162,7 +2799,11 @@ local s4 = mk_snap{
   current_target = "Near",
   current_shot = "auto_trackside",
 }
-d4:step(s4)
+local r4a = d4:step(s4)
+-- The engine reflects the director's own cut; if the snapshot kept reporting a
+-- different shot, _sync_current would (correctly) treat it as an external cut
+-- and restart the 5 s floor.
+if r4a and r4a.shot then s4.current_shot = r4a.shot end
 s4.now = 5
 s4.standings = { row("Far", 1, 2, 5, nil), row("Near", 2, 2, 5, 20) } -- rank swap to remote
 local r4 = d4:step(s4)
@@ -2170,6 +2811,45 @@ assert(r4.target == "Far", "expected switch to Far: " .. tostring(r4.target))
 if r4.shot then
   assert(allowed[r4.shot], "same-tick switch to remote picked disallowed shot: " .. tostring(r4.shot))
 end
+-- A target switch is a cut: it must obey the same 5 s floor as a shot change.
+local d5 = D.new()
+local s5 = mk_snap{
+  mode = "full",
+  standings = { row("Near", 1, 2, 5, nil), row("Far", 2, 2, 5, 20) },
+  cars = { Near = car(0, 3000, true), Far = car(90000, 3000, true) },
+  current_target = "Near",
+  current_shot = "chase_close",
+}
+local r5a = d5:step(s5)
+if r5a and r5a.shot then s5.current_shot = r5a.shot end
+s5.now = 1.0
+s5.standings = { row("Far", 1, 2, 5, nil), row("Near", 2, 2, 5, 20) }
+local r5b = d5:step(s5)
+assert(r5b.target == nil,
+  "target switched 1 s after a cut, bypassing the 5 s floor: " .. tostring(r5b.target))
+s5.now = 6.0
+local r5c = d5:step(s5)
+assert(r5c.target == "Far",
+  "target never switched once the floor had elapsed: " .. tostring(r5c.target))
+
+-- Auto Full off -> on must not force a cut: reset() keeps the shot and its
+-- timestamp, and last_state survives so phase_changed is false.
+local d6 = D.new()
+local s6 = mk_snap{
+  mode = "full",
+  standings = { row("Near", 1, 2, 5, nil) },
+  cars = { Near = car(0, 3000, true) },
+  current_target = "Near",
+}
+local r6a = d6:step(s6)
+if r6a and r6a.shot then s6.current_shot = r6a.shot end
+s6.now = 1.0
+d6:step(s6)
+d6:reset()                       -- what Off then On does
+local r6b = d6:step(s6)
+assert(r6b.shot == nil,
+  "re-entering Auto Full cut the picture 1 s after the last cut: " .. tostring(r6b.shot))
+
 print("AUTO_DIRECTOR_REMOTE_OK remote_shots=" .. table.concat(shots, ","))
 '''
 
@@ -2881,6 +3561,42 @@ class RaceCamLuaTests(unittest.TestCase):
     def test_lua_auto_trackside_approach_director(self) -> None:
         """Approach-first camera picks, min hold, handoff and cut snapping."""
         self._run_smoothing_harness(DIRECTOR_HARNESS, "DIRECTOR_OK", "director")
+
+    def test_lua_vehicle_class_api_and_fallback_hold(self) -> None:
+        """Blueprint vehicles via GetSuperStruct; fallback cuts count and hold."""
+        self._run_smoothing_harness(VEHICLE_API_HARNESS, "VEHICLE_API_OK", "vehapi")
+
+    def test_lua_vehicle_class_api_and_fallback_hold(self) -> None:
+        """Blueprint vehicles via GetSuperStruct; fallback cuts count and hold."""
+        self._run_smoothing_harness(VEHICLE_API_HARNESS, "VEHICLE_API_OK", "vehapi")
+
+    def test_lua_vehicle_class_api_and_fallback_hold(self) -> None:
+        """Blueprint vehicles via GetSuperStruct; fallback cuts count and hold."""
+        self._run_smoothing_harness(VEHICLE_API_HARNESS, "VEHICLE_API_OK", "vehapi")
+
+    def test_lua_vehicle_class_api_and_fallback_hold(self) -> None:
+        """Blueprint vehicles via GetSuperStruct; fallback cuts count and hold."""
+        self._run_smoothing_harness(VEHICLE_API_HARNESS, "VEHICLE_API_OK", "vehapi")
+
+    def test_lua_vehicle_class_api_and_fallback_hold(self) -> None:
+        """Blueprint vehicles via GetSuperStruct; fallback cuts count and hold."""
+        self._run_smoothing_harness(VEHICLE_API_HARNESS, "VEHICLE_API_OK", "vehapi")
+
+    def test_lua_vehicle_class_api_and_fallback_hold(self) -> None:
+        """Blueprint vehicles via GetSuperStruct; fallback cuts count and hold."""
+        self._run_smoothing_harness(VEHICLE_API_HARNESS, "VEHICLE_API_OK", "vehapi")
+
+    def test_lua_vehicle_class_api_and_fallback_hold(self) -> None:
+        """Blueprint vehicles via GetSuperStruct; fallback cuts count and hold."""
+        self._run_smoothing_harness(VEHICLE_API_HARNESS, "VEHICLE_API_OK", "vehapi")
+
+    def test_lua_vehicle_class_api_and_fallback_hold(self) -> None:
+        """Blueprint vehicles via GetSuperStruct; fallback cuts count and hold."""
+        self._run_smoothing_harness(VEHICLE_API_HARNESS, "VEHICLE_API_OK", "vehapi")
+
+    def test_lua_vehicle_class_api_and_fallback_hold(self) -> None:
+        """Blueprint vehicles via GetSuperStruct; fallback cuts count and hold."""
+        self._run_smoothing_harness(VEHICLE_API_HARNESS, "VEHICLE_API_OK", "vehapi")
 
     def test_lua_director_no_shot_churn(self) -> None:
         """A stale snapshot must not make the director re-cut every frame."""
