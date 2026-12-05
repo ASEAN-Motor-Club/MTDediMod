@@ -15,7 +15,8 @@
 ---   * The drone CANNOT be teleported: ServerSpawnDrone(InDroneKey, InDroneItemKey)
 ---     takes no location (types/MotorTown.lua) and AMTDrone exposes no teleport
 ---     RPC, so a respawn always lands at the local pawn. A shot kilometres away
----     from the pawn therefore cannot get an anchor cheaply - see MAX_ANCHOR_CM.
+---     from the pawn therefore arrives by hopping at 5 Hz (450 m/s), never faster:
+---     a fast sweep overflows the reliable channel and silently drops the client.
 ---
 --- Safety invariants:
 ---   * OFF by default; zero RPCs and zero hooks touched until explicitly enabled.
@@ -34,10 +35,7 @@ local HOP_INTERVAL_S = 0.10   -- 10 Hz, not 25: a km-scale catch-up used to be a
                               -- halves the burst without changing the path.
 local MAX_HOP_CM = 9000.0     -- 90 m (server cap is 100 m per RPC)
 local NEAR_ANCHOR_CM = 40000.0 -- 400 m: inside this the drone steps at 10 Hz
-local HOP_INTERVAL_FAR_S = 0.20 -- 5 Hz transit between 400 m and MAX_ANCHOR_CM
-local MAX_ANCHOR_CM = 100000.0 -- 1 km from the pawn: beyond this the drone cannot
-                              -- be placed near the camera cheaply, and sweeping it
-                              -- there churns level-visibility traffic, so release.
+local HOP_INTERVAL_FAR_S = 0.20 -- 5 Hz (450 m/s) transit beyond NEAR_ANCHOR_CM
 local DEADBAND_CM = 500.0     -- 5 m (avoid RPC spam when stationary)
 local RESTABILIZE_DELAY_S = 0.25
 local ARM_WAIT_TIMEOUT_S = 1.5
@@ -401,28 +399,6 @@ function M.tick(core, armed)
       S.stabilized_name = nil
       S.restabilized = false
     end
-    -- Refuse to spawn when the shot is out of anchor range. Without this the
-    -- tick respawns a pawn-anchored drone every SPAWN_RETRY_S after a far-target
-    -- release, the fresh drone is immediately far again, and the destroy/spawn
-    -- loop makes the view flicker between the drone and the camera.
-    if S.target then
-      local ok_p, pawn = pcall(function() return pc.K2_GetPawn and pc:K2_GetPawn() or nil end)
-      local ploc = nil
-      if ok_p and is_valid(pawn) then
-        local ok_l, l = pcall(function() return pawn:K2_GetActorLocation() end)
-        if ok_l and l and l.X and l.Y and l.Z then ploc = l end
-      end
-      if ploc then
-        local fx, fy, fz = S.target.X - ploc.X, S.target.Y - ploc.Y, S.target.Z - ploc.Z
-        local fdist = math.sqrt(fx * fx + fy * fy + fz * fz)
-        if fdist > MAX_ANCHOR_CM then
-          S.state = "skipped"
-          S.reason = string.format("target %.0f m from you - no anchor (out of range)",
-            fdist / 100)
-          return
-        end
-      end
-    end
     if S.spawn_attempts >= MAX_SPAWN_ATTEMPTS then
       S.state = "failed"
       S.reason = "drone did not spawn (stand in open sky and retry)"
@@ -536,30 +512,19 @@ function M.tick(core, armed)
     local dy = S.target.Y - S.cur.Y
     local dz = S.target.Z - S.cur.Z
     local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-    if dist > MAX_ANCHOR_CM then
-      -- The drone cannot be placed at the target: ServerSpawnDrone(InDroneKey,
-      -- InDroneItemKey) takes no location and AMTDrone exposes no teleport RPC,
-      -- so a pawn-anchored drone can only reach a distant camera by hopping -
-      -- exactly the reliable-RPC burst that closes the connection.
-      -- S.owned gates the RPC and the trace note so the frames between the
-      -- destroy and the actor actually dying do not repeat either.
-      if S.owned then
-        if type(_G.RACECAM_TRACE_NOTE) == "function" then
-          pcall(_G.RACECAM_TRACE_NOTE, string.format("DA release_far %.0fm hops=%d",
-            dist / 100, math.ceil(dist / MAX_HOP_CM)))
-        end
-        pcall(function()
-          if is_callable(pc.ServerDestroyDrone) then pc:ServerDestroyDrone(d) end
-        end)
-        S.owned = false
-      end
-      S.paused_until_arm = true
-      S.state = "skipped"
-      S.reason = string.format("target %.0f m from you - anchor released (would need %d hop RPCs)",
-        dist / 100, math.ceil(dist / MAX_HOP_CM))
-      return
-    end
+    -- The drone cannot be teleported to the target: ServerSpawnDrone takes no
+    -- location and AMTDrone exposes no teleport RPC, so a pawn-anchored drone
+    -- reaches a distant camera only by hopping. It always gets there - the rate
+    -- is what changes, because each hop is a FUNC_NetReliable RPC and a fast
+    -- sweep of a km-scale distance overflows the channel's reliable buffer and
+    -- silently closes the connection. Far transit is 5 Hz = 450 m/s.
     local hop_interval = (dist > NEAR_ANCHOR_CM) and HOP_INTERVAL_FAR_S or HOP_INTERVAL_S
+    S.catching = dist > NEAR_ANCHOR_CM
+    if S.catching then
+      S.reason = string.format("catching up %.1f km - %.0f m/s, ETA %.0f s",
+        dist / 100000, (MAX_HOP_CM / HOP_INTERVAL_FAR_S) / 100,
+        math.ceil(dist / MAX_HOP_CM) * HOP_INTERVAL_FAR_S)
+    end
     if (now - S.last_move_t) >= hop_interval - 1e-6 and dist > DEADBAND_CM then
       local nx, ny, nz
       if dist <= MAX_HOP_CM then
@@ -597,8 +562,12 @@ function M.tick(core, armed)
     end
   end
 
-  S.state = "active"
-  S.reason = "anchored (relevancy + streaming follow camera)"
+  if S.catching then
+    S.state = "catching_up"          -- S.reason already carries distance + ETA
+  else
+    S.state = "active"
+    S.reason = "anchored (relevancy + streaming follow camera)"
+  end
 end
 
 --- Guard tick called from http.lua H.tick() while disarmed.
