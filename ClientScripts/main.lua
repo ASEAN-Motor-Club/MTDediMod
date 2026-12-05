@@ -11,6 +11,18 @@ LogMsg = logging.logMsg
 LogOutput = logging.logOutput
 
 local config = require("ModConfig")
+
+-- Install the callback trace before any module registers a hook: the client has
+-- crashed on disconnect inside UE4SS' ProcessEvent shim, and the trace names the
+-- callback that was running (see HookTrace.lua).
+local okTrace, hookTrace = pcall(require, "HookTrace")
+if okTrace and hookTrace and hookTrace.install then
+    local installed, err = pcall(hookTrace.install)
+    if not installed then LogOutput("WARN", "HookTrace unavailable: %s", tostring(err)) end
+else
+    LogOutput("WARN", "HookTrace unavailable: %s", tostring(hookTrace))
+end
+
 require("ViewportManager")
 require("Commands")
 local shortcuts = require("Shortcuts")
