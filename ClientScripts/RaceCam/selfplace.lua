@@ -153,7 +153,7 @@ end
 ---@param height_cm number|nil extra altitude
 ---@return boolean ok
 ---@return string|table result
-function M.place(x, y, z, height_cm)
+function M.place(x, y, z, height_cm, is_respawn)
   local pc = get_pc()
   if not is_actor_live(pc) then return false, "no player controller" end
   local pawn = get_pawn(pc)
@@ -172,7 +172,10 @@ function M.place(x, y, z, height_cm)
   -- broadcast move is not billed as fast travel.
   local moved = false
   if is_callable(pc.ServerTeleportCharacter) then
-    moved = pcall(function() pc:ServerTeleportCharacter(loc, false, false) end)
+    -- is_respawn takes MT's respawn path, which re-registers the client's world
+    -- streaming source for the new cell. Without it a km-scale jump can leave the
+    -- client showing "Loading" while the server has already moved the pawn.
+    moved = pcall(function() pc:ServerTeleportCharacter(loc, false, is_respawn == true) end)
   end
   if not moved and is_callable(pawn.K2_SetActorLocation) then
     moved = pcall(function() pawn:K2_SetActorLocation(loc, false, nil, true) end)

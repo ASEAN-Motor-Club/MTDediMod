@@ -1154,13 +1154,16 @@ local function make_response(req)
           accepted and '{"ok":true,"status":"selfplace:restore"}' or '{"ok":false,"error":"restore failed"}'
       else
         local height = nil
-        local hnum = a:match("^here:(%d+)$")
-        if hnum then height = tonumber(hnum) end
+        local fresh = false
+        local base = a
+        local hnum = a:match("^[a-z]+:(%d+)$")
+        if hnum then height = tonumber(hnum); base = a:match("^([a-z]+):") end
+        if base == "fresh" then fresh = true end
         local px, py, pz = a:match("^(%-?%d+%.?%d*)%s+(%-?%d+%.?%d*)%s+(%-?%d+%.?%d*)$")
-        if a == "" or a == "here" or hnum then
-          ok_c, accepted, res = pcall(function() return sp.place(nil, nil, nil, height) end)
+        if base == "" or base == "here" or base == "fresh" then
+          ok_c, accepted, res = pcall(function() return sp.place(nil, nil, nil, height, fresh) end)
         elseif px then
-          ok_c, accepted, res = pcall(function() return sp.place(px, py, pz, height) end)
+          ok_c, accepted, res = pcall(function() return sp.place(px, py, pz, height, fresh) end)
         else
           accepted = false
           res = "bad args"
