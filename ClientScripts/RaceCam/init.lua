@@ -33,6 +33,11 @@ if NativeSpectate then _G.RACECAM_NATIVE_SPECTATE = NativeSpectate end
 local okda, DroneAnchorLib = pcall(require, "RaceCam/drone_anchor")
 local DroneAnchor = (okda and type(DroneAnchorLib) == "table" and DroneAnchorLib) or nil
 
+-- Self place: moves the broadcaster to the followed player instead of dragging
+-- the anchor drone across the map. Optional so isolated tests still load.
+local oksp, SelfPlaceLib = pcall(require, "RaceCam/selfplace")
+local SelfPlace = (oksp and type(SelfPlaceLib) == "table" and SelfPlaceLib) or nil
+
 local okj, JsonLib = pcall(require, "JsonParser")
 local Json = (okj and type(JsonLib) == "table" and JsonLib) or nil
 
@@ -104,6 +109,11 @@ local function wire_engine(e)
                 if NativeSpectate and type(NativeSpectate.set_target) == "function" then
                     pcall(function() NativeSpectate.set_target(self.target_name) end)
                 end
+                -- A new subject is a new place to stand: queue the placement now
+                -- and let it fire once the new pawn has streamed in.
+                if SelfPlace and type(SelfPlace.request_auto) == "function" then
+                    pcall(function() SelfPlace.request_auto(self.target_name) end)
+                end
             end
             return ok, msg, extra
         end
@@ -116,6 +126,9 @@ local function wire_engine(e)
             local result = table.pack(original_index(self, idx, ...))
             if self.target_name ~= prev and NativeSpectate and type(NativeSpectate.set_target) == "function" then
                 pcall(function() NativeSpectate.set_target(self.target_name) end)
+            end
+            if self.target_name ~= prev and SelfPlace and type(SelfPlace.request_auto) == "function" then
+                pcall(function() SelfPlace.request_auto(self.target_name) end)
             end
             return table.unpack(result, 1, result.n)
         end

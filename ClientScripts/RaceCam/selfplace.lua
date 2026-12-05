@@ -24,7 +24,18 @@ local MOVE_FLYING = 5
 local REASSERT_S = 0.25
 local DEFAULT_HEIGHT_CM = 3000.0 -- 30 m above the shot
 
+local AUTO_DELAY_S = 1.5 -- let the new target's pawn resolve before moving
+local AUTO_MIN_GAP_S = 8.0 -- never thrash between two placements
+
 local S = {
+  -- OFF by default: the anchor drone is the normal far-shot mechanism and an
+  -- automatic teleport would drag the broadcaster away from the sample point the
+  -- drone is holding. Opt in from the panel when broadcasting without the drone.
+  auto = false,
+  auto_pending_since = nil,
+  auto_last_t = -1e30,
+  auto_count = 0,
+  auto_reason = nil,
   flying = false,
   placed = false,
   pos = nil,
@@ -252,9 +263,41 @@ end
 ---Keep the flight state applied. Cheap: a property write and a UFunction call at
 ---4 Hz, no RPC, no actor lookup beyond the pawn.
 ---@return boolean flying
-function M.tick()
-  if not S.flying then return false end
+---Ask for an automatic placement, e.g. because the followed player changed.
+---Deliberately deferred: the new target's pawn needs a moment to stream in, and
+---an immediate teleport would land at a stale position (or not at all).
+---@param reason string|nil
+---@return boolean queued
+function M.request_auto(reason)
+  if not S.auto then return false end
   local now = clock_s()
+  if (now - (S.auto_last_t or -1e30)) < AUTO_MIN_GAP_S then return false end
+  S.auto_pending_since = now
+  S.auto_reason = reason
+  note("auto queued (%s) +%.1fs", tostring(reason or "target"), AUTO_DELAY_S)
+  return true
+end
+
+---@param enabled boolean
+function M.set_auto(enabled)
+  S.auto = enabled and true or false
+  if not S.auto then S.auto_pending_since = nil end
+  note("auto=%s", tostring(S.auto))
+  return S.auto
+end
+
+function M.tick()
+  local now = clock_s()
+  if S.auto_pending_since and (now - S.auto_pending_since) >= AUTO_DELAY_S then
+    S.auto_pending_since = nil
+    if (now - (S.auto_last_t or -1e30)) >= AUTO_MIN_GAP_S then
+      S.auto_last_t = now
+      S.auto_count = (S.auto_count or 0) + 1
+      local ok, res = pcall(function() return M.place() end)
+      note("auto place ok=%s %s", tostring(ok), tostring(res))
+    end
+  end
+  if not S.flying then return false end
   if (now - S.reassert_t) < REASSERT_S then return true end
   S.reassert_t = now
   local pc = get_pc()
@@ -292,6 +335,9 @@ function M.status()
     pos = S.pos,
     reasserts = S.reassert_count or 0,
     loc_source = S.loc_source,
+    auto = S.auto,
+    auto_count = S.auto_count or 0,
+    auto_pending = S.auto_pending_since ~= nil,
     error = S.last_error,
   }
 end

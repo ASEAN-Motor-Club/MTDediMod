@@ -71,8 +71,15 @@ VALID_IDS = {
     "ev_btn_join", "ev_btn_leave", "ev_btn_close", "ev_auto_cam",
     # Native Spectate (experimental, opt-in)
     "ns_toggle", "ns_status",
-    # Drone Anchor (automatic client-only MTDrone ViewTarget anchor; status only, no manual button)
+    # Drone Anchor stub (hidden status span, kept for the removed anchor's passthrough)
     "da_status",
+    # Self place (move the broadcaster to the followed player)
+    "sp_place",
+    "sp_auto",
+    "sp_fresh",
+    "sp_alt",
+    "sp_restore",
+    "sp_status",
 }
 
 

@@ -174,6 +174,50 @@ print("OK_TARGET_PREFERENCE")
 ''')
         self.assertIn("OK_TARGET_PREFERENCE", out)
 
+    def test_auto_places_on_target_switch_after_a_delay(self) -> None:
+        """Switching subject must move the broadcaster by itself, once the new
+        pawn has had a moment to stream in - and must not thrash."""
+        out = self._run(r'''
+local t = 100.0
+os.clock = function() return t end
+
+_G.RACECAM_SHOTS = {
+  target = { IsValid = function() return true end,
+             K2_GetActorLocation = function() return { X = 777.0, Y = 888.0, Z = 999.0 } end },
+  target_name = "subject",
+}
+
+assert(SP.status().auto == false, "auto place is OFF by default (the anchor drone owns far shots)")
+SP.set_auto(true)
+assert(SP.status().auto == true, "set_auto(true) must enable it")
+assert(SP.request_auto("subject") == true, "first switch queues a placement")
+SP.tick()
+assert(#teleports == 0, "must not teleport immediately - the pawn has not resolved yet")
+
+t = t + 2.0
+SP.tick()
+assert(#teleports == 1, "expected one automatic teleport, got " .. #teleports)
+assert(math.abs(teleports[1].loc.X - 777.0) < 1.0, "must land on the followed player")
+
+-- A second switch right away is suppressed by the gap guard
+assert(SP.request_auto("other") == false, "gap guard must refuse back-to-back placements")
+t = t + 10.0
+assert(SP.request_auto("other") == true, "after the gap a new switch queues again")
+t = t + 2.0
+SP.tick()
+assert(#teleports == 2, "expected a second automatic teleport, got " .. #teleports)
+assert(SP.status().auto_count == 2, "auto_count must count both placements")
+
+-- Turning it off stops scheduling entirely
+SP.set_auto(false)
+t = t + 20.0
+assert(SP.request_auto("third") == false, "disabled auto must not queue")
+SP.tick()
+assert(#teleports == 2, "disabled auto must not teleport")
+print("OK_AUTO")
+''')
+        self.assertIn("OK_AUTO", out)
+
     def test_restore_returns_to_walking(self) -> None:
         out = self._run(r'''
 SP.place()

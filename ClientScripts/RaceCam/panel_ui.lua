@@ -201,8 +201,12 @@ hr{border:0;border-top:1px solid var(--line);margin:8px 0}
         <button id="sp_place" class="sm-btn" onclick="placeSelfPlace(false)">Place at shot</button>
         <button id="sp_fresh" class="sm-btn" onclick="placeSelfPlace(true)">Place (fresh)</button>
         <label>alt <input id="sp_alt" size="4" value="30" title="metres above the subject">m</label>
+        <label title="Place automatically when the followed player changes"><input id="sp_auto" type="checkbox" onchange="cmd('selfplace_auto',this.checked?'on':'off')">auto</label>
         <button id="sp_restore" class="muted-btn mini" onclick="cmd('selfplace','restore')">Release</button>
         <span id="sp_status" class="muted"></span>
+      </div>
+      <div class="pin-row" title="Automatic MTDrone ViewTarget anchor (active while armed; no manual toggle needed)">
+        <span id="da_status" class="muted"></span>
       </div>
       <div class="select-row"><select id="sid"></select><button class="mini" onclick="trigger(sid.value)">Fire selected</button></div>
     </div>
@@ -651,7 +655,8 @@ async function toggleDroneAnchor(){
   return j;
 }
 /* ---- Self place: move the broadcaster to the followed player ---- */
-let spSeen=false, spFlying=false, spPlaced=false, spReasserts=0, spSource='', spPos=null, spError='';
+let spSeen=false, spFlying=false, spPlaced=false, spReasserts=0, spSource='', spPos=null, spError='',
+    spAuto=false, spAutoCount=0;
 function statusTextSelfPlace(){
   if(spError)return 'PLACE ERROR — '+spError;
   if(!spSeen)return 'Placement not reported';
@@ -661,6 +666,7 @@ function statusTextSelfPlace(){
   if(spPos)t+=' @ '+Math.round(spPos.x)+','+Math.round(spPos.y);
   if(spFlying)t+=' · airborne';
   if(spReasserts)t+=' · '+spReasserts+' reasserts';
+  if(spAuto)t+=' · auto';
   return t;
 }
 function renderSelfPlace(){
@@ -693,6 +699,10 @@ function syncSelfPlace(sp){
   spReasserts=Number(sp.reasserts)||0;
   spSource=String(sp.loc_source||'');
   spPos=(sp.pos&&typeof sp.pos==='object')?sp.pos:null;
+  spAuto=(sp.auto!==false);
+  spAutoCount=Number(sp.auto_count)||0;
+  const ab=$('sp_auto');
+  if(ab&&ab.checked!==spAuto)ab.checked=spAuto;
   renderSelfPlace();return true;
 }
 function syncDroneAnchor(da){
@@ -2169,7 +2179,7 @@ window.racecamPanel={cmd:cmd,trigger:trigger,enqueue:enqueue,undo:undo,toggleReh
   placeSelfPlace:placeSelfPlace,renderSelfPlace:renderSelfPlace,
   syncSelfPlace:syncSelfPlace,statusTextSelfPlace:statusTextSelfPlace,
   getSelfPlaceState:()=>({seen:spSeen,flying:spFlying,placed:spPlaced,reasserts:spReasserts,
-    loc_source:spSource,pos:spPos,error:spError}),
+    loc_source:spSource,pos:spPos,error:spError,auto:spAuto,auto_count:spAutoCount}),
   toggleDroneAnchor:toggleDroneAnchor,renderDroneAnchor:renderDroneAnchor,
   syncDroneAnchor:syncDroneAnchor,statusTextDroneAnchor:statusTextDroneAnchor,
   getDroneAnchorState:()=>({enabled:daEnabled,state:daState,reason:daReason,

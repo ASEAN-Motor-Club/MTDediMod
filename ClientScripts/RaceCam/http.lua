@@ -317,6 +317,9 @@ local function selfplace_state()
     ',"placed":' .. tostring(st.placed and true or false) ..
     ',"reasserts":' .. tostring(tonumber(st.reasserts) or 0) ..
     ',"loc_source":"' .. jstr(st.loc_source or "") .. '"' ..
+    ',"auto":' .. tostring(st.auto and true or false) ..
+    ',"auto_count":' .. tostring(tonumber(st.auto_count) or 0) ..
+    ',"auto_pending":' .. tostring(st.auto_pending and true or false) ..
     ',"pos":' .. pos_json .. '}' 
 end
 
@@ -1176,6 +1179,24 @@ local function make_response(req)
           code, body = 400, '{"ok":false,"error":"' .. jstr(tostring(res)) .. '"}'
           last_result = "ERR " .. tostring(res)
         end
+      end
+      audit("command", cmd, last_result)
+      log("CMD " .. cmd .. " " .. tostring(args) .. " -> " .. last_result)
+    elseif cmd == "selfplace_auto" then
+      -- Auto place on target switch: on|off. Default on.
+      local sp2 = H._selfplace or SelfPlace
+      local want = tostring(args or ""):lower()
+      local enabled = (want == "on" or want == "1" or want == "true")
+      local ok_a, applied = false, nil
+      if sp2 and type(sp2.set_auto) == "function" then
+        ok_a, applied = pcall(function() return sp2.set_auto(enabled) end)
+      end
+      if not ok_a then
+        code, body = 400, '{"ok":false,"error":"selfplace unavailable"}'
+        last_result = "ERR selfplace unavailable"
+      else
+        last_result = "selfplace_auto:" .. tostring(applied and "on" or "off")
+        code, body = 200, '{"ok":true,"status":"' .. jstr(last_result) .. '"}'
       end
       audit("command", cmd, last_result)
       log("CMD " .. cmd .. " " .. tostring(args) .. " -> " .. last_result)
