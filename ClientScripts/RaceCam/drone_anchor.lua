@@ -506,17 +506,6 @@ function M.tick(core, armed)
     end
   end
 
-  -- Hold the drone at the last acknowledged step every frame. The drone drifts
-  -- and drops on its own between corrections (its body keeps being re-enabled by
-  -- the game, and the server only advances it at the paced hop rate), so the
-  -- anchor re-pins the LOCAL transform - a client-authoritative write, no RPC,
-  -- no reliable traffic - and lets the server catch up at its own pace.
-  if S.cur and is_valid(d) and is_callable(d.K2_TeleportTo) then
-    pcall(function()
-      d:K2_TeleportTo(S.cur, { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 })
-    end)
-  end
-
   -- Physics kill + Z telemetry, twice a second. The measure is unconditional so
   -- "the drone is falling" can be checked against numbers instead of the eye.
   if now - (S.last_stabilize_t or -1e30) >= 0.5 then
