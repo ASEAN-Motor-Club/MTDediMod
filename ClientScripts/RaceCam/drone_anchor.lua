@@ -506,19 +506,40 @@ function M.tick(core, armed)
     end
   end
 
-  -- Re-assert the physics kill every half second: the game re-enables the
-  -- drone body on its own (spawn, landing, camera-mode switch), and a drone that
-  -- starts simulating falls away from the camera - which is what the operator
-  -- sees as the drone "falling" and what makes every following hop invalid.
+  -- Hold the drone at the last acknowledged step every frame. The drone drifts
+  -- and drops on its own between corrections (its body keeps being re-enabled by
+  -- the game, and the server only advances it at the paced hop rate), so the
+  -- anchor re-pins the LOCAL transform - a client-authoritative write, no RPC,
+  -- no reliable traffic - and lets the server catch up at its own pace.
+  if S.cur and is_valid(d) and is_callable(d.K2_TeleportTo) then
+    pcall(function()
+      d:K2_TeleportTo(S.cur, { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 })
+    end)
+  end
+
+  -- Physics kill + Z telemetry, twice a second. The measure is unconditional so
+  -- "the drone is falling" can be checked against numbers instead of the eye.
   if now - (S.last_stabilize_t or -1e30) >= 0.5 then
     S.last_stabilize_t = now
     stabilize_drone(d)
     local ok_z, loc = pcall(function() return d:K2_GetActorLocation() end)
     if ok_z and loc and loc.Z then
-      if S.last_z and (S.last_z - loc.Z) > 200.0 then
-        if type(_G.RACECAM_TRACE_NOTE) == "function" then
-          pcall(_G.RACECAM_TRACE_NOTE, string.format("DA falling dz=%.0fcm z=%.0f", S.last_z - loc.Z, loc.Z))
-        end
+      local drop = S.last_z and (S.last_z - loc.Z) or 0.0
+      local loud = math.abs(drop) > 100.0
+      local due = (now - (S.last_ztrace_t or -1e30)) >= 5.0
+      if (loud or due) and type(_G.RACECAM_TRACE_NOTE) == "function" then
+        S.last_ztrace_t = now
+        local sim = "?"
+        pcall(function()
+          local rb = d.RootBody
+          if is_valid(rb) and is_callable(rb.GetSimulatePhysics) then
+            sim = tostring(rb:GetSimulatePhysics())
+          end
+        end)
+        pcall(_G.RACECAM_TRACE_NOTE, string.format("DA z=%.0f drop=%.0f sim=%s cur_z=%.0f",
+          loc.Z, drop, sim, S.cur and S.cur.Z or 0.0))
+      else
+        S.last_ztrace_t = S.last_ztrace_t or (-1e30)
       end
       S.last_z = loc.Z
     end
