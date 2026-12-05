@@ -10,8 +10,12 @@ local hudClass = StaticFindObject(HUD_CLASS_PATH)
 local function IsRPPlayer()
     local PC = GetMyPlayerController()
     if not PC or not PC:IsValid() then return false end
+    local ok_d, destroying = pcall(function() return PC:IsActorBeingDestroyed() end)
+    if ok_d and destroying == true then return false end
     local PS = PC.PlayerState
     if not PS or not PS:IsValid() then return false end
+    local ok_psd, ps_destroying = pcall(function() return PS:IsActorBeingDestroyed() end)
+    if ok_psd and ps_destroying == true then return false end
 
     local ok, name = pcall(function()
         local n = PS:GetPlayerName()

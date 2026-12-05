@@ -16,7 +16,14 @@ local M = {}
 local function valid(obj)
     if not obj then return false end
     local ok, v = pcall(function() return obj:IsValid() end)
-    return ok and v and true or false
+    if not ok or not v then return false end
+    local ok_d, destroying = pcall(function()
+        local fn = obj.IsActorBeingDestroyed
+        local t = type(fn)
+        return (t == "function" or t == "userdata") and obj:IsActorBeingDestroyed() == true
+    end)
+    if ok_d and destroying == true then return false end
+    return true
 end
 
 --- pcall-guarded property read (works for userdata proxies and Lua tables).

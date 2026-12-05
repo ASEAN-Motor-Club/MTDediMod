@@ -30,13 +30,43 @@ local function is_valid(obj)
   return ok and v == true
 end
 
+local function is_actor_live(obj)
+  if not is_valid(obj) then return false end
+  local ok_d, destroying = pcall(function()
+    return is_callable(obj.IsActorBeingDestroyed) and obj:IsActorBeingDestroyed() == true
+  end)
+  if ok_d and destroying == true then return false end
+  return true
+end
+
 -- O(1) local controller via GameInstance.LocalPlayers. Never cached here:
 -- the caller uses the userdata only inside its current tick.
 local function my_pc()
   if type(GetMyPlayerController) ~= "function" then return nil end
   local ok, pc = pcall(GetMyPlayerController)
-  if ok and is_valid(pc) then return pc end
+  if ok and is_actor_live(pc) then return pc end
   return nil
+end
+
+--- True while the local session/controller is alive. On the real client,
+--- GetMyPlayerController() is the authoritative O(1) liveness check (it goes
+--- invalid/destroying on disconnect); fall back to GetCachedWorld() when
+--- GetMyPlayerController is absent.
+local function session_alive()
+  if type(GetMyPlayerController) == "function" then
+    return my_pc() ~= nil
+  end
+  if type(GetCachedWorld) == "function" then
+    local ok_w, w = pcall(GetCachedWorld)
+    return ok_w and is_valid(w)
+  end
+  return true
+end
+
+local function clear_handles()
+  Core.pc = nil
+  Core.cam = nil
+  Core.pawn = nil
 end
 
 function Core.acquire()
@@ -66,7 +96,21 @@ end
 
 function Core.apply_pose(pos, rot, fov)
   if Core.rehearsal then return end
+  if not session_alive() then
+    clear_handles()
+    Core.running = false
+    Core.gen = (Core.gen or 0) + 1
+    Core.mode = nil
+    return
+  end
   local cam, pc = Core.cam, Core.pc
+  if not is_actor_live(cam) or not is_actor_live(pc) then
+    clear_handles()
+    Core.running = false
+    Core.gen = (Core.gen or 0) + 1
+    Core.mode = nil
+    return
+  end
   safe(function() cam:K2_SetActorLocation({ X = pos[1], Y = pos[2], Z = pos[3] }, false, {}, false) end, "loc")
   safe(function() cam:K2_SetActorRotation(rot, false) end, "rot")
   local da = _G.RACECAM_DRONE_ANCHOR
@@ -82,8 +126,8 @@ function Core.apply_pose(pos, rot, fov)
       end
     end, "view")
   end
-  local cc = cam.CameraComponent
-  if cc and fov then safe(function() cc:SetFieldOfView(fov) end, "fov") end
+  local ok_cc, cc = pcall(function() return cam.CameraComponent end)
+  if ok_cc and is_valid(cc) and fov then safe(function() cc:SetFieldOfView(fov) end, "fov") end
   if da and type(da.update_target) == "function" then
     safe(function() da.update_target(pos) end, "drone_anchor_target")
   end
@@ -93,12 +137,12 @@ end
 --- native spectate post-hook so server-resent ClientStartSpectatingActor RPCs
 --- cannot flash a frame from the native spectate camera.
 function Core.pin_camera(pc)
-  if Core.rehearsal or not Core.running then return false end
+  if Core.rehearsal or not Core.running or not session_alive() then return false end
   local ok, did = pcall(function()
     local target_pc = pc or Core.pc
     local cam = Core.cam
-    if not target_pc or (target_pc.IsValid ~= nil and target_pc:IsValid() == false) then return false end
-    if not cam or (cam.IsValid ~= nil and cam:IsValid() == false) then return false end
+    if not is_actor_live(target_pc) then return false end
+    if not is_actor_live(cam) then return false end
     target_pc:SetViewTargetWithBlend(cam, 0, 0, 0, false)
     return true
   end)
@@ -111,17 +155,17 @@ end
 --- after a native stop, while disarmed, and re-resolves the local pawn fresh
 --- (never a cached UObject restore target).
 function Core.reclaim_view()
-  if Core.rehearsal then return false end
+  if Core.rehearsal or not session_alive() then return false end
   local ok, did = pcall(function()
     -- O(1) first: GetMyPlayerController via GameInstance.LocalPlayers.
     local pc = my_pc()
     if not pc and type(FindFirstOf) == "function" then
       local ok_f, p = pcall(FindFirstOf, "MotorTownPlayerController")
-      if ok_f and is_valid(p) then pc = p end
+      if ok_f and is_actor_live(p) then pc = p end
     end
-    if not is_valid(pc) then return false end
+    if not is_actor_live(pc) then return false end
     local pawn = pc.K2_GetPawn and pc:K2_GetPawn() or nil
-    if not is_valid(pawn) then return false end
+    if not is_actor_live(pawn) then return false end
     if pc.GetViewTarget and pc:GetViewTarget() ~= pawn then
       pc:SetViewTargetWithBlend(pawn, 0, 0, 0, false)
     end
@@ -147,6 +191,7 @@ function Core.stop()
   -- Respawn or native spectate may have changed possession since acquire().
   -- Never dereference the cached restore pawn/controller here.
   Core.reclaim_view()
+  clear_handles()
   Core.mode = nil
   log("stopped frame=" .. tostring(Core.n or 0))
 end
@@ -187,6 +232,11 @@ function Core.start(mode, resume)
   log("start " .. tostring(os.date()) .. " resume=" .. tostring(resume and true or false) .. " mode=" .. tostring(mode.name))
   LoopInGameThreadAfterFrames(1, function()
     if not Core.running or Core.gen ~= gen then return true end
+    if not session_alive() or not is_actor_live(Core.cam) or not is_actor_live(Core.pc) then
+      log("session/handles lost during teardown; disarming")
+      Core.stop()
+      return true
+    end
     Core.n = Core.n + 1
     local aok, aerr = pcall(function() mode.apply(Core) end)
     if not aok then
