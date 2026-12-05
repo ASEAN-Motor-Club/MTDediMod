@@ -274,7 +274,8 @@ end
 local vehicle_class = mk_class("AMTVehicle")
 local character_class = mk_class("MTPlayerCharacter_C")
 
-local function pawn_with_class(cls, seated)
+-- EMTSeatType: 1 = Driver, 2 = Passenger
+local function pawn_with_class(cls, seated, seat_type)
   local p = mk_pawn("X", 9)
   p.GetClass = function() return cls end
   p.GetVehicle = function() return nil end
@@ -282,13 +283,16 @@ local function pawn_with_class(cls, seated)
     local veh = mk_pawn("Seat", 8)
     veh.GetClass = function() return vehicle_class end
     p.GetVehicle = function() return veh end
+    if seat_type then p.Net_Seat = { SeatType = seat_type } end
   end
   return p
 end
 
-local driver = pawn_with_class(vehicle_class, false)   -- sits IN the car
-local ped    = pawn_with_class(character_class, false) -- standing on the verge
-local seated = pawn_with_class(character_class, true)  -- character in a car
+local driver   = pawn_with_class(vehicle_class, false)          -- sits IN the car
+local ped      = pawn_with_class(character_class, false)        -- standing on the verge
+local seated   = pawn_with_class(character_class, true, 1)      -- driver's seat
+local passenger= pawn_with_class(character_class, true, 2)      -- passenger seat
+local unseated = pawn_with_class(character_class, true, nil)    -- seat unreadable
 
 local gs = {
   IsValid = function() return true end,
@@ -296,6 +300,8 @@ local gs = {
     mk_ps("Driver", driver),
     mk_ps("Pedestrian", ped),
     mk_ps("Seated", seated),
+    mk_ps("Passenger", passenger),
+    mk_ps("UnknownSeat", unseated),
     mk_ps("Remote", nil),
   },
 }
@@ -308,6 +314,10 @@ assert(not joined:find("Pedestrian", 1, true),
   "a streamed player on foot must not be a target: " .. joined)
 assert(joined:find("Driver", 1, true), "a driving player must stay: " .. joined)
 assert(joined:find("Seated", 1, true), "a character seated in a car must stay: " .. joined)
+assert(not joined:find("Passenger", 1, true),
+  "a PASSENGER is not a contestant: " .. joined)
+assert(joined:find("UnknownSeat", 1, true),
+  "an unreadable seat must keep the player: " .. joined)
 assert(joined:find("Remote", 1, true), "a culled far driver must stay: " .. joined)
 print("ON_FOOT_FILTER_OK")
 ''', "ON_FOOT_FILTER_OK", "onfoot")

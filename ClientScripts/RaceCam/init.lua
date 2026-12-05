@@ -705,6 +705,10 @@ function M.step_director()
         finish_pos = finish_pos(e),
         current_target = e.target_name,
         current_shot = current_shot_id(e),
+        -- When the auto_trackside switcher last changed its own camera. The
+        -- director counts this as a visual cut too, so it cannot cut 1 s after
+        -- an inner switch.
+        auto_cam_since = tonumber(e.auto_cam_since),
     }
     local ok, res = pcall(function() return d:step(snap) end)
     if not ok or type(res) ~= "table" then

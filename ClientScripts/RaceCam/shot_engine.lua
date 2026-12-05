@@ -391,6 +391,24 @@ local function class_chain_has(a, needle)
   return false, false
 end
 
+-- EMTSeatType: Driver = 1, Passenger = 2 (types/MotorTown_enums.lua).
+-- Returns true when the character is provably sitting in a PASSENGER seat,
+-- false when it is the driver, nil when the seat cannot be read.
+local function is_passenger_seat(character)
+  local ok, seat_type = pcall(function()
+    local seat = character and character.Net_Seat
+    if not seat then return nil end
+    return seat.SeatType
+  end)
+  if not ok or seat_type == nil then return nil end
+  local n = tonumber(seat_type)
+  if not n then return nil end
+  if n == 2 then return true end
+  if n == 1 then return false end
+  return nil
+end
+E.is_passenger_seat = is_passenger_seat
+
 local function is_vehicle_actor(a)
   if not a then return false end
   local hit, resolved = class_chain_has(a, "Vehicle")
@@ -983,21 +1001,20 @@ function E.pose_of(self, s)
       fwd_x, fwd_y = st.fwd[1], st.fwd[2]
     end
     local now = self:clock()
-    local min_hold_s = s.min_hold_s or 2.8
+    -- Hard floor between inner camera switches: the operator wants at most one
+    -- visual cut every 5 s, and this switcher is the one that was cutting every
+    -- 1.2-2.8 s (it also fires on the along/dist early-release below).
+    local min_hold_s = s.min_hold_s or 5.0
     local held = now - (self.auto_cam_since or now)
     local current = nil
     if self.auto_cam_id and held >= 0.0 and held < min_hold_s then
       for _, c in ipairs(cands) do
         if c.id == self.auto_cam_id then current = c break end
       end
-      if current and st then
-        local cx, cy = current.location[1] - tx, current.location[2] - ty
-        local along = fwd_x and (cx * fwd_x + cy * fwd_y) or 0.0
-        local dist = math.sqrt(cx * cx + cy * cy)
-        -- Early release only when the car is already well past this lens or
-        -- the camera is simply too far away to be useful.
-        if along < -3500.0 or dist > 18000.0 then current = nil end
-      end
+      -- No early release inside the hold window. A car that has already passed
+      -- this lens used to drop the camera immediately (along < -35 m), which is
+      -- what produced 1.2-2.8 s cuts; the floor wins and the shot is held to
+      -- min_hold_s instead.
       if current then
         local chosen = {}
         for k, v in pairs(current) do chosen[k] = v end
@@ -1018,6 +1035,16 @@ function E.pose_of(self, s)
         -- Car has passed this camera; hand off to the next approaching one.
         score = score + 4000.0
       end
+      -- Elevation penalty. On a terraced quarry a lens one terrace up or down is
+      -- geometrically close in XY and useless in practice: it stares into the
+      -- bank. Score on distance to the car's height too, so a level camera wins
+      -- over a nearer one across the ridge.
+      if st and c.location[3] then
+        local dz = (c.location[3] - st.pos[3])
+        local adz = math.abs(dz)
+        if adz > 1500.0 then score = score + (adz - 1500.0) * 1.5 end
+        if adz > 6000.0 then score = score + 20000.0 end
+      end
       if c.id == self.auto_cam_id then score = score - 800.0 end
       if score < best_score then best, best_score, best_dist = c, score, raw_dist end
     end
@@ -1025,14 +1052,21 @@ function E.pose_of(self, s)
     -- track or on a different part of the island), fall back to a follow shot
     -- instead of parking at an empty corner staring across hills.
     local max_auto_cm = s.max_range_cm or 25000.0
-    if not best or (st and best_dist > max_auto_cm) then
+    -- Hysteresis. Coming back from the chase fallback needs the car 15% closer
+    -- than the exit threshold; otherwise a target cruising along the 250 m line
+    -- flips trackside <-> chase_close every few metres (measured on quarryv4:
+    -- 24 m, 42 m and 107 m apart on the same lap).
+    local enter_cm = self.auto_fallback and (max_auto_cm * 0.85) or max_auto_cm
+    if not best or (st and best_dist > enter_cm) then
       self.auto_cam_id = nil
+      self.auto_fallback = true
       local fallback = {}
       for k, v in pairs(s) do fallback[k] = v end
       fallback.kind = "follow"
       fallback.preset = fallback.preset or "chase_close"
       return self:pose_of(fallback)
     end
+    self.auto_fallback = false
     if best.id ~= self.auto_cam_id then
       -- Cut: snap the new camera straight onto the car at its own telephoto
       -- FOV instead of panning across the sky from the old look vector.
@@ -1353,8 +1387,17 @@ function E.list_targets(self, allow_slow_scan)
             -- waiting at the line) and does not belong in the target list. A player
             -- with NO streamed pawn is unknown - culled far away - so keep it,
             -- otherwise the far drivers this roster exists to target disappear.
+            -- A seated character may be the DRIVER (a contestant) or a
+            -- PASSENGER (a co-driver, a spectator getting a lift, a mechanic
+            -- riding along). Only drivers are contestants; an unreadable seat
+            -- keeps the player, so a seat-component change cannot empty the
+            -- roster.
+            local riding = pawn ~= nil and not is_vehicle_actor(pawn)
+              and seated_vehicle(pawn) ~= nil
+            local passenger = riding and (is_passenger_seat(pawn) == true)
             local on_foot = pawn ~= nil and not is_vehicle_actor(pawn)
               and seated_vehicle(pawn) == nil
+            if passenger then on_foot = true end
             if not on_foot then
               if pawn then
                 local key = obj_key(pawn)

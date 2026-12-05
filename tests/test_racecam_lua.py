@@ -1450,29 +1450,34 @@ local plan = { shots = { auto, cam("camA", 0), cam("camB", 5000), cam("camC", 10
 local e = Engine.new(Core, Presets, plan, nil)
 e.clock = function() return T end
 e.target = pawn
+-- 800 cm/s keeps the car near one camera per 5 s window, so the hold floor and
+-- the approach-first handoff can both be observed without skipping a lens.
 T = 0.0; move(-2000, 0, 0); pawn._yaw = 0
 e:pose_of(auto)
 assert(e.auto_cam_id == "camA" and e.auto_cam_since == 0.0,
   "director must open on the approaching camera: " .. tostring(e.auto_cam_id))
--- Still on camera A after passing it by 20 m: minimum hold not yet expired.
-while pawn._x < 2000 do
-  T = T + DT60; move(pawn._x + 2000.0 * DT60, 0, 0); e:pose_of(auto)
+-- Still on camera A while the 5 s floor is running.
+while pawn._x < 1500 do
+  T = T + DT60; move(pawn._x + 800.0 * DT60, 0, 0); e:pose_of(auto)
 end
-assert(e.auto_cam_id == "camA" and T < 2.8,
+assert(e.auto_cam_id == "camA" and T < 5.0,
   string.format("min hold violated: id=%s T=%.3f", tostring(e.auto_cam_id), T))
 -- Seed stale smoothing right before the early-release cut; the new lens must
 -- snap straight onto the car at its own telephoto FOV.
 local prev_id, cut_pose = e.auto_cam_id, nil
-for _ = 1, 600 do
-  T = T + DT60; move(pawn._x + 2000.0 * DT60, 0, 0)
-  if e.auto_cam_id == "camA" and pawn._x > 3500.0 then
+local cut_at = nil
+for _ = 1, 900 do
+  T = T + DT60; move(pawn._x + 800.0 * DT60, 0, 0)
+  if e.auto_cam_id == "camA" and pawn._x > 2500.0 then
     e.smooth_fov = 1234.0
     e.follow_look = { 99999.0, 99999.0, 99999.0 }
   end
   local p = e:pose_of(auto)
-  if e.auto_cam_id ~= prev_id then cut_pose = p; break end
+  if e.auto_cam_id ~= prev_id then cut_pose = p; cut_at = T; break end
 end
 assert(e.auto_cam_id == "camB", "did not hand off to camera B: " .. tostring(e.auto_cam_id))
+assert(cut_at and cut_at >= 4.999,
+  string.format("inner switcher cut before the 5 s floor: T=%.3f", cut_at or -1))
 local f = e.tgt_filter.pos
 local dx, dy, dz = f[1] - 5000.0, f[2] + 800.0, f[3] + 110.0 - 240.0
 local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
@@ -1484,8 +1489,8 @@ assert(cut_pose and math.abs(cut_pose.fov - raw_fov) < 0.01,
 assert(math.abs(cut_pose.look[1] - f[1]) < 400.0, "cut did not snap aim onto the car")
 assert(math.abs(e.auto_cam_since - T) < 1.0e-9, "cut did not restart the hold timer")
 -- Hand off again once the car is >35 m past camera B.
-for _ = 1, 600 do
-  T = T + DT60; move(pawn._x + 2000.0 * DT60, 0, 0); e:pose_of(auto)
+for _ = 1, 900 do
+  T = T + DT60; move(pawn._x + 800.0 * DT60, 0, 0); e:pose_of(auto)
   if e.auto_cam_id == "camC" then break end
 end
 assert(e.auto_cam_id == "camC", "no handoff to camera C: " .. tostring(e.auto_cam_id))
@@ -1497,7 +1502,7 @@ e2.clock = function() return T end
 e2.target = pawn
 e2:pose_of(auto)
 e2.auto_cam_id = "camA"; e2.auto_cam_since = 0.0
-T = 11.0
+T = 16.0  -- past the 5 s floor, or the switch is (correctly) refused
 e2:pose_of(auto)
 assert(e2.auto_cam_id == "camB",
   "approach-first bias failed: " .. tostring(e2.auto_cam_id))
@@ -1921,13 +1926,15 @@ local snap = mk_snap{
 }
 local r = d:step(snap)
 assert(r.shot ~= nil, "no opening shot produced")
-snap.now = 1
+-- 5 s visual-cut floor: a rank swap or a finish sprint ASKS to cut, but never
+-- before min_shot_hold_s has elapsed since the last cut.
+snap.now = 6
 snap.standings = { row("P2", 1, 2, 5, nil), row("P1", 2, 2, 5, 20) }
 snap.current_target = r.target or "P1"
 r = d:step(snap)
-assert(r.target == "P2", "rank swap must cut the target immediately: " .. tostring(r.target))
+assert(r.target == "P2", "rank swap must cut the target: " .. tostring(r.target))
 assert(contains(r.reason, "overtake"), "overtake reason missing: " .. r.reason)
-snap.now = 2
+snap.now = 12
 snap.cars.P2 = car(89500, 3000)  -- 500 cm from finish, inside 250 m sprint zone
 snap.current_target = r.target or snap.current_target
 r = d:step(snap)
@@ -1972,7 +1979,7 @@ for t = 0, 50 do
   if r.target and r.target ~= ct then switches = switches + 1; ct = r.target end
   if r.shot then
     if #cuts > 0 then
-      assert(t - cuts[#cuts].t >= 4.499,
+      assert(t - cuts[#cuts].t >= 4.999,
              "min_shot_hold violated: cut at " .. cuts[#cuts].t .. " then " .. t)
     end
     cuts[#cuts + 1] = { t = t, id = r.shot }

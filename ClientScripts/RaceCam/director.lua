@@ -23,7 +23,9 @@ D.MODES = { off = true, shots = true, full = true, heli = true }
 local DEFAULTS = {
   override_cooldown_s = 15.0,
   min_target_hold_s   = 7.0,
-  min_shot_hold_s     = 4.5,
+  -- Hard floor: the operator asked for "no more than one visual cut every 5 s".
+  -- Applied to EVERY cut path below, including phase/finish/incident forces.
+  min_shot_hold_s     = 5.0,
   max_shot_hold_s     = 12.0,
   trackside_hold_s    = 16.0,
   phase_hold_s        = 7.0,   -- 6-8 s LOBBY / COUNTDOWN cycle
@@ -796,14 +798,19 @@ function D:step(snap)
   if (mode == "shots" or mode == "full") and shot_rem <= 0.0 then
     local force = phase_changed
                   or (target_meta and (target_meta.finish_sprint or target_meta.incident))
-    local held = self.shot_since and (now - self.shot_since) or hold_cap
-    -- Cut immediately on phase/finish/incident; cut on target switch once
-    -- min_shot_hold_s has elapsed; otherwise hold until hold_cap (16 s for
-    -- auto_trackside, 12 s for rig shots) instead of rapid-cutting every 4.5 s.
-    local want_cut = force
-                     or (cur_shot == nil)
-                     or (target_out ~= nil and held >= self.min_shot_hold_s)
-                     or (held >= hold_cap)
+    -- The inner auto_trackside switcher cuts its own cameras every
+    -- >= min_hold_s; counting only self.shot_since would let the director cut
+    -- 1 s after one of those. Take the most recent of the two as the hold origin.
+    local since = self.shot_since
+    local acs = num(snap.auto_cam_since, nil)
+    if acs and (not since or acs > since) then since = acs end
+    local held = since and (now - since) or hold_cap
+    -- One visual cut per min_shot_hold_s, whatever the pressure: a phase change,
+    -- a finish sprint or an incident can ASK to cut immediately, but the floor
+    -- holds. Only a total absence of a current shot bypasses it.
+    local floor_ok = held >= self.min_shot_hold_s
+    local want_cut = (cur_shot == nil)
+                     or (floor_ok and (force or target_out ~= nil or held >= hold_cap))
     if want_cut then
       local wanted, reason = self:_choose_shot(snap, now, active_target, target_meta)
       shot_reason = reason
