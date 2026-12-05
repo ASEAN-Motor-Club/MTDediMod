@@ -163,6 +163,10 @@ local TARGETS = {
   "/Script/MotorTown.MotorTownPlayerController:ClientAddMoneyAndExp",
   "/Script/MotorTown.MotorTownPlayerController:ClientAddMoneyByProfitShare",
   "/Script/MotorTown.MotorTownPlayerController:ClientGiveReward",
+  -- Catch-all: the wallet is client-authoritative, so every client reports its new
+  -- absolute balance here after any change. No reason string, but it is the only
+  -- path that sees client-computed jobs (cargo, bus, taxi) the server never sends.
+  "/Script/MotorTown.MotorTownPlayerController:ServerSetMoney",
 }
 
 local hooked = 0
