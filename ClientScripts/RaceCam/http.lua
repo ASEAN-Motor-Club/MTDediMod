@@ -10,6 +10,8 @@ local ok_ns, NativeSpectate = pcall(require, "RaceCam/native_spectate")
 if not ok_ns or type(NativeSpectate) ~= "table" then NativeSpectate = nil end
 local ok_da, DroneAnchor = pcall(require, "RaceCam/drone_anchor")
 if not ok_da or type(DroneAnchor) ~= "table" then DroneAnchor = nil end
+local ok_sp, SelfPlace = pcall(require, "RaceCam/selfplace")
+if not ok_sp or type(SelfPlace) ~= "table" then SelfPlace = nil end
 local H = {}
 local D = Paths.data_dir()
 
@@ -1111,6 +1113,44 @@ local function make_response(req)
         end
       end
       log("CMD " .. cmd .. " " .. args .. " -> " .. last_result)
+    elseif cmd == "selfplace" then
+      -- Put the broadcaster where the camera is, in the air, and keep it there.
+      -- args: absent/""/"here" = the shot camera; "here:5000" = +50 m;
+      -- "<x> <y> <z>" = explicit; "restore" = back to walking with normal gravity.
+      local sp = SelfPlace
+      local a = tostring(args or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+      local ok_c, accepted, res = false, false, nil
+      if sp == nil then
+        code, body = 400, '{"ok":false,"error":"selfplace module unavailable"}'
+        last_result = "ERR selfplace unavailable"
+      elseif a == "restore" or a == "off" then
+        ok_c, accepted, res = pcall(function() return sp.restore() end)
+        last_result = accepted and "selfplace:restore" or "ERR restore"
+        code, body = accepted and 200 or 400,
+          accepted and '{"ok":true,"status":"selfplace:restore"}' or '{"ok":false,"error":"restore failed"}'
+      else
+        local height = nil
+        local hnum = a:match("^here:(%d+)$")
+        if hnum then height = tonumber(hnum) end
+        local px, py, pz = a:match("^(%-?%d+%.?%d*)%s+(%-?%d+%.?%d*)%s+(%-?%d+%.?%d*)$")
+        if a == "" or a == "here" or hnum then
+          ok_c, accepted, res = pcall(function() return sp.place(nil, nil, nil, height) end)
+        elseif px then
+          ok_c, accepted, res = pcall(function() return sp.place(px, py, pz, height) end)
+        else
+          accepted = false
+          res = "bad args"
+        end
+        if ok_c and accepted == true then
+          last_result = "selfplace:" .. a
+          code, body = 200, '{"ok":true,"status":"' .. jstr(last_result) .. '"}'
+        else
+          code, body = 400, '{"ok":false,"error":"' .. jstr(tostring(res)) .. '"}'
+          last_result = "ERR " .. tostring(res)
+        end
+      end
+      audit("command", cmd, last_result)
+      log("CMD " .. cmd .. " " .. tostring(args) .. " -> " .. last_result)
     elseif cmd == "drone_transit" then
       -- Far-transit hop rate in Hz. Each hop is a FUNC_NetReliable RPC of up to
       -- 90 m, so this is the lever between catch-up speed and reliable traffic.
@@ -1304,6 +1344,9 @@ function H.tick()
     end
     if DroneAnchor and type(DroneAnchor.guard_tick) == "function" then
       pcall(DroneAnchor.guard_tick)
+    end
+    if SelfPlace and type(SelfPlace.tick) == "function" then
+      pcall(SelfPlace.tick)
     end
   end
   if not server then return false end

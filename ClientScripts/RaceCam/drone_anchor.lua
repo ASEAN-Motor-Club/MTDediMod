@@ -15,8 +15,8 @@
 ---   * The drone CANNOT be teleported: ServerSpawnDrone(InDroneKey, InDroneItemKey)
 ---     takes no location (types/MotorTown.lua) and AMTDrone exposes no teleport
 ---     RPC, so a respawn always lands at the local pawn. A shot kilometres away
----     from the pawn therefore arrives by hopping at 5 Hz (450 m/s), never faster:
----     a fast sweep overflows the reliable channel and silently drops the client.
+---     from the pawn therefore arrives by hopping at 10 Hz (900 m/s): 25 Hz
+---     overflows the reliable channel and silently drops the client.
 ---
 --- Safety invariants:
 ---   * OFF by default; zero RPCs and zero hooks touched until explicitly enabled.
@@ -30,16 +30,14 @@ _G.RACECAM_DRONE_ANCHOR = M
 
 local SPAWN_RETRY_S = 2.0
 local MAX_SPAWN_ATTEMPTS = 3
-local HOP_INTERVAL_S = 0.10   -- 10 Hz, not 25: a km-scale catch-up used to be a
-                              -- sustained reliable-RPC burst; halving the rate
-                              -- halves the burst without changing the path.
 local MAX_HOP_CM = 9000.0     -- 90 m (server cap is 100 m per RPC)
-local NEAR_ANCHOR_CM = 40000.0 -- 400 m: inside this the drone steps at 10 Hz
-local FAR_HOP_HZ_DEFAULT = 2.0  -- 180 m/s transit beyond NEAR_ANCHOR_CM; slower is
-                                -- safer (fewer reliable RPCs/s and slower level-
-                                -- visibility churn) and reads better on the map
-local FAR_HOP_HZ_MIN, FAR_HOP_HZ_MAX = 0.5, 10.0
-local far_hop_hz = FAR_HOP_HZ_DEFAULT
+-- 10 Hz everywhere (900 m/s), operator-tunable live. 25 Hz was the rate that
+-- overflowed the channel's reliable buffer and silently dropped the client; 10 Hz
+-- is 2.5x below it. Slower is available via POST /api/command drone_transit if a
+-- km-scale sweep ever proves too much.
+local HOP_HZ_DEFAULT = 10.0
+local HOP_HZ_MIN, HOP_HZ_MAX = 0.5, 25.0
+local hop_hz = HOP_HZ_DEFAULT
 local DEADBAND_CM = 500.0     -- 5 m (avoid RPC spam when stationary)
 local RESTABILIZE_DELAY_S = 0.25
 local ARM_WAIT_TIMEOUT_S = 1.5
@@ -356,19 +354,19 @@ function M.set_enabled(enabled)
   return M.status()
 end
 
---- Set the far-transit hop rate (Hz). Each hop is one FUNC_NetReliable RPC of up
---- to 90 m, so the rate is the only lever on reliable traffic during a km-scale
---- catch-up: slower = fewer RPCs/s and slower level-visibility churn.
+--- Set the hop rate (Hz), applied at every distance. Each hop is one
+--- FUNC_NetReliable RPC of up to 90 m, so the rate is the only lever on reliable
+--- traffic: slower = fewer RPCs/s and slower level-visibility churn.
 ---@param hz number|string
 ---@return boolean ok
 ---@return table|string status_or_error
 function M.set_transit_hz(hz)
   local v = tonumber(hz)
   if not v then return false, "invalid rate" end
-  if v < FAR_HOP_HZ_MIN or v > FAR_HOP_HZ_MAX then
-    return false, string.format("rate must be %.1f-%.1f Hz", FAR_HOP_HZ_MIN, FAR_HOP_HZ_MAX)
+  if v < HOP_HZ_MIN or v > HOP_HZ_MAX then
+    return false, string.format("rate must be %.1f-%.1f Hz", HOP_HZ_MIN, HOP_HZ_MAX)
   end
-  far_hop_hz = v
+  hop_hz = v
   if type(_G.RACECAM_TRACE_NOTE) == "function" then
     pcall(_G.RACECAM_TRACE_NOTE, string.format("DA transit_hz=%.2f (%.0f m/s)", v, MAX_HOP_CM * v / 100))
   end
@@ -551,12 +549,12 @@ function M.tick(core, armed)
     -- is what changes, because each hop is a FUNC_NetReliable RPC and a fast
     -- sweep of a km-scale distance overflows the channel's reliable buffer and
     -- silently closes the connection. Far transit is 5 Hz = 450 m/s.
-    local hop_interval = (dist > NEAR_ANCHOR_CM) and (1.0 / far_hop_hz) or HOP_INTERVAL_S
-    S.catching = dist > NEAR_ANCHOR_CM
+    local hop_interval = 1.0 / hop_hz
+    S.catching = dist > 40000.0
     if S.catching then
       S.reason = string.format("catching up %.1f km - %.0f m/s, ETA %.0f s",
-        dist / 100000, (MAX_HOP_CM * far_hop_hz) / 100,
-        math.ceil(dist / MAX_HOP_CM) / far_hop_hz)
+        dist / 100000, (MAX_HOP_CM * hop_hz) / 100,
+        math.ceil(dist / MAX_HOP_CM) / hop_hz)
     end
     if (now - S.last_move_t) >= hop_interval - 1e-6 and dist > DEADBAND_CM then
       local nx, ny, nz
@@ -632,8 +630,8 @@ function M.status()
     move_calls = S.move_calls,
     destroy_calls = S.destroy_calls,
     rpc_errors = S.rpc_errors,
-    transit_hz = far_hop_hz,
-    transit_mps = math.floor(MAX_HOP_CM * far_hop_hz / 100 + 0.5),
+    transit_hz = hop_hz,
+    transit_mps = math.floor(MAX_HOP_CM * hop_hz / 100 + 0.5),
   }
 end
 

@@ -265,11 +265,11 @@ hook_cb({ get = function() return fake_pc end }, { get = function() return d end
 advance(0.01); DA.tick(fake_core, true)   -- seeds S.cur, no hop yet
 local base = #moves
 
-advance(0.40); DA.tick(fake_core, true)   -- 0.41 s: still inside the 0.5 s window
-assert(#moves == base, "far band must not hop before its interval, got " .. tostring(#moves - base))
+advance(0.05); DA.tick(fake_core, true)   -- 0.06 s: inside the 10 Hz window
+assert(#moves == base, "must not hop before its interval, got " .. tostring(#moves - base))
 
-advance(0.15); DA.tick(fake_core, true)   -- 0.56 s: one hop
-assert(#moves == base + 1, "far band must hop once per interval, got " .. tostring(#moves - base))
+advance(0.06); DA.tick(fake_core, true)   -- 0.12 s: one hop
+assert(#moves == base + 1, "must hop once per interval, got " .. tostring(#moves - base))
 print("OK_MID_TRANSIT")
 '''
         self.assertIn("OK_MID_TRANSIT", _run_lua(code))
@@ -296,15 +296,15 @@ hook_cb({ get = function() return fake_pc end }, { get = function() return d end
 advance(0.01); DA.tick(fake_core, true)
 local base = #moves
 
--- Default far-transit rate is 2 Hz (180 m/s)
-assert(DA.status().transit_hz == 2.0, "default far transit must be 2 Hz, got " .. tostring(DA.status().transit_hz))
+-- One rate for every distance: 10 Hz (900 m/s)
+assert(DA.status().transit_hz == 10.0, "default rate must be 10 Hz, got " .. tostring(DA.status().transit_hz))
 
 -- Jump the shot 3 km away
 DA.update_target({ 300000.0, 0.0, 0.0 })
-advance(0.30); DA.tick(fake_core, true)
-assert(#moves == base, "far transit must not hop before 0.5 s, got " .. tostring(#moves - base))
-advance(0.25); DA.tick(fake_core, true)
-assert(#moves == base + 1, "far transit must hop at 2 Hz, got " .. tostring(#moves - base))
+advance(0.05); DA.tick(fake_core, true)
+assert(#moves == base, "far transit must not hop before 0.1 s, got " .. tostring(#moves - base))
+advance(0.06); DA.tick(fake_core, true)
+assert(#moves == base + 1, "far transit must hop at 10 Hz, got " .. tostring(#moves - base))
 assert(#destroys == 0, "a far shot must keep its drone, got " .. tostring(#destroys) .. " destroys")
 assert(DA.status().state == "catching_up", "state must report catching_up, got " .. tostring(DA.status().state))
 assert(string.find(DA.status().reason, "catching up") ~= nil,
@@ -316,9 +316,9 @@ assert(math.abs(last.X - 9000.0) < 1.0 or last.X > 0.0, "hop must advance toward
 
 -- Sustained transit must stay at the configured rate
 local t0 = #moves
-for i = 1, 10 do advance(0.25); DA.tick(fake_core, true) end
-local per_s = (#moves - t0) / 2.5
-assert(per_s <= 2.4, "far transit must stay near 2 Hz, got " .. tostring(per_s))
+for i = 1, 10 do advance(0.10); DA.tick(fake_core, true) end
+local per_s = (#moves - t0) / 1.0
+assert(per_s <= 10.5, "transit must stay near 10 Hz, got " .. tostring(per_s))
 
 -- The operator can dial it live (clamped)
 local ok_r, _ = DA.set_transit_hz(4)
