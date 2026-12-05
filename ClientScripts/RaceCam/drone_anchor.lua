@@ -33,9 +33,11 @@ local HOP_INTERVAL_S = 0.10   -- 10 Hz, not 25: a km-scale catch-up used to be a
                               -- sustained reliable-RPC burst; halving the rate
                               -- halves the burst without changing the path.
 local MAX_HOP_CM = 9000.0     -- 90 m (server cap is 100 m per RPC)
-local MAX_ANCHOR_CM = 40000.0 -- 400 m from the pawn: beyond this the drone cannot
-                              -- be placed near the camera cheaply, so release it
-                              -- instead of hopping (see the step block).
+local NEAR_ANCHOR_CM = 40000.0 -- 400 m: inside this the drone steps at 10 Hz
+local HOP_INTERVAL_FAR_S = 0.20 -- 5 Hz transit between 400 m and MAX_ANCHOR_CM
+local MAX_ANCHOR_CM = 100000.0 -- 1 km from the pawn: beyond this the drone cannot
+                              -- be placed near the camera cheaply, and sweeping it
+                              -- there churns level-visibility traffic, so release.
 local DEADBAND_CM = 500.0     -- 5 m (avoid RPC spam when stationary)
 local RESTABILIZE_DELAY_S = 0.25
 local ARM_WAIT_TIMEOUT_S = 1.5
@@ -502,7 +504,12 @@ function M.tick(core, armed)
   end
 
   -- Step toward active camera position in <= 90 m hops via ServerSetDroneMovement.
-  if S.target and S.cur and (now - S.last_move_t >= HOP_INTERVAL_S - 1e-6) then
+  -- ServerSetDroneMovement is a FUNC_NetReliable RPC and the connection dies
+  -- silently on UChannel ClientReliableBufferOverflow (512 bunches), not on any
+  -- anti-cheat: sweeping 14 km at 25 Hz is ~158 reliable RPCs plus the level
+  -- visibility churn they drag along, which is what closed the session. So the
+  -- transit rate is now paced by distance instead of being flat 25 Hz.
+  if S.target and S.cur then
     local dx = S.target.X - S.cur.X
     local dy = S.target.Y - S.cur.Y
     local dz = S.target.Z - S.cur.Z
@@ -511,8 +518,7 @@ function M.tick(core, armed)
       -- The drone cannot be placed at the target: ServerSpawnDrone(InDroneKey,
       -- InDroneItemKey) takes no location and AMTDrone exposes no teleport RPC,
       -- so a pawn-anchored drone can only reach a distant camera by hopping -
-      -- exactly the RPC burst we must not send for a km-scale shot switch.
-      -- Release it and say why; re-arming spawns a fresh one.
+      -- exactly the reliable-RPC burst that closes the connection.
       if type(_G.RACECAM_TRACE_NOTE) == "function" then
         pcall(_G.RACECAM_TRACE_NOTE, string.format("DA release_far %.0fm hops=%d",
           dist / 100, math.ceil(dist / MAX_HOP_CM)))
@@ -529,7 +535,8 @@ function M.tick(core, armed)
         dist / 100, math.ceil(dist / MAX_HOP_CM))
       return
     end
-    if dist > DEADBAND_CM then
+    local hop_interval = (dist > NEAR_ANCHOR_CM) and HOP_INTERVAL_FAR_S or HOP_INTERVAL_S
+    if (now - S.last_move_t) >= hop_interval - 1e-6 and dist > DEADBAND_CM then
       local nx, ny, nz
       if dist <= MAX_HOP_CM then
         nx, ny, nz = S.target.X, S.target.Y, S.target.Z

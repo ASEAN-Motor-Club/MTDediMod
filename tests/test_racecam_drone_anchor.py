@@ -241,6 +241,34 @@ print("OK_LIFECYCLE")
 '''
         self.assertIn("OK_LIFECYCLE", _run_lua(code))
 
+    def test_mid_range_transit_hops_at_five_hz(self) -> None:
+        """Between 400 m and 1 km the anchor must transit at 5 Hz, not 10 Hz.
+
+        Reliability matters more than smoothness here: each hop is a
+        FUNC_NetReliable RPC, and an unbounded burst overflows the channel's
+        reliable buffer, which closes the session.
+        """
+        code = BASE_PRELUDE.replace("__REPO_ROOT__", str(REPO)) + r'''
+DA.set_enabled(true)
+DA.update_target({ 70000.0, 0.0, 0.0 }) -- 700 m: far band
+DA.tick(fake_core, true)
+
+local d = make_drone(0, 0, 0)
+fake_pc.Drone = d
+cur_vt = d
+hook_cb({ get = function() return fake_pc end }, { get = function() return d end })
+advance(0.01); DA.tick(fake_core, true)   -- seeds S.cur, no hop yet
+local base = #moves
+
+advance(0.10); DA.tick(fake_core, true)   -- too soon for 5 Hz
+assert(#moves == base, "far band must not hop at 10 Hz, got " .. tostring(#moves - base))
+
+advance(0.11); DA.tick(fake_core, true)   -- 0.21 s elapsed: one hop
+assert(#moves == base + 1, "far band must hop at 5 Hz, got " .. tostring(#moves - base))
+print("OK_MID_TRANSIT")
+'''
+        self.assertIn("OK_MID_TRANSIT", _run_lua(code))
+
     def test_far_target_releases_anchor_without_hop_burst(self) -> None:
         """A shot kilometres from the pawn must not generate a hop burst.
 
