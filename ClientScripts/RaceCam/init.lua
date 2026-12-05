@@ -201,12 +201,11 @@ function M.set_director_mode(mode)
         -- Both auto modes own target selection; disengage Follow Leader so
         -- automation_tick() does not fight the director for P1.
         M.follow_leader = false
-        if normalized == "heli" then
-            -- full -> heli must not inherit full-mode target_since / EMA state.
-            -- Without this reset the first heli cut is delayed up to 10 s.
-            if M.director and type(M.director.reset) == "function" then
-                pcall(function() M.director:reset() end)
-            end
+        -- Reset on entry to EVERY autonomous mode (not just off): inheriting
+        -- the previous mode's target_since/EMA state makes the first decision
+        -- depend on a mode the operator already left.
+        if M.director and type(M.director.reset) == "function" then
+            pcall(function() M.director:reset() end)
         end
     elseif normalized == "off" then
         M.director_reason = ""
@@ -461,11 +460,22 @@ local function vec_xyz(v)
     return { x = x, y = y, z = z }
 end
 
+local function is_callable(v)
+    -- UE4SS exposes bound UFunctions as callable *userdata*, not functions;
+    -- a `type(v) == "function"` guard is false on a real client and silently
+    -- skips the call, which is how drive-by position reads come back nil.
+    local t = type(v)
+    return t == "function" or t == "userdata"
+end
+
 local function actor_pos(obj)
     if not obj then return nil end
     local ok, v = pcall(function()
-        if type(obj.K2_GetActorLocation) == "function" then return obj:K2_GetActorLocation() end
-        if type(obj.GetActorLocation) == "function" then return obj:GetActorLocation() end
+        if is_callable(obj.K2_GetActorLocation) then return obj:K2_GetActorLocation() end
+        if is_callable(obj.GetActorLocation) then return obj:GetActorLocation() end
+        if obj.RootComponent and obj.RootComponent.RelativeLocation ~= nil then
+            return obj.RootComponent.RelativeLocation
+        end
         if obj.Location ~= nil then return obj.Location end
         return nil
     end)
@@ -476,7 +486,7 @@ end
 local function actor_speed(obj)
     if not obj then return 0 end
     local ok, v = pcall(function()
-        if type(obj.GetVelocity) == "function" then return obj:GetVelocity() end
+        if is_callable(obj.GetVelocity) then return obj:GetVelocity() end
         return obj.Velocity
     end)
     local vel = ok and vec_xyz(v) or nil
@@ -529,17 +539,35 @@ local function sample_cars(e, now)
         end)
         if ok and type(n) == "string" and n ~= "" then name = n end
         if not name or seen[name] then return end
-        seen[name] = true
         -- Prefer the seated vehicle actor so both position and velocity reflect
         -- the moving car rather than an attached driver capsule.
-        local pose_obj, in_vehicle = obj, nil
-        if streamed_in and type(e.seated_vehicle) == "function" then
-            local okv, veh = pcall(function() return e:seated_vehicle(obj) end)
-            if okv and veh then pose_obj, in_vehicle = veh, true end
+        local pose_obj, in_vehicle = obj, false
+        if streamed_in then
+            if type(e.seated_vehicle) == "function" then
+                -- seated_vehicle(p) is a PLAIN function. A colon call passes
+                -- the engine table as the pawn, returns nil forever, and
+                -- silently kills in_vehicle for every seated driver.
+                local okv, veh = pcall(function() return e.seated_vehicle(obj) end)
+                if okv and veh then pose_obj, in_vehicle = veh, true end
+            end
+            -- A driving player's PawnPrivate IS the AMTVehicle, so
+            -- seated_vehicle() has nothing to unwrap. Detect that directly or
+            -- every driving player scores as on foot.
+            if not in_vehicle and type(e.is_vehicle_actor) == "function" then
+                local okd, isveh = pcall(function() return e.is_vehicle_actor(obj) end)
+                if okd and isveh == true then in_vehicle = true end
+            end
         end
         local pos = actor_pos(pose_obj) or actor_pos(obj)
+        if not pos then
+            -- Do NOT claim the name: the PlayerState pass below still carries a
+            -- coarse PlayerState.Location for this player, and a row without a
+            -- position is dropped by the director anyway.
+            return
+        end
+        seen[name] = true
         local spd = actor_speed(pose_obj)
-        if spd < 1.0 and pos and now then
+        if spd < 1.0 and now then
             local prev = prev_car_pos[name]
             if prev and prev.pos and now > prev.t then
                 local dt = now - prev.t
@@ -1073,5 +1101,14 @@ function M.Start()
         tostring(pid), #(plan.shots or {}), tostring(hok), tostring(herr), Paths.data_dir())
     return hok
 end
+
+--- Test/diagnostic seam: the roster sampler and the UE4SS callable guard are
+--- local functions, and the integration bugs that matter (colon vs dot calls,
+--- userdata UFunctions, a position-less pawn shadowing its PlayerState) only
+--- show up through the real sampler. Exposed read-only for the Lua harness.
+M._test_sample_cars = sample_cars
+M._test_actor_pos = actor_pos
+M._test_actor_speed = actor_speed
+M._test_is_callable = is_callable
 
 return M

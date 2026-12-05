@@ -456,48 +456,52 @@ end
 -- Score every eligible free-roam player and follow the best smoothed score.
 -- Group proximity, being in a vehicle and moving are the priorities; AFK and
 -- the operator's own car are only used when nobody else is available.
-function D:_choose_target_heli(snap, now)
-  local cars = type(snap.cars) == "table" and snap.cars or nil
-  if not cars then return nil, "no targets" end
 
-  -- Two separate pools on purpose:
-  --   pool  = everyone with a position who is not the operator and not AFK.
-  --           Used ONLY for neighbour counting, so a group is still detected
-  --           when its members are outside network relevancy.
-  --   names = players the camera may actually follow. Streamed-in first
-  --           (60 Hz, frameable), then remote-only, then AFK/self as a last
-  --           resort. A big remote cluster can never steal the shot from a
-  --           streamed-in player just because it has more bodies.
-  local all, pool = {}, {}
+-- Tier split shared by the scorer and the liveness gate in _step_heli. Two
+-- separate copies drift: one re-opens the "stream-in looks like a disconnect"
+-- early cut, the other disables the floor in an all-AFK lobby.
+--   pool      = everyone with a position, not the operator, not AFK. Neighbour
+--               counting only, so a group is still detected when its members
+--               are outside network relevancy.
+--   streamed  = frameable at 60 Hz, the only normal selection tier.
+--   remote    = positioned but out of relevancy; framing is degraded.
+--   idle      = AFK players and the operator, the last resort.
+--   idle_only = nobody else is available, so "AFK" stops being a reason to
+--               switch early.
+local function heli_tiers(cars, self_name)
+  local all, pool, streamed, remote, idle = {}, {}, {}, {}, {}
   for name, c in pairs(cars) do
     if type(name) == "string" and name ~= "" and type(c) == "table"
        and type(c.pos) == "table" then
       all[#all + 1] = name
-      if name ~= snap.self_name and c.afk ~= true then
+      if name ~= self_name and c.afk ~= true then
         pool[#pool + 1] = name
+        if c.streamed_in == true then streamed[#streamed + 1] = name
+        else remote[#remote + 1] = name end
+      else
+        idle[#idle + 1] = name
       end
     end
   end
-  table.sort(all)
-  table.sort(pool)
+  for _, t in ipairs({ all, pool, streamed, remote, idle }) do table.sort(t) end
+  return {
+    all = all, pool = pool, streamed = streamed, remote = remote, idle = idle,
+    idle_only = (#streamed == 0 and #remote == 0),
+  }
+end
 
-  local streamed, remote, idle = {}, {}, {}
-  for _, name in ipairs(all) do
-    local c = cars[name]
-    if name ~= snap.self_name and c.afk ~= true then
-      if c.streamed_in == true then streamed[#streamed + 1] = name
-      else remote[#remote + 1] = name end
-    else
-      idle[#idle + 1] = name
-    end
-  end
+function D:_choose_target_heli(snap, now)
+  local cars = type(snap.cars) == "table" and snap.cars or nil
+  if not cars then return nil, "no targets" end
 
-  local names, relaxed = streamed, nil
+  local T = heli_tiers(cars, snap.self_name)
+  local pool = T.pool
+  local names, relaxed = T.streamed, nil
   if #names == 0 then
-    names = remote
+    names = T.remote
     relaxed = "remote only"
     if #names == 0 then
-      names = idle
+      names = T.idle
       relaxed = nil
       if #names == 0 then return nil, "no players" end
       local all_afk = true
@@ -534,12 +538,29 @@ function D:_choose_target_heli(snap, now)
   end
 
   -- dt-invariant weighted average: score = (1-alpha)*prev + alpha*instant.
+  -- A player seen for the first time is seeded from the MEAN of the candidates
+  -- that are already smoothed, not from its raw instantaneous score: in free
+  -- roam players drop in and out of the ~300-500 m relevancy bubble constantly,
+  -- so alpha = 1 on every re-entry lets a one-tick spike win the shot the
+  -- moment the floor expires.
   local dt = self.heli_last and math.max(0.0, math.min(now - self.heli_last, 5.0)) or nil
   self.heli_last = now
   local alpha = dt and (1.0 - math.exp(-dt / self.heli_ema_tau_s)) or 1.0
+  local seed_sum, seed_n = 0.0, 0
   for _, name in ipairs(names) do
     local prev = self.heli_ema[name]
-    self.heli_ema[name] = prev and (prev + alpha * (inst[name] - prev)) or inst[name]
+    if prev then seed_sum, seed_n = seed_sum + prev, seed_n + 1 end
+  end
+  local seed = (seed_n > 0) and (seed_sum / seed_n) or nil
+  for _, name in ipairs(names) do
+    local prev = self.heli_ema[name]
+    if prev then
+      self.heli_ema[name] = prev + alpha * (inst[name] - prev)
+    elseif seed then
+      self.heli_ema[name] = seed + alpha * (inst[name] - seed)
+    else
+      self.heli_ema[name] = inst[name]   -- nothing to blend with yet
+    end
     self.heli_seen[name] = now
   end
   for name, t in pairs(self.heli_seen) do
@@ -552,10 +573,12 @@ function D:_choose_target_heli(snap, now)
   local cur = self.target
   -- Liveness, NOT pool membership: a live target that merely dropped out of the
   -- candidate tier (e.g. a remote player while someone else streams in) must
-  -- still hold the 10 s floor. Only AFK/disconnect may cut early.
+  -- still hold the 10 s floor. Only AFK/disconnect may cut early — and in an
+  -- idle-only lobby (all-AFK / operator alone) AFK is the only tier there is,
+  -- so it stops being an early-cut reason and the floor applies again.
   local cur_car = cur ~= nil and type(cars[cur]) == "table" and cars[cur] or nil
   local cur_ok = cur_car ~= nil and type(cur_car.pos) == "table"
-                 and cur_car.afk ~= true
+                 and (T.idle_only or cur_car.afk ~= true)
   local best, best_v = nil, -math.huge
   for _, name in ipairs(names) do
     local v = self.heli_ema[name] or 0.0
@@ -586,6 +609,16 @@ end
 
 -- One Auto Heli decision. The Heli shot is locked; only the target rotates.
 function D:_step_heli(snap, now, override_s)
+  -- Free-roam only. During an event the race director owns target and shot
+  -- choice; scoring players as if nobody were racing would pin Heli on a
+  -- random driver and silently drop the race-aware path, so refuse and say why.
+  local state = snap.event_state
+  if state ~= nil and state ~= "LOBBY" then
+    return { target = nil, shot = nil,
+             reason = "event running (" .. tostring(state) .. ") — Auto Heli is free-roam only",
+             next_cut_in = 0.0, override_s = override_s or 0.0 }
+  end
+
   -- Without the Heli shot this mode cannot do its job. Do NOT rotate targets
   -- while some other camera is live — that would be auto-follow with the wrong
   -- shot, which is worse than no automation at all.
@@ -598,12 +631,15 @@ function D:_step_heli(snap, now, override_s)
   -- disconnected target: the confirmed rule is immediate switch on either.
   -- _sync_current leaves self.target at the old name when the engine clears
   -- snap.current_target after a disconnect, so prefer it for the liveness test.
+  local cars_t = type(snap.cars) == "table" and snap.cars or {}
+  local T = heli_tiers(cars_t, snap.self_name)
   local cur = self.target or snap.current_target
   local cur_ineligible = false
   if cur then
-    local c = type(snap.cars) == "table" and snap.cars[cur] or nil
+    local c = cars_t[cur]
     if type(c) == "table" then
-      cur_ineligible = (c.afk == true) or type(c.pos) ~= "table"
+      cur_ineligible = type(c.pos) ~= "table"
+                       or (c.afk == true and not T.idle_only)
     else
       cur_ineligible = true          -- no longer in the roster: disconnected
     end

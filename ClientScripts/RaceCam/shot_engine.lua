@@ -367,6 +367,45 @@ local function seated_vehicle(p)
 end
 E.seated_vehicle = seated_vehicle
 
+-- True when the actor IS a vehicle, not a character sitting inside one.
+-- A driving player's PlayerState.PawnPrivate is the AMTVehicle itself, so
+-- seated_vehicle() has nothing to unwrap and returns nil; callers that only
+-- consult seated_vehicle() therefore report every driving player as on foot.
+local VEHICLE_CLASS_DEPTH = 8
+
+-- Returns has_needle, resolved. `resolved == false` means the class chain
+-- could not be walked at all, so the caller must not read the first value.
+local function class_chain_has(a, needle)
+  local ok, hit = pcall(function()
+    local cls = a:GetClass()
+    for _ = 1, VEHICLE_CLASS_DEPTH do
+      if not cls then return nil end
+      local n = cls:GetFName()
+      if is_callable(n and n.ToString) then n = n:ToString() end
+      if type(n) == "string" and n:find(needle, 1, true) then return true end
+      cls = cls:GetSuperClass()
+    end
+    return false
+  end)
+  if ok and hit ~= nil then return hit == true, true end
+  return false, false
+end
+
+local function is_vehicle_actor(a)
+  if not a then return false end
+  local hit, resolved = class_chain_has(a, "Vehicle")
+  if resolved then return hit end
+  -- Class walk unavailable: fall back to "exposes no character-only member".
+  local ok, res = pcall(function()
+    if is_callable(a.GetVehicle) then return false end
+    if a.Net_Seat ~= nil then return false end
+    return true
+  end)
+  return ok and res == true
+end
+E.is_vehicle_actor = is_vehicle_actor
+E.class_chain_has = class_chain_has
+
 -- The actor whose world transform represents the contestant: the vehicle root
 -- when seated, otherwise the MTPlayerCharacter_C pawn itself.
 local function pose_actor(p)

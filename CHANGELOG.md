@@ -614,6 +614,13 @@ Re-release for test container deployment (no server-side code changes since rc5)
 #### Added
 - Auto Heli: a fourth Auto Director mode for free roam. It keeps the Heli shot locked and rotates the followed driver on a time-weighted activity score (nearby group, in a vehicle, moving, not `bAFK`), changing target at most once every 10 s with immediate switch on AFK/disconnect. Streamed-in players are preferred as targets while out-of-relevancy neighbours still count toward the group score. The panel badge shows the winning factors and the next-cut countdown.
 
+#### Fixed
+- Auto Heli now refuses to run while an event is loaded instead of silently replacing the race director: it rotates nothing and names the reason, so a free-roam mode can never take over a race.
+- The roster sampler no longer loses driving players: a player whose `PawnPrivate` is an `AMTVehicle` is reported as `in_vehicle` (previously always false), a character-only probe is no longer called as a method, and pawn positions are read through UE4SS `userdata` UFunctions instead of a `type(v) == "function"` guard that is never true on a live client.
+- A pawn whose pose cannot be read no longer shadows its own `PlayerState`: the row degrades to the coarse ~1.5 Hz position instead of dropping out of the roster entirely.
+- Auto Heli seeds a newly seen player from the mean of the already-smoothed candidates instead of its raw instantaneous score, so someone driving back into network relevancy can no longer win the shot on a one-tick spike.
+- Auto Heli keeps its 10 s floor and the manual target override in an all-AFK lobby, where previously every candidate counted as ineligible and both gates were off by construction.
+
 ### [client/v0.6.3] - 2026-11-29
 
 #### Added

@@ -56,7 +56,7 @@ Double-click **`Install-AMCAdminMod.bat`** inside the Admin Mod zip. The install
 
 > The offline Python plan builder in §4 still works for hand-tuned, repeatable broadcasts, but it is **optional**: paths 1–4 above cover every event without running Python on the game PC.
 
-5. **Auto Heli (free roam)** — With no event running, click **Auto Heli** in the Auto row. It holds the Heli shot and rotates between active players, preferring groups, players in vehicles and players who are moving, never `bAFK`. The target changes at most once every 10 s (AFK/disconnect switches immediately). The badge names the winning factors and the next-cut countdown.
+5. **Auto Heli (free roam)** — With no event running, click **Auto Heli** in the Auto row. It holds the Heli shot and rotates between active players, preferring groups, players in vehicles and players who are moving, never `bAFK`. The target changes at most once every 10 s (AFK/disconnect switches immediately). The badge names the winning factors and the next-cut countdown. While an event is running the mode rotates nothing and says so: use **Auto Full** for races. Its `bAFK` filter is best-effort — if AFK players still get picked, client-side replication of that flag has not been confirmed on this build. A badge reading `remote only` means no candidate is streamed in, so positions arrive at ~1.5 Hz; that is framing degradation, not a smoothing fault (the Drone Anchor, when enabled, fixes it).
 
 ---
 
