@@ -2242,6 +2242,113 @@ assert(cars.Ghost.streamed_in == false, "fallback row must be marked remote")
 print("SAMPLER_OK drove=" .. tostring(#PAWNS) .. " rows=" .. tostring(#cars))
 '''
 
+# Roster gate: a panel click carries a name that was true up to 1.5 s ago. The
+# HTTP layer must refuse a name that has since left the roster before any UE4SS
+# object resolution happens -- resolving a dead name walks PlayerArray UObjects
+# that can die mid-walk and fault inside UE4SS ProcessEvent (uncatchable).
+ROSTER_GATE_PRELUDE = r'''
+local DATA_DIR = "__DATA_DIR__"
+local ROOT = "__REPO_ROOT__/ClientScripts"
+package.path = ROOT .. "/?.lua;" .. ROOT .. "/?/init.lua;" .. package.path
+
+local real_getenv = os.getenv
+os.getenv = function(k)
+  if k == "RACECAM_DIR" then return DATA_DIR end
+  return real_getenv(k)
+end
+
+RequireSafe = function() return nil end
+CreateInvalidObject = function() return { IsValid = function() return false end } end
+FindAllOf = function() return {} end
+FindFirstOf = function() return nil end
+StaticFindObject = function() return nil end
+GetCachedWorld = function() return CreateInvalidObject() end
+LogOutput = function() end
+LoopInGameThreadWithDelay = function() return true end
+LoopInGameThreadAfterFrames = function() return true end
+IsValid = function(o) return o ~= nil end
+GetMyPlayerController = function() return { IsValid = function() return true end } end
+package.preload["socket"] = function()
+  return { bind = function() error("socket.bind must not be called in this test") end }
+end
+package.loaded["JsonParser"] = (function()
+  local function encode(v)
+    if type(v) == "table" then
+      if #v > 0 then
+        local parts = {}
+        for _, x in ipairs(v) do parts[#parts + 1] = encode(x) end
+        return "[" .. table.concat(parts, ",") .. "]"
+      end
+      local keys = {}
+      for k in pairs(v) do keys[#keys + 1] = k end
+      table.sort(keys)
+      local parts = {}
+      for _, k in ipairs(keys) do
+        parts[#parts + 1] = '"' .. tostring(k) .. '":' .. encode(v[k])
+      end
+      return "{" .. table.concat(parts, ",") .. "}"
+    elseif type(v) == "string" then
+      return '"' .. v:gsub("\\", "\\\\"):gsub('"', '\\"') .. '"'
+    end
+    return tostring(v)
+  end
+  return { stringify = encode, parse = function() return nil end, null = {} }
+end)()
+
+local Paths = require("RaceCam/paths")
+local Http = require("RaceCam/http")
+local tok = Paths.ensure_token()
+assert(type(tok) == "string" and #tok == 64, "token setup failed")
+
+local function post(path, json)
+  return Http._make_response({
+    method = "POST", path = path,
+    headers = { ["x-racecam-token"] = tok, ["content-type"] = "application/json" },
+    body = json,
+  })
+end
+local function status(resp) return tonumber(resp:match("^HTTP/1.1 (%d+)")) end
+local function body(resp) return resp:match("\r\n\r\n(.*)$") or "" end
+local function has(hay, needle) return hay:find(needle, 1, true) ~= nil end
+
+local calls = {}
+local ROSTER = { "sangre0", "[R] RanRAN", "[L11] MrMoo6000" }
+_G.RACECAM_SHOTS = {
+  log = function() end,
+  list_targets = function(_, _allow_slow) return ROSTER end,
+  set_target_by_name = function(_, name)
+    calls[#calls + 1] = name
+    return true, "target " .. name
+  end,
+}
+
+-- A live name goes through and resolves exactly once.
+local r = post("/api/target", '{"name":"sangre0"}')
+assert(status(r) == 200, "live target must succeed: " .. tostring(status(r)) .. " " .. body(r))
+assert(#calls == 1 and calls[1] == "sangre0", "live target must resolve once")
+
+-- A name that has left the roster must be refused, and never resolved.
+r = post("/api/target", '{"name":"GoneDriver"}')
+assert(status(r) == 400, "stale target must be refused: " .. tostring(status(r)))
+assert(has(body(r), "target not in roster"), "stale target reason: " .. body(r))
+assert(#calls == 1, "stale target must not reach set_target_by_name: " .. tostring(#calls))
+
+-- The /api/command select path is gated too.
+local c = post("/api/command", '{"cmd":"select","args":"GoneDriver"}')
+assert(has(body(c), "target not in roster"), "select must refuse a stale name: " .. body(c))
+assert(#calls == 1, "select must not reach set_target_by_name for a stale name")
+c = post("/api/command", '{"cmd":"select","args":"sangre0"}')
+assert(#calls == 2 and calls[2] == "sangre0", "select must resolve a live name: " .. body(c))
+
+-- Builds without the roster API keep working (guard must not block).
+_G.RACECAM_SHOTS.list_targets = nil
+r = post("/api/target", '{"name":"Anything"}')
+assert(status(r) == 200 and #calls == 3, "missing roster API must not block: "
+       .. tostring(status(r)))
+
+print("ROSTER_GATE_OK")
+'''
+
 
 class RaceCamLuaTests(unittest.TestCase):
     @classmethod
@@ -2928,6 +3035,38 @@ print("PLAYER_ARRAY_ROSTER_OK count=3 upgraded=true")
     def test_lua_sample_cars_integration(self) -> None:
         """sample_cars() against the real shot_engine helpers and UE4SS userdata."""
         self._run_sampler_harness()
+
+    def _run_harness_with(self, prelude: str, token: str, prefix: str) -> None:
+        """Run a standalone Lua prelude that loads real modules with stubs."""
+        tmpdir = Path(tempfile.mkdtemp(prefix=f"racecam_{prefix}_", dir=SCRATCH))
+        try:
+            harness = prelude.replace("__DATA_DIR__", str(tmpdir)).replace(
+                "__REPO_ROOT__", str(REPO)
+            )
+            harness_path = tmpdir / "harness.lua"
+            harness_path.write_text(harness, encoding="utf-8")
+            wrapper_path = tmpdir / f"run_{tmpdir.name}.sh"
+            wrapper_path.write_text(
+                "#!/usr/bin/env bash\nset -u\n"
+                f'nix shell nixpkgs#lua5_4 -c lua "{harness_path}"\n',
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [str(HOSTRUN), str(wrapper_path)],
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            self.assertEqual(
+                0, proc.returncode, f"{prefix} harness failed:\n{proc.stdout}\n{proc.stderr}"
+            )
+            self.assertIn(token, proc.stdout, f"{proc.stdout}\n{proc.stderr}")
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_lua_target_roster_gate(self) -> None:
+        """A panel click for a name that already left the roster is refused."""
+        self._run_harness_with(ROSTER_GATE_PRELUDE, "ROSTER_GATE_OK", "rostergate")
 
 
 if __name__ == "__main__":

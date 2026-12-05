@@ -616,6 +616,7 @@ Re-release for test container deployment (no server-side code changes since rc5)
 
 #### Fixed
 - Auto Heli now refuses to run while an event is loaded instead of silently replacing the race director: it rotates nothing and names the reason, so a free-roam mode can never take over a race.
+- A panel driver click (or `select` command) for a name that has already left the roster is refused before any UE4SS object resolution, instead of walking `PlayerArray` for a player who disconnected since the panel fetched the list — the window that faults inside `UE4SS ProcessEvent` with an uncatchable access violation.
 - The roster sampler no longer loses driving players: a player whose `PawnPrivate` is an `AMTVehicle` is reported as `in_vehicle` (previously always false), a character-only probe is no longer called as a method, and pawn positions are read through UE4SS `userdata` UFunctions instead of a `type(v) == "function"` guard that is never true on a live client.
 - A pawn whose pose cannot be read no longer shadows its own `PlayerState`: the row degrades to the coarse ~1.5 Hz position instead of dropping out of the roster entirely.
 - Auto Heli seeds a newly seen player from the mean of the already-smoothed candidates instead of its raw instantaneous score, so someone driving back into network relevancy can no longer win the shot on a one-tick spike.
