@@ -150,14 +150,17 @@ local function record(fnName, ...)
 end
 
 --- RPCs that carry a player payment on the dedicated server.
---- ServerAddMoneyAndExpToParty is the funnel candidate: server-authoritative,
---- takes the party so one call covers every member. The rest are recorded so a
---- missing reason string is provable rather than assumed.
+--- Disassembly of the shipped server binary shows ServerAddMoneyAndExpToParty's
+--- vtable slot resolves to `ret 0` (dead stub on dedi); ...2 is alive but only
+--- mirrors a payment to OTHER party members and skips the earner. The Client*
+--- family is the delivery path: every credit handed to a player leaves the server
+--- as one of these, so they are the real observation points.
 local TARGETS = {
   "/Script/MotorTown.MotorTownPlayerController:ServerAddMoneyAndExpToParty",
   "/Script/MotorTown.MotorTownPlayerController:ServerAddMoneyAndExpToParty2",
   "/Script/MotorTown.MotorTownPlayerController:ServerAddCompanyMoney",
   "/Script/MotorTown.MotorTownPlayerController:ClientAddMoney",
+  "/Script/MotorTown.MotorTownPlayerController:ClientAddMoneyAndExp",
   "/Script/MotorTown.MotorTownPlayerController:ClientAddMoneyByProfitShare",
   "/Script/MotorTown.MotorTownPlayerController:ClientGiveReward",
 }
