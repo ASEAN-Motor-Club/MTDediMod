@@ -256,6 +256,62 @@ assert(e.target ~= tearing_down_pawn, "tearing-down pawn must be cleared")
 print("DISCONNECT_SAFE_OK")
 ''', "DISCONNECT_SAFE_OK", "disconnect")
 
+    def test_list_targets_skips_players_on_foot(self) -> None:
+        """The roster feeds the panel's contestant list and /api/target: a player
+        standing around on foot is not a contestant. A player with no streamed
+        pawn is kept - that is a culled far driver, exactly who this list exists
+        for."""
+        self._run(r'''
+local Presets = require("RaceCam/presets")
+local Engine = require("RaceCam/shot_engine")
+
+local function mk_class(name)
+  return {
+    GetFName = function() return fname(name) end,
+    GetSuperClass = function() return nil end,
+  }
+end
+local vehicle_class = mk_class("AMTVehicle")
+local character_class = mk_class("MTPlayerCharacter_C")
+
+local function pawn_with_class(cls, seated)
+  local p = mk_pawn("X", 9)
+  p.GetClass = function() return cls end
+  p.GetVehicle = function() return nil end
+  if seated then
+    local veh = mk_pawn("Seat", 8)
+    veh.GetClass = function() return vehicle_class end
+    p.GetVehicle = function() return veh end
+  end
+  return p
+end
+
+local driver = pawn_with_class(vehicle_class, false)   -- sits IN the car
+local ped    = pawn_with_class(character_class, false) -- standing on the verge
+local seated = pawn_with_class(character_class, true)  -- character in a car
+
+local gs = {
+  IsValid = function() return true end,
+  PlayerArray = {
+    mk_ps("Driver", driver),
+    mk_ps("Pedestrian", ped),
+    mk_ps("Seated", seated),
+    mk_ps("Remote", nil),
+  },
+}
+GetCachedWorld = function() return { IsValid = function() return true end, GameState = gs } end
+
+local e = Engine.new({ apply_pose = function() end, rehearsal = true }, Presets, { shots = {} }, nil)
+local roster = e:list_targets(true)
+local joined = table.concat(roster, ",")
+assert(not joined:find("Pedestrian", 1, true),
+  "a streamed player on foot must not be a target: " .. joined)
+assert(joined:find("Driver", 1, true), "a driving player must stay: " .. joined)
+assert(joined:find("Seated", 1, true), "a character seated in a car must stay: " .. joined)
+assert(joined:find("Remote", 1, true), "a culled far driver must stay: " .. joined)
+print("ON_FOOT_FILTER_OK")
+''', "ON_FOOT_FILTER_OK", "onfoot")
+
     def test_list_targets_ttl_cache_avoids_playerarray_rewalk(self) -> None:
         self._run(r'''
 local Presets = require("RaceCam/presets")

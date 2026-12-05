@@ -1348,15 +1348,24 @@ function E.list_targets(self, allow_slow_scan)
           local n = self:ps_name(ps)
           if n then
             local pawn = streamed_pawn(ps)
-            if pawn then
-              local key = obj_key(pawn)
-              if not near_seen[key] then
-                near_seen[key] = true
-                near[#near + 1] = n
+            -- Contestants are drivers. A streamed pawn that is neither a vehicle
+            -- nor seated in one is a player on foot (spectator, organiser, someone
+            -- waiting at the line) and does not belong in the target list. A player
+            -- with NO streamed pawn is unknown - culled far away - so keep it,
+            -- otherwise the far drivers this roster exists to target disappear.
+            local on_foot = pawn ~= nil and not is_vehicle_actor(pawn)
+              and seated_vehicle(pawn) == nil
+            if not on_foot then
+              if pawn then
+                local key = obj_key(pawn)
+                if not near_seen[key] then
+                  near_seen[key] = true
+                  near[#near + 1] = n
+                end
+              elseif not remote_seen[n] then
+                remote_seen[n] = true
+                remote[#remote + 1] = n
               end
-            elseif not remote_seen[n] then
-              remote_seen[n] = true
-              remote[#remote + 1] = n
             end
           end
         end
