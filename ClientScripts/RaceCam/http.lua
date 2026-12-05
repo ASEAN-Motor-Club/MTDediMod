@@ -316,7 +316,8 @@ local function selfplace_state()
   return '{"flying":' .. tostring(st.flying and true or false) ..
     ',"placed":' .. tostring(st.placed and true or false) ..
     ',"reasserts":' .. tostring(tonumber(st.reasserts) or 0) ..
-    ',"pos":' .. pos_json .. '}'
+    ',"loc_source":"' .. jstr(st.loc_source or "") .. '"' ..
+    ',"pos":' .. pos_json .. '}' 
 end
 
 --- Plain drone anchor status for /api/state. Never a UObject.

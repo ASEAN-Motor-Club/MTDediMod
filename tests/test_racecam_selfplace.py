@@ -145,6 +145,35 @@ print("OK_REASSERT")
 ''')
         self.assertIn("OK_REASSERT", out)
 
+    def test_place_prefers_the_followed_player_over_the_camera(self) -> None:
+        """The camera can orbit the subject or hold a stale pose; the broadcaster
+        belongs next to the player being covered, so the target wins."""
+        out = self._run(r'''
+local target_pawn = {
+  IsValid = function() return true end,
+  K2_GetActorLocation = function() return { X = 1111.0, Y = 2222.0, Z = 333.0 } end,
+}
+_G.RACECAM_SHOTS = { target = target_pawn, target_ps = nil, target_name = "subject" }
+
+local ok = SP.place()
+assert(ok == true, "place() must succeed")
+local t = teleports[1]
+assert(math.abs(t.loc.X - 1111.0) < 1.0 and math.abs(t.loc.Y - 2222.0) < 1.0,
+  "must teleport to the followed player, got " .. tostring(t.loc.X) .. "," .. tostring(t.loc.Y))
+assert(math.abs(t.loc.Z - (333.0 + 3000.0)) < 1.0, "altitude is added to the target position")
+assert(SP.status().loc_source == "target", "status must report the target source, got " .. tostring(SP.status().loc_source))
+
+-- With no resolvable target it falls back to the camera
+_G.RACECAM_SHOTS = nil
+SP.restore()
+assert(SP.place() == true, "fallback placement must succeed")
+local t2 = teleports[2]
+assert(math.abs(t2.loc.X - 5000.0) < 1.0, "fallback must use the camera")
+assert(SP.status().loc_source == "camera", "status must report the camera source")
+print("OK_TARGET_PREFERENCE")
+''')
+        self.assertIn("OK_TARGET_PREFERENCE", out)
+
     def test_restore_returns_to_walking(self) -> None:
         out = self._run(r'''
 SP.place()

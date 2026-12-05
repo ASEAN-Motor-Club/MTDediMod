@@ -98,6 +98,37 @@ local function note(fmt, ...)
   if ok then pcall(_G.RACECAM_TRACE_NOTE, s) end
 end
 
+local function engine()
+  local e = _G.RACECAM_SHOTS
+  if type(e) == "table" then return e end
+  return nil
+end
+
+---Location of the player RaceCam is currently following, or nil.
+---This is the position that matters: the shot camera is often orbiting the
+---subject or holding a stale pose (TARGET LOST), so placing the broadcaster at
+---the camera can drop them nowhere near the player they are supposed to cover.
+---@return table|nil {X,Y,Z}
+function M.followed_location()
+  local e = engine()
+  if not e then return nil end
+  local t = e.target
+  if t and is_valid(t) then
+    local ok, loc = pcall(function() return t:K2_GetActorLocation() end)
+    if ok and loc and loc.X and loc.Y and loc.Z then
+      return { X = loc.X, Y = loc.Y, Z = loc.Z }
+    end
+  end
+  local ps = e.target_ps
+  if ps and is_valid(ps) then
+    local ok, loc = pcall(function() return ps.Location end)
+    if ok and loc and loc.X and loc.Y and loc.Z then
+      return { X = loc.X, Y = loc.Y, Z = loc.Z }
+    end
+  end
+  return nil
+end
+
 ---Current camera position (the shot camera), or the pawn's own location.
 ---@return table|nil {X,Y,Z}
 function M.camera_location()
@@ -163,7 +194,15 @@ function M.place(x, y, z, height_cm, is_respawn)
   if x and y and z then
     loc = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) }
   else
-    loc = M.camera_location()
+    -- Prefer the followed player's position: the camera may be orbiting them or
+    -- holding a stale pose, and either way the broadcaster belongs next to the
+    -- subject, not wherever the lens happens to be.
+    loc = M.followed_location()
+    S.loc_source = "target"
+    if not loc then
+      loc = M.camera_location()
+      S.loc_source = "camera"
+    end
   end
   if not loc then return false, "no location" end
   loc.Z = loc.Z + (tonumber(height_cm) or DEFAULT_HEIGHT_CM)
@@ -252,6 +291,7 @@ function M.status()
     placed = S.placed,
     pos = S.pos,
     reasserts = S.reassert_count or 0,
+    loc_source = S.loc_source,
     error = S.last_error,
   }
 end
