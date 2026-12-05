@@ -197,8 +197,12 @@ hr{border:0;border-top:1px solid var(--line);margin:8px 0}
         <button id="ns_toggle" class="sm-btn" onclick="toggleNativeSpectate()">Native Spectate: OFF</button>
         <span id="ns_status" class="muted">Experimental — unverified replication rate; pawn effects unproven</span>
       </div>
-      <div class="pin-row" title="Automatic MTDrone ViewTarget anchor (active while armed; no manual toggle needed)">
-        <span id="da_status" class="muted"></span>
+      <div class="pin-row" title="Teleport the broadcaster next to the player currently being followed; the camera stays where it is">
+        <button id="sp_place" class="sm-btn" onclick="placeSelfPlace(false)">Place at shot</button>
+        <button id="sp_fresh" class="sm-btn" onclick="placeSelfPlace(true)">Place (fresh)</button>
+        <label>alt <input id="sp_alt" size="4" value="30" title="metres above the subject">m</label>
+        <button id="sp_restore" class="muted-btn mini" onclick="cmd('selfplace','restore')">Release</button>
+        <span id="sp_status" class="muted"></span>
       </div>
       <div class="select-row"><select id="sid"></select><button class="mini" onclick="trigger(sid.value)">Fire selected</button></div>
     </div>
@@ -646,6 +650,51 @@ async function toggleDroneAnchor(){
   renderDroneAnchor();
   return j;
 }
+/* ---- Self place: move the broadcaster to the followed player ---- */
+let spSeen=false, spFlying=false, spPlaced=false, spReasserts=0, spSource='', spPos=null, spError='';
+function statusTextSelfPlace(){
+  if(spError)return 'PLACE ERROR — '+spError;
+  if(!spSeen)return 'Placement not reported';
+  if(!spPlaced)return 'Not placed';
+  let t='PLACED';
+  if(spSource)t+=' via '+spSource;
+  if(spPos)t+=' @ '+Math.round(spPos.x)+','+Math.round(spPos.y);
+  if(spFlying)t+=' · airborne';
+  if(spReasserts)t+=' · '+spReasserts+' reasserts';
+  return t;
+}
+function renderSelfPlace(){
+  const s=$('sp_status');
+  if(!s)return;
+  s.textContent=statusTextSelfPlace();
+  s.className='muted'+(spError?(spFlying?'':' rc-ns-fail'):'');
+}
+async function placeSelfPlace(fresh){
+  const el=$('sp_alt');
+  let m=el?Number(el.value):30;
+  if(!isFinite(m))m=30;
+  if(m<0)m=0;
+  spError='';
+  const arg=(fresh?'fresh':'here')+':'+Math.round(m*100);
+  const j=await cmd('selfplace',arg);
+  if(lastCmdFailed||!j){spError='command failed (network or server error)';}
+  renderSelfPlace();
+  return j;
+}
+function syncSelfPlace(sp){
+  spError='';
+  if(!sp||typeof sp!=='object'){
+    spSeen=false;spFlying=false;spPlaced=false;spReasserts=0;spSource='';spPos=null;
+    renderSelfPlace();return false;
+  }
+  spSeen=true;
+  spFlying=!!sp.flying;
+  spPlaced=!!sp.placed;
+  spReasserts=Number(sp.reasserts)||0;
+  spSource=String(sp.loc_source||'');
+  spPos=(sp.pos&&typeof sp.pos==='object')?sp.pos:null;
+  renderSelfPlace();return true;
+}
 function syncDroneAnchor(da){
   daError='';
   if(!da||typeof da!=='object'){
@@ -1012,6 +1061,7 @@ async function poll(){
     // command response. An absent object renders the "unavailable" status.
     syncNativeSpectate(s.native_spectate);
     syncDroneAnchor(s.drone_anchor);
+    syncSelfPlace(s.selfplace);
     if(s.rehearsal!=null&&s.rehearsal!==rehearsal){rehearsal=!!s.rehearsal;$('rehb').textContent=rehearsal?'ON':'OFF'}
     banner();
     const cur=s.current||s.active_shot||'none';
@@ -2116,6 +2166,10 @@ window.racecamPanel={cmd:cmd,trigger:trigger,enqueue:enqueue,undo:undo,toggleReh
   getNativeSpectateState:()=>({enabled:nsEnabled,state:nsState,reason:nsReason,
     target_name:nsTarget,owned:nsOwned,attempts:nsAttempts,warning:nsWarning,
     seen:nsSeen,pending:nsPending,desired:nsDesired,error:nsError}),
+  placeSelfPlace:placeSelfPlace,renderSelfPlace:renderSelfPlace,
+  syncSelfPlace:syncSelfPlace,statusTextSelfPlace:statusTextSelfPlace,
+  getSelfPlaceState:()=>({seen:spSeen,flying:spFlying,placed:spPlaced,reasserts:spReasserts,
+    loc_source:spSource,pos:spPos,error:spError}),
   toggleDroneAnchor:toggleDroneAnchor,renderDroneAnchor:renderDroneAnchor,
   syncDroneAnchor:syncDroneAnchor,statusTextDroneAnchor:statusTextDroneAnchor,
   getDroneAnchorState:()=>({enabled:daEnabled,state:daState,reason:daReason,
