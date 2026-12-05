@@ -1111,6 +1111,23 @@ local function make_response(req)
         end
       end
       log("CMD " .. cmd .. " " .. args .. " -> " .. last_result)
+    elseif cmd == "drone_transit" then
+      -- Far-transit hop rate in Hz. Each hop is a FUNC_NetReliable RPC of up to
+      -- 90 m, so this is the lever between catch-up speed and reliable traffic.
+      local da = H._drone_anchor or DroneAnchor
+      local ok_t, accepted, st = false, false, nil
+      if da and type(da.set_transit_hz) == "function" then
+        ok_t, accepted, st = pcall(function() return da.set_transit_hz(args) end)
+      end
+      if not ok_t or accepted ~= true then
+        code, body = 400, '{"ok":false,"error":"' .. jstr(tostring(st or "drone anchor unavailable")) .. '"}'
+        last_result = "ERR " .. tostring(st or "invalid rate")
+      else
+        last_result = "drone_transit:" .. tostring(args)
+        code, body = 200, '{"ok":true,"status":"' .. jstr(last_result) .. '"}'
+      end
+      audit("command", cmd, last_result)
+      log("CMD " .. cmd .. " " .. tostring(args) .. " -> " .. last_result)
     elseif cmd == "director" then
       -- Off | Shots | Full | Heli. init validates case-insensitively; anything else
       -- is rejected here so the operator can never leave a stale mode behind.
