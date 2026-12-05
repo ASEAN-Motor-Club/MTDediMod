@@ -42,6 +42,10 @@ local DEFAULTS = {
   w_streamed          = 10.0,
 }
 
+-- How long the engine must keep reporting a shot the director did not pick
+-- before it is believed (see D:_sync_current).
+local FOREIGN_ADOPT_S     = 3.0
+
 local CLOSE_CM            = 3500.0   -- 35 m = "close battle"
 local CLOSE_GAP_S         = 1.5
 local FINISH_CM           = 25000.0  -- 250 m final-lap sprint zone
@@ -136,9 +140,12 @@ end
 
 function D:reset()
   self.target = nil
-  self.shot = nil
   self.target_since = nil
-  self.shot_since = nil
+  self.pending_shot = nil
+  -- Keep the shot and its timestamp. The picture on screen does not change when
+  -- the operator re-enters a mode, so the 5 s visual-cut floor must not restart:
+  -- clearing shot_since made the next step() see "no shot" and cut immediately.
+  -- (set_director_mode() also early-returns for an unchanged mode.)
   self.shot_override_until = 0.0
   self.target_override_until = 0.0
   self.last_state = nil
@@ -182,10 +189,24 @@ function D:_sync_current(snap, now)
     self.target = ct
     self.target_since = now
   end
+  -- Adopt an external cut (operator click, trigger, tween end) only after the
+  -- engine has reported the SAME foreign shot for FOREIGN_ADOPT_S. Adopting on
+  -- the first differing frame makes sync and step fight: sync drags self.shot
+  -- back to whatever the engine still reports, step re-picks its own choice and
+  -- restamps shot_since, and the picture is cut once per frame. That is the
+  -- "shots change too quickly" symptom, and it needs no misbehaving timer.
   local cs = snap.current_shot
-  if type(cs) == "string" and cs ~= self.shot then
-    self.shot = cs
-    self.shot_since = now
+  if type(cs) == "string" then
+    if cs == self.shot or cs == self.pending_shot then
+      self.foreign_id, self.foreign_since = nil, nil
+      if cs == self.shot then self.pending_shot = nil end
+    elseif self.foreign_id ~= cs then
+      self.foreign_id, self.foreign_since = cs, now
+    elseif (now - (self.foreign_since or now)) >= FOREIGN_ADOPT_S then
+      self.shot, self.shot_since = cs, now
+      self.foreign_id, self.foreign_since = nil, nil
+      self.pending_shot = nil
+    end
   end
 end
 
@@ -814,10 +835,23 @@ function D:step(snap)
     if want_cut then
       local wanted, reason = self:_choose_shot(snap, now, active_target, target_meta)
       shot_reason = reason
-      if wanted and wanted ~= cur_shot then
+      if wanted and wanted ~= self.shot then
         self.shot = wanted
         self.shot_since = now
+        self.pending_shot, self.pending_since = wanted, now
+        self.shot_emit_at = now
         shot_out = wanted
+      elseif wanted and wanted ~= cur_shot then
+        -- The snapshot still reports no current shot although the director has
+        -- already picked one: the activation did not take (or has not been
+        -- reflected yet). Re-emit, but at most once a second, and WITHOUT
+        -- restamping shot_since -- stamping it every frame kept `held` at 0,
+        -- so the 5 s floor never engaged and the shot was re-activated on
+        -- every single frame. That is a picture that never settles.
+        if now - (self.shot_emit_at or -1.0e9) >= 1.0 then
+          self.shot_emit_at = now
+          shot_out = wanted
+        end
       end
     end
   end

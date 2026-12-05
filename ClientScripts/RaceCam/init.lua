@@ -209,6 +209,11 @@ function M.set_director_mode(mode)
     if type(mode) ~= "string" then return nil, "invalid mode" end
     local normalized = string.lower(mode)
     if not DIRECTOR_MODES[normalized] then return nil, "invalid mode" end
+    -- Idempotent: re-sending the mode the director is already in must not touch
+    -- any state. The panel re-posts on every click, and re-entering a mode
+    -- resets the director, which zeroes the shot hold and forces a cut on the
+    -- very next frame -- i.e. clicking "Auto Full" twice cut the picture twice.
+    if M.director_mode == normalized then return normalized end
     M.director_mode = normalized
     if normalized == "full" or normalized == "heli" then
         -- Both auto modes own target selection; disengage Follow Leader so

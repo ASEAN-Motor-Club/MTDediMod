@@ -1549,6 +1549,56 @@ assert(math.abs(solo.pos[1] + 1200.0) < 5.0 and math.abs(solo.fov - 68.0) < 0.01
 print(string.format("PACK_OK look=%.0f fov=%.1f solo_fov=%.1f", p.look[1], p.fov, solo.fov))
 '''
 
+# Director must not re-emit (re-cut) its chosen shot when the snapshot never
+# reports a current shot: that loop restamped shot_since every frame, which kept
+# the 5 s floor at zero and re-activated the shot on every single frame.
+DIRECTOR_LOOP_HARNESS = r'''
+local Director = require("RaceCam/director")
+local ids = { "camA", "camB", "camC" }
+local d = Director.new(Core, Presets)
+-- Stub the angle chooser: this test is about emit/hold bookkeeping, not scoring.
+d._choose_shot = function() return "camA", "stub" end
+d.max_shot_hold_s, d.trackside_hold_s = 5.0, 5.0
+local function snap(t, cur)
+  return { now = t, mode = "full", event_state = "RACING",
+    cars = { P1 = { x = 0, y = 0, z = 0, speed = 3000, on_track = true } },
+    self_name = "P1", standings = { { name = "P1", pos = 1, lap = 1, laps = 3, gap_cm = 0 } },
+    num_laps = 3, current_target = "P1", current_shot = cur,
+    available_shots = ids, finish_pos = 1 }
+end
+T = 0.0
+local last, changes = nil, {}
+local function note(t, id)
+  if id ~= last then changes[#changes + 1] = { t = t, id = id }; last = id end
+end
+local r0 = d:step(snap(T, nil))
+assert(r0.shot == "camA", "director did not emit its first shot")
+note(T, r0.shot)
+-- The engine keeps reporting another shot than the director's pick. The pair
+-- used to fight every frame (sync adopts -> step re-picks -> restamp), cutting
+-- the picture once per frame.
+for _ = 1, 600 do
+  T = T + DT60
+  local r = d:step(snap(T, "camB"))
+  if r and r.shot then note(T, r.shot) end
+  note(T, d.shot)
+end
+local min_gap = math.huge
+for i = 2, #changes do
+  min_gap = math.min(min_gap, changes[i].t - changes[i - 1].t)
+end
+assert(#changes <= 6,
+  string.format("shot churn: %d changes in 10 s", #changes))
+assert(min_gap >= 2.9,
+  string.format("shots changed %.2f s apart while the engine disagreed", min_gap))
+-- reset() must not restart the visual-cut floor.
+local before = d.shot_since
+d:reset()
+assert(d.shot_since == before, "reset() cleared shot_since and would force an instant cut")
+print(string.format("DIRECTOR_LOOP_OK changes=%d min_gap=%.2f", #changes, min_gap))
+'''
+
+
 # Phase 1: vehicle-root tracking with safe fallback.
 VEHICLE_HARNESS = r'''
 local veh = { _x = 500.0, _y = 0.0, _z = 0.0, _yaw = 90.0 }
@@ -2831,6 +2881,10 @@ class RaceCamLuaTests(unittest.TestCase):
     def test_lua_auto_trackside_approach_director(self) -> None:
         """Approach-first camera picks, min hold, handoff and cut snapping."""
         self._run_smoothing_harness(DIRECTOR_HARNESS, "DIRECTOR_OK", "director")
+
+    def test_lua_director_no_shot_churn(self) -> None:
+        """A stale snapshot must not make the director re-cut every frame."""
+        self._run_smoothing_harness(DIRECTOR_LOOP_HARNESS, "DIRECTOR_LOOP_OK", "dirloop")
 
     def test_lua_pack_battle_framing(self) -> None:
         """Two-car midpoint framing widens FOV; solo falls back to follow."""
