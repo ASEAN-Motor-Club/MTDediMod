@@ -135,9 +135,14 @@ end
 local spawns, moves, destroys = {}, {}, {}
 local cur_vt = nil
 local fake_cam = { IsValid = function() return true end }
+local fake_pawn = {
+  IsValid = function() return true end,
+  K2_GetActorLocation = function(self) return { X = 0.0, Y = 0.0, Z = 0.0 } end,
+}
 local fake_pc = {
   Drone = nil,
   IsValid = function() return true end,
+  K2_GetPawn = function() return fake_pawn end,
   GetViewTarget = function() return cur_vt end,
   ServerSpawnDrone = function(self, k, ik)
     spawns[#spawns + 1] = { key = k, item = ik }
@@ -269,6 +274,35 @@ print("OK_MID_TRANSIT")
 '''
         self.assertIn("OK_MID_TRANSIT", _run_lua(code))
 
+    def test_far_release_does_not_respawn_each_tick(self) -> None:
+        """After a far-target release the anchor must stay quiet.
+
+        The tick respawns the drone every SPAWN_RETRY_S whenever PC->Drone is
+        nil. Left ungated, a far shot respawns a pawn-anchored drone, finds it
+        far again, destroys it, and repeats - which the operator sees as the
+        drone failing to initialise and the view flickering.
+        """
+        code = BASE_PRELUDE.replace("__REPO_ROOT__", str(REPO)) + r'''
+DA.set_enabled(true)
+DA.update_target({ 500000.0, 0.0, 0.0 }) -- 5 km: out of anchor range
+DA.tick(fake_core, true)
+assert(#spawns == 0, "far shot must not spawn a pawn-anchored drone at all, got " .. tostring(#spawns))
+assert(DA.status().state == "skipped", "state must report skipped")
+
+-- Stay quiet across many retry windows
+for i = 1, 20 do advance(0.5); DA.tick(fake_core, true) end
+assert(#spawns == 0, "must not respawn while the shot is out of range")
+assert(#destroys == 0, "nothing was spawned, so nothing may be destroyed")
+assert(#moves == 0, "must emit no hop RPCs")
+
+-- Coming back into range resumes the anchor
+DA.update_target({ 30000.0, 0.0, 0.0 }) -- 300 m
+advance(0.5); DA.tick(fake_core, true)
+assert(#spawns == 1, "in-range target must resume spawning, got " .. tostring(#spawns))
+print("OK_NO_RESPAWN_LOOP")
+'''
+        self.assertIn("OK_NO_RESPAWN_LOOP", _run_lua(code))
+
     def test_far_target_releases_anchor_without_hop_burst(self) -> None:
         """A shot kilometres from the pawn must not generate a hop burst.
 
@@ -279,19 +313,22 @@ print("OK_MID_TRANSIT")
         """
         code = BASE_PRELUDE.replace("__REPO_ROOT__", str(REPO)) + r'''
 DA.set_enabled(true)
--- 3 km away: would be 34 hops at 90 m each
-DA.update_target({ 300000.0, 0.0, 0.0 })
+-- Arm on a near target first, so an anchor drone exists
+DA.update_target({ 30000.0, 0.0, 0.0 })
 DA.tick(fake_core, true)
-assert(#spawns == 1, "anchor still spawns once on arm")
+assert(#spawns == 1, "near shot spawns the anchor")
 
 local d = make_drone(0, 0, 0)
 fake_pc.Drone = d
 cur_vt = d
 hook_cb({ get = function() return fake_pc end }, { get = function() return d end })
+advance(0.01); DA.tick(fake_core, true) -- seeds S.cur (and hops to the 300 m target)
+local base_moves = #moves
 
--- One tick with a live drone: must release, never step
+-- The shot then jumps 3 km away (34 hops at 90 m): must release, never step
+DA.update_target({ 300000.0, 0.0, 0.0 })
 advance(0.20); DA.tick(fake_core, true)
-assert(#moves == 0, "far target must not emit hop RPCs, got " .. tostring(#moves))
+assert(#moves == base_moves, "far target must not emit hop RPCs, got " .. tostring(#moves - base_moves))
 assert(#destroys == 1, "far target must destroy the owned drone")
 assert(DA.status().owned == false, "anchor must lose ownership after release")
 assert(DA.status().state == "skipped", "state must report skipped, got " .. tostring(DA.status().state))
@@ -300,7 +337,7 @@ assert(string.find(DA.status().reason, "far") ~= nil or string.find(DA.status().
 
 -- More ticks stay silent (no repeated RPCs)
 advance(0.20); DA.tick(fake_core, true)
-assert(#moves == 0 and #destroys == 1, "release must be idempotent")
+assert(#moves == base_moves and #destroys == 1, "release must be idempotent")
 print("OK_FAR_RELEASE")
 '''
         self.assertIn("OK_FAR_RELEASE", _run_lua(code))

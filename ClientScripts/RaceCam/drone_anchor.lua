@@ -401,6 +401,28 @@ function M.tick(core, armed)
       S.stabilized_name = nil
       S.restabilized = false
     end
+    -- Refuse to spawn when the shot is out of anchor range. Without this the
+    -- tick respawns a pawn-anchored drone every SPAWN_RETRY_S after a far-target
+    -- release, the fresh drone is immediately far again, and the destroy/spawn
+    -- loop makes the view flicker between the drone and the camera.
+    if S.target then
+      local ok_p, pawn = pcall(function() return pc.K2_GetPawn and pc:K2_GetPawn() or nil end)
+      local ploc = nil
+      if ok_p and is_valid(pawn) then
+        local ok_l, l = pcall(function() return pawn:K2_GetActorLocation() end)
+        if ok_l and l and l.X and l.Y and l.Z then ploc = l end
+      end
+      if ploc then
+        local fx, fy, fz = S.target.X - ploc.X, S.target.Y - ploc.Y, S.target.Z - ploc.Z
+        local fdist = math.sqrt(fx * fx + fy * fy + fz * fz)
+        if fdist > MAX_ANCHOR_CM then
+          S.state = "skipped"
+          S.reason = string.format("target %.0f m from you - no anchor (out of range)",
+            fdist / 100)
+          return
+        end
+      end
+    end
     if S.spawn_attempts >= MAX_SPAWN_ATTEMPTS then
       S.state = "failed"
       S.reason = "drone did not spawn (stand in open sky and retry)"
@@ -519,11 +541,13 @@ function M.tick(core, armed)
       -- InDroneItemKey) takes no location and AMTDrone exposes no teleport RPC,
       -- so a pawn-anchored drone can only reach a distant camera by hopping -
       -- exactly the reliable-RPC burst that closes the connection.
-      if type(_G.RACECAM_TRACE_NOTE) == "function" then
-        pcall(_G.RACECAM_TRACE_NOTE, string.format("DA release_far %.0fm hops=%d",
-          dist / 100, math.ceil(dist / MAX_HOP_CM)))
-      end
+      -- S.owned gates the RPC and the trace note so the frames between the
+      -- destroy and the actor actually dying do not repeat either.
       if S.owned then
+        if type(_G.RACECAM_TRACE_NOTE) == "function" then
+          pcall(_G.RACECAM_TRACE_NOTE, string.format("DA release_far %.0fm hops=%d",
+            dist / 100, math.ceil(dist / MAX_HOP_CM)))
+        end
         pcall(function()
           if is_callable(pc.ServerDestroyDrone) then pc:ServerDestroyDrone(d) end
         end)
