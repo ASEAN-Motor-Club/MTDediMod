@@ -53,6 +53,7 @@ local last_key_time = {}
 local had_world = false
 local world_gone = false
 local installed = false
+local messages_hooked = false
 
 local function trace_path()
     if path then return path end
@@ -285,6 +286,49 @@ end
 function M.path()
     if path then return path end
     return trace_path()
+end
+
+---Log every user-visible message the server or the game pushes at us.
+---A kick reason arrives through one of these three UFUNCTIONs and nowhere
+---else, so without this the disconnect has no recorded cause on the client.
+---Params are scanned rather than named: the three functions take different
+---signatures and UE4SS does not expose them.
+function M.hook_messages()
+    if messages_hooked then return true end
+    messages_hooked = true
+    if type(RegisterHook) ~= "function" then return false end
+
+    local function text_of(...)
+        local parts = {}
+        for i = 1, select("#", ...) do
+            local v = select(i, ...)
+            local t = type(v)
+            if t == "string" and v ~= "" then
+                parts[#parts + 1] = v
+            elseif t == "number" then
+                parts[#parts + 1] = tostring(v)
+            end
+        end
+        return table.concat(parts, " | ")
+    end
+
+    local function handler(kind)
+        return function(_context, ...)
+            local ok, text = pcall(text_of, ...)
+            if ok and text and text ~= "" then
+                M.note("MSG " .. kind .. ": " .. text)
+            end
+        end
+    end
+
+    for _, entry in ipairs({
+        { "/Script/MotorTown.MotorTownPlayerController:ClientShowSystemMessage", "SYSTEM" },
+        { "/Script/MotorTown.MotorTownPlayerController:ClientShowErrorMessage", "ERROR" },
+        { "/Script/MotorTown.MotorTownPlayerController:ClientShowPopupMessage", "POPUP" },
+    }) do
+        pcall(RegisterHook, entry[1], handler(entry[2]))
+    end
+    return true
 end
 
 -- Test seams (harmless in production).

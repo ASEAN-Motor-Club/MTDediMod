@@ -19,6 +19,10 @@ local okTrace, hookTrace = pcall(require, "HookTrace")
 if okTrace and hookTrace and hookTrace.install then
     local installed, err = pcall(hookTrace.install)
     if not installed then LogOutput("WARN", "HookTrace unavailable: %s", tostring(err)) end
+    -- A kick/disconnect reason only ever arrives through these three messages.
+    if type(hookTrace.hook_messages) == "function" then
+        pcall(hookTrace.hook_messages)
+    end
 else
     LogOutput("WARN", "HookTrace unavailable: %s", tostring(hookTrace))
 end
