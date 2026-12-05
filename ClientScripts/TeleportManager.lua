@@ -6,6 +6,7 @@ local defaultPoints = {
   { name = "aewol", location = { X = -175507.72, Y = -10599.3, Z = -13761.33 } },
   { name = "ansan", location = { X = -262423.57, Y = 332222.2, Z = -20911.87 } },
   { name = "ara", location = { X = 315186.08, Y = 1334743.75, Z = -19911.86 } },
+  { name = "architect", location = { X = -341352.08, Y = 148341.29, Z = -21135.85 } },
   { name = "coal", location = { X = 317176.08, Y = 748228.21, Z = 1415.26 } },
   { name = "crude", location = { X = -229321.68, Y = 1019541.01, Z = -17711.87 } },
   { name = "dasa", location = { X = -786096.83, Y = 1189916.81, Z = -21911.85 } },
