@@ -609,6 +609,12 @@ Re-release for test container deployment (no server-side code changes since rc5)
 
 ## Client
 
+### [client/v0.7.1] - 2026-12-05
+
+#### Fixed
+- `Install-AMCAdminMod.ps1` resolves a plain game root (`<...>\Motor Town\MotorTown`) to `Binaries\Win64`. It previously fell through to `return $Root` when no candidate matched and installed a complete duplicate `ue4ss\` tree plus `dwmapi.dll` one directory above the game binaries, reporting `INSTALL OK` while leaving the real install untouched. A path that is not a Win64 folder now fails loudly.
+- The installer merges `ue4ss\Mods\mods.txt` instead of overwriting it, so reinstalling no longer drops mod lines the operator added by hand.
+
 ### [client/v0.7.0] - 2026-11-29
 
 #### Added
