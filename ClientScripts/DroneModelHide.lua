@@ -23,6 +23,8 @@ local hideEnabled = false
 local function GetMyDrone()
     local PC = GetMyPlayerController()
     if not PC or not PC:IsValid() then return nil end
+    local ok_pcd, pc_destroying = pcall(function() return PC:IsActorBeingDestroyed() end)
+    if ok_pcd and pc_destroying == true then return nil end
     local ok, drone = pcall(function() return PC.Drone end)
     if not ok or not drone or not drone:IsValid() then return nil end
     if drone:IsActorBeingDestroyed() then return nil end

@@ -814,11 +814,38 @@ function M.set_hud_mode(mode)
     return normalized
 end
 
+local function is_valid_obj(obj)
+    if not obj then return false end
+    local ok, v = pcall(function()
+        if is_callable(obj.IsValid) then return obj:IsValid() ~= false end
+        return true
+    end)
+    if not ok or v ~= true then return false end
+    local ok_d, destroying = pcall(function()
+        return is_callable(obj.IsActorBeingDestroyed) and obj:IsActorBeingDestroyed() == true
+    end)
+    if ok_d and destroying == true then return false end
+    return true
+end
+
+local function session_alive()
+    if type(GetMyPlayerController) == "function" then
+        local ok_pc, pc = pcall(GetMyPlayerController)
+        return ok_pc and is_valid_obj(pc)
+    end
+    if type(GetCachedWorld) == "function" then
+        local ok_w, w = pcall(GetCachedWorld)
+        return ok_w and is_valid_obj(w)
+    end
+    return true
+end
+
 local director_tick = { last = -math.huge }
 
 --- Per-frame entry point. Engine-only director decisions are throttled to
 --- 0.5 s; the pure-Lua director itself stays deterministic for unit tests.
 function M.tick()
+    if not session_alive() then return nil end
     automation_tick()
     local armed = (M.armed == true) or (Core and Core.running == true)
     -- Native Spectate lives on this existing game-thread tick. It is cheap
@@ -842,6 +869,7 @@ function M.tick()
 end
 
 M.apply = function(core)
+    if not session_alive() then return end
     M.tick()
     if not M.engine then M.init(core) end
     local ok, err = pcall(function() M.engine:update() end)
@@ -849,6 +877,13 @@ M.apply = function(core)
         M.engine:log("ERR " .. tostring(err))
         M.engine:apply_last()
     end
+end
+
+local STATUS_TTL_S = 1.0
+local status_cache = { t = -math.huge, plan_id = nil, current_event = nil }
+
+local function invalidate_status_cache()
+    status_cache.t = -math.huge
 end
 
 --- Reload the active plan from disk (e.g. after changing active_plan.txt)
@@ -867,6 +902,7 @@ function M.ReloadPlan()
     if LogOutput then
         LogOutput("INFO", "RaceCam reloaded plan '%s' (%d shots)", tostring(pid), #(plan.shots or {}))
     end
+    invalidate_status_cache()
     return pid
 end
 
@@ -927,6 +963,7 @@ function M.reload_plan(plan_id, plan_tbl, route_tbl)
         if e.log then e:log("HOT-RELOAD plan=" .. plan_id .. " shots=" .. tostring(#(plan_tbl.shots or {}))) end
     end
     log("RaceCam hot-reloaded plan '%s' (%d shots)", plan_id, #(plan_tbl.shots or {}))
+    invalidate_status_cache()
     return plan_id
 end
 
@@ -953,17 +990,31 @@ function M.list_plans()
 end
 
 --- Compact snapshot used by the panel and by the overlay bridge.
+--- OverlayBridge polls this every 50 ms (20 Hz) on the game thread: cache
+--- the disk/UE lookup for STATUS_TTL_S (plain strings only, zero UObjects)
+--- while keeping `armed` live on every call.
 ---@return table
 function M.status()
-    local active = active_plan_id(Paths.data_dir())
-    if not active and M.engine and M.engine.plan and type(M.engine.plan.source) == "table" then
-        active = M.engine.plan.source.plan_id
+    local now = clock_s()
+    if status_cache.plan_id == nil or now < status_cache.t or (now - status_cache.t) >= STATUS_TTL_S then
+        local active = (M.engine and M.engine.plan and type(M.engine.plan.source) == "table"
+            and M.engine.plan.source.plan_id) or nil
+        if not active then
+            active = active_plan_id(Paths.data_dir())
+        end
+        local ev_name = nil
+        if session_alive() then
+            local ok, ev = pcall(function() return LiveEvents.current_event() end)
+            if ok and ev and ev.name ~= "" then ev_name = ev.name end
+        end
+        status_cache.t = now
+        status_cache.plan_id = active or "default"
+        status_cache.current_event = ev_name
     end
-    local ok, ev = pcall(function() return LiveEvents.current_event() end)
     return {
         armed = Core.running == true,
-        plan_id = active or "default",
-        current_event = (ok and ev and ev.name ~= "" and ev.name) or nil,
+        plan_id = status_cache.plan_id or "default",
+        current_event = status_cache.current_event,
         port = 8767,
     }
 end

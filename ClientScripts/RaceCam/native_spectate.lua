@@ -440,6 +440,12 @@ local function dispatch_start(pc, e, now)
     failure("no resolvable player state for target")
 end
 
+local function trace_note(text)
+    if type(_G.RACECAM_TRACE_NOTE) == "function" then
+        pcall(_G.RACECAM_TRACE_NOTE, text)
+    end
+end
+
 --- Attempt one bounded native stop on the owning controller. A failed RPC
 --- KEEPS ownership and records an explicit stop_pending failure; the camera
 --- guard is NOT armed unless the stop was actually requested successfully.
@@ -456,6 +462,7 @@ local function stop_attempt(why, now)
         return false
     end
     if now < (S.stop_next_at or 0) then return false end
+    trace_note("NS stop_attempt")
 
     local pc = get_pc()
     local identity = pc and controller_identity(pc) or nil
@@ -821,6 +828,7 @@ function M.guard_tick()
     local core = _G.RACECAM_CORE
     if not core or core.running == true then return false end
     if type(core.reclaim_view) ~= "function" then return false end
+    trace_note("NS reclaim_view")
     local ok, res = pcall(function() return core:reclaim_view() end)
     return ok and res == true
 end
