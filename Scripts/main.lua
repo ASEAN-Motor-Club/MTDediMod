@@ -90,6 +90,7 @@ local function LoadWebserver()
     server.registerHandler("/players/*/no_teleport", "POST", noTeleportManager.HandleSetPlayerNoTeleport)
     server.registerHandler("/players/*/no_teleport", "DELETE", noTeleportManager.HandleClearPlayerNoTeleport)
     server.registerHandler("/players/no_teleport", "GET", noTeleportManager.HandleGetNoTeleportPlayers)
+    server.registerHandler("/players/*/knockdown", "POST", playerManager.HandleKnockdownPlayer)
     
     -- Experimental
     server.registerHandler("/players/*/experimental/hide_actor", "POST", playerManager.HandleExperimentalHideActor)
