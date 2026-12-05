@@ -48,7 +48,7 @@ VALID_IDS = {
     "hud_full", "hud_tags", "hud_clean", "ov_toggle", "ov_copy",
     "live_current", "live_load_btn", "live_refresh", "live_events", "auto_start",
     "follow_leader", "track_file", "drop_zone", "saved_plans", "plans_refresh",
-    "plan_load", "track_info", "track_canvas",
+    "plan_load", "plan_reload_btn", "track_info", "track_canvas",
     "track_loader_card", "auto_apply", "paste_json", "paste_preview",
     "inbox_files", "inbox_load", "inbox_refresh", "standalone_badge",
     "pin_position", "pin_undo", "pin_clear", "pin_count", "pin_build",

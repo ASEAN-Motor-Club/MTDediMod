@@ -1182,6 +1182,25 @@ local function make_response(req)
       end
       audit("command", cmd, last_result)
       log("CMD " .. cmd .. " " .. tostring(args) .. " -> " .. last_result)
+    elseif cmd == "plan_reload" then
+      -- Re-read active_plan.txt (plan_<id>.lua + route_<id>.lua) and swap it into
+      -- the live engine. Lets the operator change track without restarting the game.
+      local init = get_init()
+      local pid = nil
+      if init and type(init.ReloadPlan) == "function" then
+        local ok_r, res = pcall(function() return init.ReloadPlan() end)
+        if ok_r then pid = res end
+      end
+      if pid then
+        last_result = "plan_reload:" .. tostring(pid)
+        code, body = 200, '{"ok":true,"status":"' .. jstr(last_result) ..
+          '","plan_id":"' .. jstr(tostring(pid)) .. '"}'
+      else
+        code, body = 400, '{"ok":false,"error":"plan reload failed"}'
+        last_result = "ERR plan_reload"
+      end
+      audit("command", cmd, last_result)
+      log("CMD " .. cmd .. " -> " .. last_result)
     elseif cmd == "selfplace_auto" then
       -- Auto place on target switch: on|off. Default OFF (the anchor drone owns
       -- far shots; an automatic teleport would drag the broadcaster away).

@@ -297,6 +297,7 @@ hr{border:0;border-top:1px solid var(--line);margin:8px 0}
   Saved plans: <select id="saved_plans"></select>
   <button id="plans_refresh" onclick="refreshPlans()">Refresh</button>
   <button id="plan_load" onclick="loadPlanFromServer()">Load &amp; Apply</button>
+  <button id="plan_reload_btn" title="Re-read active_plan.txt from disk (switch track without restarting the game)" onclick="cmd('plan_reload')">Reload track</button>
   </div>
   <div class="card" style="margin-top:8px">
   <div class="card-head"><h2>Event Control</h2><span class="muted">Live game server — these buttons really change the event</span></div>
