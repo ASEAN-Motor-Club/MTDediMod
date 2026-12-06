@@ -1033,6 +1033,7 @@ end
 
 pcall(function()
   RegisterHook("/Script/Engine.PlayerController:ClientRestart", function()
+    LogOutput("INFO", "[Shortcuts] ClientRestart seen (admin re-assert in 1.5 s)")
     ExecuteWithDelay(1500, function() AssertLocalAdmin("ClientRestart") end)
   end)
 end)
