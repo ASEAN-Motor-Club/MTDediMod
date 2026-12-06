@@ -376,14 +376,32 @@ local VEHICLE_CLASS_DEPTH = 8
 -- Returns has_needle, resolved. `resolved == false` means the class chain
 -- could not be walked at all, so the caller must not read the first value.
 local function class_chain_has(a, needle)
+  if not is_live(a) then return false, false end
   local ok, hit = pcall(function()
     local cls = a:GetClass()
+    if not is_live(cls) then return nil end        -- cannot even start: unresolved
     for _ = 1, VEHICLE_CLASS_DEPTH do
-      if not cls then return nil end
       local n = cls:GetFName()
       if is_callable(n and n.ToString) then n = n:ToString() end
       if type(n) == "string" and n:find(needle, 1, true) then return true end
-      cls = cls:GetSuperClass()
+      -- UE4SS Lua exposes GetSuperStruct() on UStruct/UClass. GetSuperClass()
+      -- does not exist there, and calling it inside pcall silently marked the
+      -- whole walk as unresolved, which made every Blueprint vehicle
+      -- (Duro_C, Stinger_C, ...) look like a player on foot and drop out of
+      -- the contestant list. Keep GetSuperClass as a mock-only fallback.
+      if is_callable(cls.GetSuperStruct) then
+        cls = cls:GetSuperStruct()
+      elseif is_callable(cls.GetSuperClass) then
+        cls = cls:GetSuperClass()
+      else
+        return nil                        -- no super API at all: unresolved
+      end
+      -- Walked past the root without a match: this IS a resolved "no".
+      -- CRITICAL: UE4SS UStruct:GetSuperStruct() wraps C++ nullptr in a truthy
+      -- userdata whose :IsValid() returns false (LuaUStruct.cpp:60). Checking
+      -- `not cls` alone continues into cls:GetFName() on nullptr -> native
+      -- EXCEPTION_ACCESS_VIOLATION reading 0x18 (UObject::NamePrivate).
+      if not is_live(cls) then return false end
     end
     return false
   end)
@@ -395,13 +413,17 @@ local function is_vehicle_actor(a)
   if not a then return false end
   local hit, resolved = class_chain_has(a, "Vehicle")
   if resolved then return hit end
-  -- Class walk unavailable: fall back to "exposes no character-only member".
-  local ok, res = pcall(function()
-    if is_callable(a.GetVehicle) then return false end
-    if a.Net_Seat ~= nil then return false end
-    return true
-  end)
-  return ok and res == true
+  -- Class walk unavailable: decide from the members. Each probe is isolated --
+  -- reading a property the object does not have raises in UE4SS, so one shared
+  -- pcall would turn "no GetVehicle" into "unknown" and drop the actor.
+  local function has_member(name)
+    local ok, v = pcall(function() return a[name] end)
+    return ok and v ~= nil
+  end
+  local ok, callable = pcall(function() return is_callable(a.GetVehicle) end)
+  if ok and callable then return false end
+  if has_member("Net_Seat") then return false end
+  return true
 end
 E.is_vehicle_actor = is_vehicle_actor
 E.class_chain_has = class_chain_has
