@@ -27,7 +27,6 @@ namespace
 	struct NativeFuncEntry
 	{
 		uint64_t rva = 0;
-		uint32_t in_module = 0; // how many words of the Func field landed in the exe
 		std::string name;
 		uint32_t flags = 0;
 	};
@@ -145,7 +144,7 @@ namespace
 		g_entries.clear();
 		g_entries.reserve(40000);
 
-		Unreal::UObjectGlobals::ForEachUObject([image_base, image_end](Unreal::UObject* object, int32, int32) {
+		Unreal::UObjectGlobals::ForEachUObject([image_base, image_end](Unreal::UObject* object, int32_t, int32_t) {
 			if (object == nullptr || !object->IsA<Unreal::UFunction>())
 			{
 				return LoopAction::Continue;
@@ -239,7 +238,7 @@ void MaybeScheduleNativeFuncDump()
 		STR("[NativeFuncRvas] request file found — dumping native entry points in {} ticks\n"),
 		g_dump_tick_delay);
 
-	auto callback = [](TCallbackIterationData<void>&, Unreal::UEngine*, float, bool) {
+	auto callback = [](Unreal::Hook::TCallbackIterationData<void>&, Unreal::UEngine*, float, bool) {
 		if (g_dump_tick_delay < 0)
 		{
 			return;
