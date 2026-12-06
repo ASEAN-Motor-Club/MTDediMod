@@ -3068,6 +3068,49 @@ print("PLAYER_ARRAY_ROSTER_OK count=3 upgraded=true")
         """A panel click for a name that already left the roster is refused."""
         self._run_harness_with(ROSTER_GATE_PRELUDE, "ROSTER_GATE_OK", "rostergate")
 
+    def test_lua_class_chain_superstruct_and_invalid_root(self) -> None:
+        """GetSuperStruct() walks Blueprint vehicles and stops on UE4SS's null-wrapping root."""
+        body = r'''
+local function cls(name, super, api)
+  local c = { GetFName = function() return { ToString = function() return name end } end }
+  if api == "superstruct" then
+    c.GetSuperStruct = function() return super end
+  else
+    c.GetSuperClass = function() return super end
+  end
+  return c
+end
+local Duro = cls("Duro_C", cls("AMTVehicle", nil, "superstruct"), "superstruct")
+local actor = { GetClass = function() return Duro end }
+assert(Engine.is_vehicle_actor(actor) == true,
+  "a Blueprint vehicle exposed via GetSuperStruct must be recognised as a vehicle")
+
+-- UE4SS UStruct:GetSuperStruct() at the root (UObject) returns a truthy
+-- userdata wrapping nullptr whose :IsValid() is false (LuaUStruct.cpp:60).
+-- Calling :GetFName() on that wrapper triggers an uncatchable native AV (0x18).
+local invalid_root_fname_called = false
+local InvalidRoot = {
+  IsValid = function() return false end,
+  GetFName = function()
+    invalid_root_fname_called = true
+    error("native EXCEPTION_ACCESS_VIOLATION reading 0x18")
+  end,
+}
+local RootedChar = cls("MTPlayerCharacter_C",
+  cls("AMTCharacter",
+    cls("Object", InvalidRoot, "superstruct"), "superstruct"), "superstruct")
+local rooted_ped = { GetClass = function() return RootedChar end }
+local r_hit, r_resolved = Engine.class_chain_has(rooted_ped, "Vehicle")
+assert(not invalid_root_fname_called,
+  "GetFName() was called on an invalid (nullptr) UStruct returned by GetSuperStruct()")
+assert(r_resolved == true and r_hit == false,
+  "rooted character chain ending in invalid UStruct must resolve to false")
+assert(Engine.is_vehicle_actor(rooted_ped) == false,
+  "rooted character must not be recognised as a vehicle")
+print("SUPERSTRUCT_GUARD_OK")
+'''
+        self._run_smoothing_harness(body, "SUPERSTRUCT_GUARD_OK", "superstruct")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
