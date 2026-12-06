@@ -278,6 +278,19 @@ jobs:
           path: MotorTownMods-package.zip
           retention-days: 30
 
+      # `nix run .#package` writes build-cross/**/**.pdb into ./symbols/ (the mod,
+      # UE4SS and the proxy DLL). They are deliberately not shipped in the zip, but
+      # without them a HangWatchdog trace is only `module+0xRVA` and cannot name the
+      # function that blocked the GameThread. Keep them per build and attach them to
+      # the release so a stack trace from prod can be symbolized after the fact.
+      - name: Upload PDB symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: mod-symbols
+          path: symbols/*.pdb
+          if-no-files-found: error
+          retention-days: 90
+
   # ============================================================
   # Job 3: Merge and release (tag push or version bump on master)
   # ============================================================
@@ -311,6 +324,15 @@ jobs:
           cd release
           zip -r "../MotorTownMods_v${VERSION}.zip" .
 
+      - name: Verify PDB symbols downloaded
+        run: |
+          set -euo pipefail
+          if ! compgen -G "mod-symbols/*.pdb" > /dev/null; then
+            echo "::error::mod-symbols artifact missing - refusing to publish a release without symbols"
+            exit 1
+          fi
+          ls -l mod-symbols/
+
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
@@ -327,7 +349,9 @@ jobs:
             *(UE4SS and Lua native dependencies `luasocket`/`cjson` are bundled. On AMC NixOS hosts, bump `mod-versions.nix` instead of extracting manually.)*
 
             ---
-          files: MotorTownMods_v*.zip
+          files: |
+            MotorTownMods_v*.zip
+            mod-symbols/*.pdb
           generate_release_notes: true
           prerelease: ${{ needs.build-mod.outputs.prerelease == 'true' }}
           make_latest: ${{ needs.build-mod.outputs.prerelease != 'true' }}
