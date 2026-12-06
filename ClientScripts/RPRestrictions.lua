@@ -134,8 +134,14 @@ end
 
 RegisterHook("/Script/Engine.PlayerController:ClientRestart", function()
     ExecuteInGameThread(function()
+        -- Step logs: a ClientRestart handler is one of the few places the client
+        -- has died with no traceback (UE4SS AV inside the ProcessEvent shim), so
+        -- the last line written names the handler and the step.
+        LogOutput("INFO", "[RPRestrictions] ClientRestart: widgets")
         DisableAutoPilotWidgets()
+        LogOutput("INFO", "[RPRestrictions] ClientRestart: suppress autopilot")
         SuppressAutoPilot()
+        LogOutput("INFO", "[RPRestrictions] ClientRestart: done")
     end)
 end)
 

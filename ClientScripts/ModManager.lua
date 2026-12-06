@@ -15,6 +15,20 @@ local VIS_COLLAPSED          = 1
 
 local STATUS_ICON = { ok = "✓", outdated = "⚠", missing = "✗" }
 
+-- The pure-Lua UMG fallback is OFF.
+--
+-- It builds a UserWidget/WidgetTree/CanvasPanel graph with StaticConstructObject
+-- and then drives it through UFUNCTION setters that take structs and bools
+-- (SetPadding(FMargin), SetAnchors(FAnchorData), SetAutoSize(bool), ...). On the
+-- shipped client that call chain kills the process: access violation reading
+-- 0x18 inside UE4SS.dll (the ProcessEvent -> property marshaller -> traceback
+-- path), 8-10 s after launch, on both the 2026-11-24 and the 2026-12-05 UE4SS
+-- builds, and the last thing logged before every one of those crashes is this
+-- widget being built. Nothing needs it: the real panel is WBP_ModManager_C from
+-- the pak, and Ctrl+M over a fallback nobody sees is not worth a crash. Flip to
+-- true only with the trace enabled, to debug the marshaller.
+local ENABLE_UMG_FALLBACK = false
+
 -- Blueprint pak asset class paths (UE internal paths inside the pak)
 local BP_MANAGER_PATH = "/Game/Mods/ModManager/WBP_ModManager.WBP_ModManager_C"
 local BP_ENTRY_PATH   = "/Game/Mods/ModManager/WBP_ModManagerEntry.WBP_ModManagerEntry_C"
@@ -108,7 +122,16 @@ local function ProbePakWidgets()
 end
 
 -- ── Fallback: pure-Lua canvas widget ─────────────────────────────────────
+local fallbackRefused = false
+
 local function BuildFallbackWidget()
+    if not ENABLE_UMG_FALLBACK then
+        if not fallbackRefused then
+            fallbackRefused = true
+            LogOutput("INFO", "[ModManager] Lua UMG fallback disabled at compile time (crashes the client); install WBP_ModManager to get the panel")
+        end
+        return
+    end
     if hudWidget and hudWidget:IsValid() then return end
     local gi = UEHelpers.GetGameInstance()
     if not gi or not gi:IsValid() then
@@ -116,11 +139,14 @@ local function BuildFallbackWidget()
         return
     end
 
+    LogOutput("INFO", "[ModManager] step 1 construct UserWidget")
     hudWidget = StaticConstructObject(
         StaticFindObject("/Script/UMG.UserWidget"), gi, FName("ModManagerHUD"))
+    LogOutput("INFO", "[ModManager] step 2 construct WidgetTree")
     hudWidget.WidgetTree = StaticConstructObject(
         StaticFindObject("/Script/UMG.WidgetTree"), hudWidget, FName("ModManagerTree"))
 
+    LogOutput("INFO", "[ModManager] step 3 construct CanvasPanel")
     rootCanvas = StaticConstructObject(
         StaticFindObject("/Script/UMG.CanvasPanel"),
         hudWidget.WidgetTree, FName("ModManagerCanvas"))
@@ -129,21 +155,27 @@ local function BuildFallbackWidget()
     local border = StaticConstructObject(
         StaticFindObject("/Script/UMG.Border"),
         rootCanvas, FName("ModManagerBg"))
+    LogOutput("INFO", "[ModManager] step 4 border brush")
     border:SetBrushColor(FLinearColor(0.04, 0.04, 0.08, 0.88))
+    LogOutput("INFO", "[ModManager] step 5 border padding (FMargin)")
     border:SetPadding({Left=16, Top=12, Right=24, Bottom=14})
 
     textBlock = StaticConstructObject(
         StaticFindObject("/Script/UMG.TextBlock"),
         border, FName("ModManagerText"))
+    LogOutput("INFO", "[ModManager] step 6 text block font")
     textBlock.Font.Size = 12
     textBlock:SetText(FText("◈  MOD MANAGER"))
     textBlock:SetColorAndOpacity(FSlateColor(0.88, 0.94, 1.0, 1))
     textBlock:SetShadowOffset({X=1, Y=1})
     textBlock:SetShadowColorAndOpacity(FLinearColor(0, 0, 0, 0.55))
+    LogOutput("INFO", "[ModManager] step 7 SetContent")
     border:SetContent(textBlock)
 
     local slot = rootCanvas:AddChildToCanvas(border)
+    LogOutput("INFO", "[ModManager] step 8 SetAutoSize(bool)")
     slot:SetAutoSize(true)
+    LogOutput("INFO", "[ModManager] step 9 SetAnchors(FAnchorData)")
     slot:SetAnchors({Minimum={X=1.0, Y=0.0}, Maximum={X=1.0, Y=0.0}})
     slot:SetAlignment({X=1.0, Y=0.0})
     slot:SetPosition({X=-20, Y=80})
@@ -151,6 +183,7 @@ local function BuildFallbackWidget()
     border.Visibility    = VIS_SELF_HIT_INVISIBLE
     textBlock.Visibility = VIS_SELF_HIT_INVISIBLE
     rootCanvas.Visibility = VIS_COLLAPSED
+    LogOutput("INFO", "[ModManager] step 10 AddToViewport")
     hudWidget:AddToViewport(50)
     LogOutput("INFO", "[ModManager] Fallback Lua widget built")
 end
@@ -170,6 +203,10 @@ end
 
 local function ShowFallback(entries)
     if not hudWidget or not hudWidget:IsValid() then BuildFallbackWidget() end
+    if not rootCanvas or not rootCanvas:IsValid() then
+        LogOutput("INFO", "[ModManager] no scripted UI available (WBP not installed, UMG fallback off)")
+        return
+    end
     if textBlock and textBlock:IsValid() then
         textBlock:SetText(FText(BuildFallbackText(entries)))
     end
@@ -180,6 +217,7 @@ end
 
 local function HideFallback()
     if not hudWidget or not hudWidget:IsValid() then return end
+    if not rootCanvas or not rootCanvas:IsValid() then return end
     rootCanvas.Visibility = VIS_COLLAPSED
     luaVisible = false
 end
@@ -290,8 +328,11 @@ RegisterHook("/Script/Engine.PlayerController:ClientRestart", function()
         hudWidget = nil ; rootCanvas = nil ; textBlock = nil
         luaVisible = false ; activeBpWidget = nil ; rowCounter = 0
         bpManagerClass = nil ; bpEntryClass = nil
+        LogOutput("INFO", "[ModManager] ClientRestart: widget step")
         BuildFallbackWidget()
+        LogOutput("INFO", "[ModManager] ClientRestart: probe step")
         ProbePakWidgets()
+        LogOutput("INFO", "[ModManager] ClientRestart: done")
     end)
 end)
 
