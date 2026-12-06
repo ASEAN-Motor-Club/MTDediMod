@@ -24,6 +24,7 @@
 #include "PropertyCache.h"
 #include "AdminHide.h"
 #include "TrafficNormalizer.h"
+#include "NativeFuncRvas.h"
 
 using namespace RC;
 using namespace RC::Unreal;
@@ -1492,6 +1493,9 @@ auto MotorTownMods::on_lua_start(
 	{
 		TickProfiler::Get().Start();
 	}
+
+	// Dev-only, inert unless Saved/ServerLog/dump_native_funcs.request exists.
+	MaybeScheduleNativeFuncDump();
 
 	lua.register_function("ExportStructAsText", [](const LuaMadeSimple::Lua& lua_net) -> int {
 		int32_t stack_size = lua_net.get_stack_size();
