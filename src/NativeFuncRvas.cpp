@@ -231,9 +231,10 @@ void MaybeScheduleNativeFuncDump()
 		return;
 	}
 
-	// Wait ~5 s of ticks so module/world registration has settled before walking
-	// ~1M UObjects on the game thread.
-	g_dump_tick_delay = 300;
+	// A handful of ticks is enough: UFunction objects are registered when the
+	// modules load, so they already exist by the first frame. Keep this small —
+	// a stalled server (5s+ frames) can take minutes to reach a large tick count.
+	g_dump_tick_delay = 10;
 	Output::send<LogLevel::Normal>(
 		STR("[NativeFuncRvas] request file found — dumping native entry points in {} ticks\n"),
 		g_dump_tick_delay);
