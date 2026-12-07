@@ -183,6 +183,10 @@ local function LoadWebserver()
     server.registerHandler("/messages/announce", "POST", chatManager.HandleAnnounceMessage)
 
     -- Company management
+    server.registerHandler("/companies/corporations", "GET", companyManager.HandleGetCorporations)
+    server.registerHandler("/companies/spawner_status", "GET", companyManager.HandleGetSpawnerStatus)
+    server.registerHandler("/companies/spawn_vehicles", "POST", companyManager.HandleSpawnCompanyVehicles)
+    server.registerHandler("/companies/*/spawn_vehicles", "POST", companyManager.HandleSpawnCompanyVehicles)
     server.registerHandler("/companies", "GET", companyManager.HandleGetCompanies)
 
     -- Character management
@@ -208,6 +212,10 @@ if type(SyncAndAuditBuildingDPGuids) == "function" then
       LogOutput("ERROR", "[BuildingDPGuid] Startup audit failed: %s", tostring(stats))
     end
   end)
+end
+
+if os.getenv("MOD_AUTO_SPAWN_CORP_VEHICLES") == "1" and companyManager.ScheduleBootAutoSpawn then
+  companyManager.ScheduleBootAutoSpawn()
 end
 
 LogOutput("INFO", "Mod loaded")

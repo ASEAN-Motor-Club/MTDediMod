@@ -419,6 +419,285 @@ local function HandleGetCompanies(session)
   return { data = company }
 end
 
+local function GetSpawnerStatusTable()
+  local fn = rawget(_G, "MTCompanySpawnerStatus")
+  if type(fn) ~= "function" then
+    return { ready = false, error = "MTCompanySpawnerStatus C++ binding not registered" }
+  end
+  local ok, res = pcall(fn)
+  if not ok then
+    return { ready = false, error = tostring(res) }
+  end
+  return res
+end
+
+---GET /companies/spawner_status
+---@type RequestPathHandler
+local function HandleGetSpawnerStatus(session)
+  return { data = GetSpawnerStatusTable() }, nil, 200
+end
+
+---GET /companies/corporations[?include_non_corp=1]
+---@type RequestPathHandler
+local function HandleGetCorporations(session)
+  local fn = rawget(_G, "MTListCorporations")
+  if type(fn) ~= "function" then
+    return { message = "MTListCorporations C++ binding not registered" }, nil, 503
+  end
+  local inc = false
+  if session and session.queryComponents then
+    local q = session.queryComponents.include_non_corp
+    if q == "1" or q == "true" then
+      inc = true
+    end
+  end
+  local ok, corps = pcall(fn, inc)
+  if not ok then
+    return { message = "MTListCorporations failed: " .. tostring(corps) }, nil, 500
+  end
+  return { data = corps }, nil, 200
+end
+
+local function BuildPendingSpawnQueue(companyGuid, vehicleIds, includeNonCorp)
+  local listFn = rawget(_G, "MTListCorporations")
+  if type(listFn) ~= "function" then
+    return nil, "MTListCorporations C++ binding not registered"
+  end
+
+  local wantIdSet = nil
+  if type(vehicleIds) == "table" and #vehicleIds > 0 then
+    wantIdSet = {}
+    for _, id in ipairs(vehicleIds) do
+      local n = tonumber(id)
+      if n then wantIdSet[n] = true end
+    end
+  end
+
+  local wantGuidUpper = nil
+  if type(companyGuid) == "string" and #companyGuid > 0 then
+    wantGuidUpper = companyGuid:gsub("-", ""):upper()
+  end
+
+  local ok, corps = pcall(listFn, includeNonCorp == true)
+  if not ok or type(corps) ~= "table" then
+    return nil, "MTListCorporations failed: " .. tostring(corps)
+  end
+
+  local queue = {}
+  local matchedCompany = false
+  for _, c in ipairs(corps) do
+    local cGuid = type(c.guid) == "string" and c.guid:upper() or ""
+    if (not wantGuidUpper) or (cGuid == wantGuidUpper) then
+      matchedCompany = true
+      if type(c.vehicles) == "table" then
+        for _, v in ipairs(c.vehicles) do
+          local vid = tonumber(v.vehicleId)
+          local wantsThis = (not wantIdSet) or (vid and wantIdSet[vid])
+          if wantsThis and (not v.isSpawned) and v.hasOwnData then
+            table.insert(queue, {
+              guid = c.guid,
+              companyName = c.name,
+              vehicleId = vid,
+              vehicleKey = v.vehicleKey,
+              vehicleName = v.vehicleName,
+              routeGuid = v.routeGuid,
+              vehicleState = v.vehicleState,
+            })
+          end
+        end
+      end
+    end
+  end
+
+  if wantGuidUpper and not matchedCompany then
+    return nil, string.format("Company %s not found in active companies", wantGuidUpper)
+  end
+
+  return queue, nil
+end
+
+local function SpawnCompanyVehicles(opts)
+  opts = opts or {}
+  local st = GetSpawnerStatusTable()
+  if not st.ready then
+    return nil, "CompanyVehicleSpawner not ready: " .. tostring(st.error), 503
+  end
+
+  local spawnFn = rawget(_G, "MTSpawnCompanyVehicle")
+  if type(spawnFn) ~= "function" then
+    return nil, "MTSpawnCompanyVehicle C++ binding not registered", 503
+  end
+
+  local queue, qErr = BuildPendingSpawnQueue(opts.companyGuid, opts.vehicleIds, opts.includeNonCorp)
+  if not queue then
+    local statusCode = (opts.companyGuid and qErr and qErr:find("not found", 1, true)) and 404 or 500
+    return nil, qErr, statusCode
+  end
+
+  if #queue == 0 then
+    return {
+      status = "noop",
+      totalQueued = 0,
+      message = "No unspawned vehicles with OwnVehicles data matched",
+    }, nil, 200
+  end
+
+  local baseX = tonumber(opts.x) or tonumber(os.getenv("MOD_AUTO_SPAWN_X")) or -48329.0
+  local baseY = tonumber(opts.y) or tonumber(os.getenv("MOD_AUTO_SPAWN_Y")) or 153460.0
+  local baseZ = tonumber(opts.z) or tonumber(os.getenv("MOD_AUTO_SPAWN_Z")) or -20850.0
+  local yaw = tonumber(opts.yaw) or tonumber(os.getenv("MOD_AUTO_SPAWN_YAW")) or 90.0
+  local handover = (opts.handoverToAI ~= false)
+  local delayMs = math.max(100, math.floor(tonumber(opts.delayMs) or 500))
+
+  if opts.sync == true then
+    local results = {}
+    local okCount, errCount = 0, 0
+    for i, item in ipairs(queue) do
+      local offX = baseX + ((i - 1) % 5) * 600.0
+      local offY = baseY + math.floor((i - 1) / 5) * 600.0
+      local callOk, res = pcall(spawnFn, item.guid, item.vehicleId, offX, offY, baseZ, yaw, handover)
+      if callOk and type(res) == "table" and res.ok then
+        okCount = okCount + 1
+      else
+        errCount = errCount + 1
+      end
+      table.insert(results, {
+        companyGuid = item.guid,
+        vehicleId = item.vehicleId,
+        vehicleKey = item.vehicleKey,
+        result = callOk and res or { ok = false, error = tostring(res) },
+      })
+    end
+    return {
+      status = "completed",
+      totalQueued = #queue,
+      succeeded = okCount,
+      failed = errCount,
+      results = results,
+    }, nil, 200
+  end
+
+  local idx = 1
+  local done = false
+  local spawnedCount = 0
+  local skippedCount = 0
+  local failedCount = 0
+  local handle = nil
+
+  handle = LoopInGameThreadWithDelay(delayMs, function()
+    if done then return true end
+    local item = queue[idx]
+    if not item then
+      done = true
+      if handle then CancelDelayedAction(handle) end
+      return true
+    end
+
+    local offX = baseX + ((idx - 1) % 5) * 600.0
+    local offY = baseY + math.floor((idx - 1) / 5) * 600.0
+    idx = idx + 1
+
+    local callOk, res = pcall(spawnFn, item.guid, item.vehicleId, offX, offY, baseZ, yaw, handover)
+    if callOk and type(res) == "table" and res.ok then
+      if res.alreadySpawned then
+        skippedCount = skippedCount + 1
+      else
+        spawnedCount = spawnedCount + 1
+      end
+      LogOutput("INFO", "[CorpAutoSpawn] vehicleId=%s (%s) corp=%s state=%s actor=%s",
+        tostring(item.vehicleId), tostring(item.vehicleKey), tostring(item.companyName),
+        tostring(res.vehicleState), tostring(res.actorName))
+    else
+      failedCount = failedCount + 1
+      local errStr = (callOk and type(res) == "table") and tostring(res.error) or tostring(res)
+      LogOutput("ERROR", "[CorpAutoSpawn] Failed vehicleId=%s (%s): %s",
+        tostring(item.vehicleId), tostring(item.vehicleKey), errStr)
+    end
+
+    if idx > #queue then
+      done = true
+      if handle then CancelDelayedAction(handle) end
+      LogOutput("INFO", "[CorpAutoSpawn] Batch finished: queued=%d spawned=%d skipped=%d failed=%d",
+        #queue, spawnedCount, skippedCount, failedCount)
+      return true
+    end
+    return false
+  end)
+
+  return {
+    status = "scheduled",
+    totalQueued = #queue,
+    delayMs = delayMs,
+    handoverToAI = handover,
+    vehicles = queue,
+  }, nil, 202
+end
+
+---POST /companies/spawn_vehicles or POST /companies/<GUID>/spawn_vehicles
+---@type RequestPathHandler
+local function HandleSpawnCompanyVehicles(session)
+  local body = {}
+  if session and session.content and #session.content > 0 then
+    local ok, parsed = pcall(json.parse, session.content)
+    if not ok or type(parsed) ~= "table" then
+      return { message = "Invalid JSON request body" }, nil, 400
+    end
+    body = parsed
+  end
+
+  local pathGuid = nil
+  if session and session.pathComponents and #session.pathComponents >= 3 then
+    if session.pathComponents[3] == "spawn_vehicles" and session.pathComponents[2] ~= "spawn_vehicles" then
+      pathGuid = session.pathComponents[2]
+    end
+  end
+
+  local loc = body.location or body.Location or {}
+  local data, errMsg, code = SpawnCompanyVehicles({
+    companyGuid = pathGuid or body.companyGuid,
+    vehicleIds = body.vehicleIds,
+    includeNonCorp = body.includeNonCorp == true,
+    handoverToAI = body.handoverToAI ~= false,
+    delayMs = body.delayMs,
+    sync = body.sync == true,
+    x = loc.x or loc.X or body.x,
+    y = loc.y or loc.Y or body.y,
+    z = loc.z or loc.Z or body.z,
+    yaw = loc.yaw or loc.Yaw or body.yaw,
+  })
+
+  if not data then
+    return { message = errMsg }, nil, code or 500
+  end
+  return { data = data }, nil, code or 200
+end
+
+local function ScheduleBootAutoSpawn()
+  local bootDelayMs = math.max(1000, math.floor(tonumber(os.getenv("MOD_AUTO_SPAWN_DELAY_MS")) or 15000))
+  local staggerMs = math.max(100, math.floor(tonumber(os.getenv("MOD_AUTO_SPAWN_STAGGER_MS")) or 500))
+  local includeNonCorp = (os.getenv("MOD_AUTO_SPAWN_INCLUDE_NON_CORP") == "1")
+
+  LogOutput("INFO", "[CorpAutoSpawn] Boot auto-spawn armed (delayMs=%d staggerMs=%d)", bootDelayMs, staggerMs)
+  ExecuteInGameThreadWithDelay(bootDelayMs, function()
+    local data, errMsg = SpawnCompanyVehicles({
+      includeNonCorp = includeNonCorp,
+      handoverToAI = true,
+      delayMs = staggerMs,
+      sync = false,
+    })
+    if not data then
+      LogOutput("ERROR", "[CorpAutoSpawn] Boot auto-spawn aborted: %s", tostring(errMsg))
+    else
+      LogOutput("INFO", "[CorpAutoSpawn] Boot auto-spawn status=%s totalQueued=%d",
+        tostring(data.status), tonumber(data.totalQueued) or 0)
+    end
+  end)
+end
+
 return {
-  HandleGetCompanies = HandleGetCompanies
+  HandleGetCompanies = HandleGetCompanies,
+  HandleGetCorporations = HandleGetCorporations,
+  HandleGetSpawnerStatus = HandleGetSpawnerStatus,
+  HandleSpawnCompanyVehicles = HandleSpawnCompanyVehicles,
+  ScheduleBootAutoSpawn = ScheduleBootAutoSpawn,
 }

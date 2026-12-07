@@ -24,6 +24,7 @@
 #include "PropertyCache.h"
 #include "AdminHide.h"
 #include "BuildingDPGuid.h"
+#include "CompanyVehicleSpawner.h"
 #include "TrafficNormalizer.h"
 
 using namespace RC;
@@ -47,6 +48,7 @@ MotorTownMods::~MotorTownMods()
 {
 	// Unregister native hooks and the location tick hook before the generic
 	// UnregisterAllHooks sweep so trampolines and FCallbacks release cleanly.
+	CompanyVehicleSpawner::Uninstall();
 	BuildingDPGuid::Uninstall();
 	TrafficNormalizer::Uninstall();
 	LocationSampler::Get().Stop();
@@ -264,6 +266,9 @@ auto MotorTownMods::on_unreal_init() -> void
 	// Assign persistent per-instance GUIDs to AMTBuilding ChildActorComponent DPs
 	// (disable with MOD_BUILDING_DP_GUID_ENABLE=0).
 	BuildingDPGuid::Install();
+
+	// Headless company vehicle spawner (BuildSpawnParams + ServerSpawnVehicle + HandoverToAI)
+	CompanyVehicleSpawner::Install();
 
 	// Init API server
 	auto server = Webserver::Get();
@@ -1736,4 +1741,6 @@ auto MotorTownMods::on_lua_start(
 		lua_setfield(L, -2, "collisions");
 		return 1;
 	});
+
+	CompanyVehicleSpawner::RegisterLuaFunctions(lua);
 }
