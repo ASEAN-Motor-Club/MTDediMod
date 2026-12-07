@@ -6,13 +6,18 @@
 #pragma push_macro("check")
 #undef check
 #include <windows.h>
+#include <tlhelp32.h>
 #pragma pop_macro("check")
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <cwchar>
 #include <fstream>
 #include <string>
+#include <vector>
 
 using namespace RC;
 
@@ -319,6 +324,10 @@ void TickProfiler::LogSummary()
 namespace {
 
 constexpr SIZE_T kStackCaptureBytes = 16 * 1024;
+constexpr DWORD kWorkerSampleMs = 100;
+constexpr uint64_t kWorkerMinCpu100ns = 50000; // 5 ms in 100 ns FILETIME units (>=5% of 1 core over 100 ms)
+constexpr int kMaxWorkerCaptures = 4;
+constexpr int kMaxEnumThreads = 256;
 
 int64_t steady_now_ms()
 {
@@ -444,6 +453,7 @@ bool __try_unwind_core(PCONTEXT ctx, const uint8_t* stack, SIZE_T stack_bytes,
 			ResolvePC(pc, f.text, sizeof(f.text) / sizeof(f.text[0]));
 			++out->frame_count;
 
+			const uint64_t prev_rsp = c.Rsp;
 			DWORD64 imgbase = 0;
 			PVOID entry = rtl.lookup(pc, &imgbase, nullptr);
 			if (entry)
@@ -466,7 +476,9 @@ bool __try_unwind_core(PCONTEXT ctx, const uint8_t* stack, SIZE_T stack_bytes,
 				c.Rip = ret;
 				c.Rsp += 8;
 			}
-			if (c.Rip == pc)
+			if (c.Rsp < prev_rsp)
+				break; // non-monotonic stack pointer — live stack mutated after resume
+			if (c.Rip == pc && c.Rsp == prev_rsp)
 				break; // no progress — stop rather than loop forever
 		}
 		return true;
@@ -539,6 +551,353 @@ std::wstring Widen(const std::string& s)
 	for (char c : s)
 		w.push_back(static_cast<unsigned char>(c) < 128 ? static_cast<wchar_t>(c) : L'?');
 	return w;
+}
+
+uint64_t FileTimeToU64(const FILETIME& ft)
+{
+	return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) |
+		static_cast<uint64_t>(ft.dwLowDateTime);
+}
+
+void GetThreadNameAscii(HANDLE hThread, char* out, size_t out_len)
+{
+	if (!out || out_len == 0)
+		return;
+	out[0] = '\0';
+
+	typedef HRESULT (WINAPI *GetThreadDescription_t)(HANDLE, PWSTR*);
+	static GetThreadDescription_t pGetThreadDescription = []() -> GetThreadDescription_t {
+		HMODULE kb = GetModuleHandleA("kernelbase.dll");
+		if (kb)
+		{
+			if (auto fn = reinterpret_cast<GetThreadDescription_t>(
+					reinterpret_cast<void*>(GetProcAddress(kb, "GetThreadDescription"))))
+				return fn;
+		}
+		HMODULE k32 = GetModuleHandleA("kernel32.dll");
+		if (k32)
+		{
+			return reinterpret_cast<GetThreadDescription_t>(
+				reinterpret_cast<void*>(GetProcAddress(k32, "GetThreadDescription")));
+		}
+		return nullptr;
+	}();
+
+	if (pGetThreadDescription && hThread)
+	{
+		PWSTR desc = nullptr;
+		if (SUCCEEDED(pGetThreadDescription(hThread, &desc)) && desc)
+		{
+			size_t j = 0;
+			for (size_t i = 0; desc[i] != L'\0' && j + 1 < out_len; ++i)
+			{
+				wchar_t wc = desc[i];
+				if (wc >= 32 && wc <= 126 && wc != L'"')
+					out[j++] = static_cast<char>(wc);
+				else
+					out[j++] = '_';
+			}
+			out[j] = '\0';
+			LocalFree(desc);
+			if (j > 0)
+				return;
+		}
+	}
+
+	if (out_len >= 2)
+	{
+		out[0] = '?';
+		out[1] = '\0';
+	}
+}
+
+bool ContainsAsciiCaseInsensitive(const char* haystack, const char* needle)
+{
+	if (!haystack || !needle || !*needle)
+		return false;
+	for (const char* h = haystack; *h; ++h)
+	{
+		size_t i = 0;
+		while (needle[i] && h[i])
+		{
+			char a = h[i];
+			char b = needle[i];
+			if (a >= 'A' && a <= 'Z') a += ('a' - 'A');
+			if (b >= 'A' && b <= 'Z') b += ('a' - 'A');
+			if (a != b)
+				break;
+			++i;
+		}
+		if (!needle[i])
+			return true;
+	}
+	return false;
+}
+
+bool IsLikelyWorkerName(const char* name)
+{
+	return ContainsAsciiCaseInsensitive(name, "Foreground") ||
+		ContainsAsciiCaseInsensitive(name, "Background") ||
+		ContainsAsciiCaseInsensitive(name, "Worker") ||
+		ContainsAsciiCaseInsensitive(name, "Physics") ||
+		ContainsAsciiCaseInsensitive(name, "AsyncLoading");
+}
+
+bool IsWaitModuleFrame(const wchar_t* frame_text)
+{
+	if (!frame_text)
+		return false;
+	return _wcsnicmp(frame_text, L"ntdll.dll+", 10) == 0 ||
+		_wcsnicmp(frame_text, L"kernelbase.dll+", 15) == 0;
+}
+
+enum class SnapshotResult
+{
+	Ok = 0,
+	OpenFailed,
+	SuspendFailed,
+	ContextFailed,
+};
+
+SnapshotResult CaptureThreadSnapshot(DWORD tid, CONTEXT& out_ctx, uint8_t* out_stack,
+	SIZE_T stack_cap, SIZE_T& out_got, bool& out_stack_ok, DWORD& out_gle)
+{
+	out_got = 0;
+	out_stack_ok = false;
+	out_gle = 0;
+	out_ctx.ContextFlags = 0;
+
+	if (tid == 0 || tid == GetCurrentThreadId())
+	{
+		out_gle = ERROR_INVALID_PARAMETER;
+		return SnapshotResult::OpenFailed;
+	}
+
+	HANDLE hThread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+		THREAD_QUERY_INFORMATION, FALSE, tid);
+	if (!hThread)
+	{
+		out_gle = GetLastError();
+		return SnapshotResult::OpenFailed;
+	}
+
+	// ---- SUSPENDED WINDOW: ONLY GetThreadContext + ReadProcessMemory, then resume. ----
+	if (SuspendThread(hThread) == static_cast<DWORD>(-1))
+	{
+		out_gle = GetLastError();
+		CloseHandle(hThread);
+		return SnapshotResult::SuspendFailed;
+	}
+	out_ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+	const BOOL ctx_ok = GetThreadContext(hThread, &out_ctx);
+	if (!ctx_ok)
+		out_gle = GetLastError();
+	SIZE_T got = 0;
+	const BOOL stack_ok = ctx_ok && ReadProcessMemory(GetCurrentProcess(),
+		reinterpret_cast<LPCVOID>(out_ctx.Rsp), out_stack, stack_cap, &got) &&
+		got > 0;
+	ResumeThread(hThread);
+	CloseHandle(hThread);
+	// ---- Target thread is running again; everything below is unrestricted. ----
+
+	if (!ctx_ok)
+		return SnapshotResult::ContextFailed;
+	out_got = got;
+	out_stack_ok = (stack_ok != FALSE);
+	return SnapshotResult::Ok;
+}
+
+void AppendFrames(const HangCapture& capture, bool unwound, std::wstring& trace)
+{
+	if (!unwound)
+		trace += STR(" (unwind unavailable)");
+	for (int i = 0; i < capture.frame_count; ++i)
+	{
+		wchar_t idx[8];
+		_snwprintf(idx, 8, L"%02d", i);
+		trace += STR("\n  #") + std::wstring(idx) + L" " + capture.frames[i].text;
+	}
+	if (capture.frame_count == 0 && unwound)
+		trace += STR("\n  (no frames resolved)");
+}
+
+void AppendWorkerStacks(uint32_t game_tid, const HangCapture& gt_capture,
+	const std::atomic<bool>& stop_flag, std::wstring& trace)
+{
+	const bool gt_waiting = gt_capture.frame_count > 0 &&
+		IsWaitModuleFrame(gt_capture.frames[0].text);
+
+	struct WorkerSample
+	{
+		DWORD tid = 0;
+		HANDLE hQuery = nullptr;
+		uint64_t t0 = 0;
+		uint64_t t1 = 0;
+		uint64_t delta_100ns = 0;
+		char name[64] = {};
+	};
+
+	const DWORD self_pid = GetCurrentProcessId();
+	const DWORD watchdog_tid = GetCurrentThreadId();
+	HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+	if (hSnap == INVALID_HANDLE_VALUE)
+		return;
+
+	std::vector<WorkerSample> samples;
+	samples.reserve(64);
+
+	THREADENTRY32 te = {};
+	te.dwSize = sizeof(te);
+	if (Thread32First(hSnap, &te))
+	{
+		do
+		{
+			if (te.dwSize < offsetof(THREADENTRY32, th32OwnerProcessID) + sizeof(te.th32OwnerProcessID))
+				break;
+			if (te.th32OwnerProcessID != self_pid ||
+				te.th32ThreadID == game_tid ||
+				te.th32ThreadID == watchdog_tid)
+				continue;
+
+			HANDLE hQ = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+			if (!hQ)
+				hQ = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+			if (!hQ)
+				continue;
+
+			FILETIME ct = {}, et = {}, kt = {}, ut = {};
+			if (!GetThreadTimes(hQ, &ct, &et, &kt, &ut))
+			{
+				CloseHandle(hQ);
+				continue;
+			}
+
+			WorkerSample s;
+			s.tid = te.th32ThreadID;
+			s.hQuery = hQ;
+			s.t0 = FileTimeToU64(kt) + FileTimeToU64(ut);
+			GetThreadNameAscii(hQ, s.name, sizeof(s.name));
+			samples.push_back(s);
+			if (samples.size() >= static_cast<size_t>(kMaxEnumThreads))
+				break;
+		} while (Thread32Next(hSnap, &te));
+	}
+	CloseHandle(hSnap);
+
+	if (samples.empty())
+		return;
+
+	if (stop_flag.load(std::memory_order_relaxed))
+	{
+		for (auto& s : samples)
+			if (s.hQuery) CloseHandle(s.hQuery);
+		return;
+	}
+
+	Sleep(kWorkerSampleMs);
+
+	for (auto& s : samples)
+	{
+		FILETIME ct = {}, et = {}, kt = {}, ut = {};
+		if (s.hQuery && GetThreadTimes(s.hQuery, &ct, &et, &kt, &ut))
+		{
+			s.t1 = FileTimeToU64(kt) + FileTimeToU64(ut);
+			s.delta_100ns = (s.t1 >= s.t0) ? (s.t1 - s.t0) : 0;
+		}
+		if (s.hQuery)
+		{
+			CloseHandle(s.hQuery);
+			s.hQuery = nullptr;
+		}
+	}
+
+	std::sort(samples.begin(), samples.end(), [](const WorkerSample& a, const WorkerSample& b) {
+		if (a.delta_100ns != b.delta_100ns)
+			return a.delta_100ns > b.delta_100ns;
+		return a.t1 > b.t1;
+	});
+
+	std::vector<WorkerSample> selected;
+	selected.reserve(kMaxWorkerCaptures);
+	for (const auto& s : samples)
+	{
+		if (s.delta_100ns >= kWorkerMinCpu100ns)
+		{
+			selected.push_back(s);
+			if (selected.size() >= static_cast<size_t>(kMaxWorkerCaptures))
+				break;
+		}
+	}
+
+	bool used_fallback = false;
+	if (selected.empty() && gt_waiting)
+	{
+		std::sort(samples.begin(), samples.end(), [](const WorkerSample& a, const WorkerSample& b) {
+			return a.t1 > b.t1;
+		});
+		for (const auto& s : samples)
+		{
+			if (IsLikelyWorkerName(s.name))
+			{
+				selected.push_back(s);
+				if (selected.size() >= static_cast<size_t>(kMaxWorkerCaptures))
+					break;
+			}
+		}
+		used_fallback = !selected.empty();
+	}
+
+	if (selected.empty())
+	{
+		if (gt_waiting)
+			trace += STR("\n[HangWatchdog] Active workers: none (>=5ms/100ms)");
+		return;
+	}
+
+	static CONTEXT s_worker_ctx = {};
+	static uint8_t s_worker_stack[kStackCaptureBytes];
+
+	int reported_count = 0;
+	for (const auto& w : selected)
+	{
+		if (stop_flag.load(std::memory_order_relaxed))
+			break;
+
+		s_worker_ctx.ContextFlags = 0;
+		std::memset(s_worker_stack, 0, sizeof(s_worker_stack));
+
+		SIZE_T got = 0;
+		bool stack_ok = false;
+		DWORD gle = 0;
+		if (CaptureThreadSnapshot(w.tid, s_worker_ctx, s_worker_stack,
+				sizeof(s_worker_stack), got, stack_ok, gle) != SnapshotResult::Ok)
+			continue;
+
+		HangCapture wcap;
+		const bool unwound = UnwindCopy(s_worker_ctx, stack_ok ? s_worker_stack : nullptr,
+			stack_ok ? got : 0, &wcap);
+
+		if (used_fallback && wcap.frame_count > 0 &&
+			_wcsnicmp(wcap.frames[0].text, L"ntdll.dll+", 10) == 0)
+			continue;
+
+		const uint64_t delta_ms = w.delta_100ns / 10000;
+		wchar_t rip_buf[32];
+		_snwprintf(rip_buf, 32, L"%llx", static_cast<unsigned long long>(wcap.rip));
+
+		trace += STR("\n[HangWatchdog] Worker tid=") + std::to_wstring(w.tid);
+		trace += STR(" name=") + Widen(w.name);
+		trace += STR(" cpu=") + std::to_wstring(delta_ms) + L"ms/" +
+			std::to_wstring(kWorkerSampleMs) + L"ms";
+		trace += STR(" rip=0x") + std::wstring(rip_buf);
+		if (used_fallback)
+			trace += STR(" mode=fallback");
+		AppendFrames(wcap, unwound, trace);
+		++reported_count;
+	}
+
+	if (used_fallback && reported_count == 0)
+		trace += STR("\n[HangWatchdog] Active workers: none (sampled workers waiting in ntdll.dll)");
 }
 
 } // namespace
@@ -634,37 +993,25 @@ void TickProfiler::CaptureGameThreadStack(int64_t stalled_ms, bool in_tick)
 	s_ctx.ContextFlags = 0;
 	std::memset(s_stack, 0, sizeof(s_stack));
 
-	HANDLE hThread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
-		THREAD_QUERY_INFORMATION, FALSE, tid);
-	if (!hThread)
+	SIZE_T got = 0;
+	bool stack_ok = false;
+	DWORD gle = 0;
+	const SnapshotResult snap_res = CaptureThreadSnapshot(tid, s_ctx, s_stack,
+		sizeof(s_stack), got, stack_ok, gle);
+	if (snap_res == SnapshotResult::OpenFailed)
 	{
 		Output::send<LogLevel::Error>(
 			STR("[HangWatchdog] OpenThread({}) failed gle={} stall={}ms in_tick={}\n"),
-			tid, GetLastError(), stalled_ms, in_tick);
+			tid, gle, stalled_ms, in_tick);
 		return;
 	}
-
-	// ---- SUSPENDED WINDOW: ONLY these two calls, then resume. ----
-	if (SuspendThread(hThread) == static_cast<DWORD>(-1))
-	{
-		CloseHandle(hThread);
+	if (snap_res == SnapshotResult::SuspendFailed)
 		return;
-	}
-	s_ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-	const BOOL ctx_ok = GetThreadContext(hThread, &s_ctx);
-	SIZE_T got = 0;
-	const BOOL stack_ok = ctx_ok && ReadProcessMemory(GetCurrentProcess(),
-		reinterpret_cast<LPCVOID>(s_ctx.Rsp), s_stack, sizeof(s_stack), &got) &&
-		got > 0;
-	ResumeThread(hThread);
-	CloseHandle(hThread);
-	// ---- GameThread is running again; everything below is unrestricted. ----
-
-	if (!ctx_ok)
+	if (snap_res == SnapshotResult::ContextFailed)
 	{
 		Output::send<LogLevel::Error>(
 			STR("[HangWatchdog] GetThreadContext failed gle={} stall={}ms in_tick={}\n"),
-			GetLastError(), stalled_ms, in_tick);
+			gle, stalled_ms, in_tick);
 		return;
 	}
 
@@ -682,16 +1029,8 @@ void TickProfiler::CaptureGameThreadStack(int64_t stalled_ms, bool in_tick)
 		_snwprintf(tmp, 32, L"%llx", static_cast<unsigned long long>(capture.rip));
 		return std::wstring(tmp);
 	}();
-	if (!unwound)
-		trace += STR(" (unwind unavailable)");
-	for (int i = 0; i < capture.frame_count; ++i)
-	{
-		wchar_t idx[8];
-		_snwprintf(idx, 8, L"%02d", i);
-		trace += STR("\n  #") + std::wstring(idx) + L" " + capture.frames[i].text;
-	}
-	if (capture.frame_count == 0 && unwound)
-		trace += STR("\n  (no frames resolved)");
+	AppendFrames(capture, unwound, trace);
+	AppendWorkerStacks(tid, capture, m_watchdog_stop, trace);
 
 	// UE4SS.log via Output::send — safe now, GameThread is running.
 	Output::send<LogLevel::Error>(STR("{}\n"), trace);
