@@ -6,6 +6,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
+### [server/v0.44.8] - 2026-12-07
+
+#### Fixed
+- `BuildingDPGuid`: Assign deterministic, restart-persistent `DeliveryPointGuid` values (`{Net_BuildingGuid.A, B, C, D + 3 + slotIdx}`) synchronously after `AMTBuilding::ApplyBuildingStep` (and on `OnRep_BuildingGuid`) to `ChildActorComponent`-hosted `AMTDeliveryPoint` actors on constructible/tiered buildings, skipping `Server_ConstructionDeliveryPoint` (`D + 1`) and `Net_DepotDeliveryPoint` (`D + 2`) so multi-tier buildings with both a construction site and an operational DP never collide.
+
+#### Added
+- Exposed `SyncAndAuditBuildingDPGuids()` to Lua and scheduled a one-shot startup audit in `Scripts/main.lua` (`ExecuteInGameThreadWithDelay(10000, ...)`) logging any zero or duplicate live `DeliveryPointGuid`s.
+
 ### [server/v0.44.7] - 2026-12-04
 
 #### Fixed

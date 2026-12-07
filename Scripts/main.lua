@@ -197,4 +197,17 @@ local function LoadWebserver()
 end
 
 LoadWebserver()
+
+if type(SyncAndAuditBuildingDPGuids) == "function" then
+  ExecuteInGameThreadWithDelay(10000, function()
+    local ok, stats = pcall(SyncAndAuditBuildingDPGuids)
+    if ok and type(stats) == "table" then
+      LogOutput("INFO", "[BuildingDPGuid] Startup audit: total=%d synced=%d zero=%d collisions=%d",
+        stats.total or 0, stats.synced or 0, stats.zero_guids or 0, stats.collisions or 0)
+    elseif not ok then
+      LogOutput("ERROR", "[BuildingDPGuid] Startup audit failed: %s", tostring(stats))
+    end
+  end)
+end
+
 LogOutput("INFO", "Mod loaded")
