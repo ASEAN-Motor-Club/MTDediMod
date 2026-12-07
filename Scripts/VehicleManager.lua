@@ -2942,6 +2942,15 @@ local function BuildSpawnParams(content)
   return params
 end
 
+---A caller may pin the spawn to the Location/Rotation it sent (backend road-snapped
+---placement) instead of the driver pawn's own transform. Anything else keeps the
+---previous behaviour: a spawn with a driver is stamped onto that driver's pawn.
+---@param content table
+---@return boolean
+local function UsesExplicitPlacement(content)
+  return content.placement == "explicit"
+end
+
 local function HandleSpawnVehicle(session)
   local content = json.parse(session.content)
 
@@ -2954,7 +2963,7 @@ local function HandleSpawnVehicle(session)
       end
 
       local pawn = PC:K2_GetPawn()
-      if pawn:IsValid() then
+      if pawn:IsValid() and not UsesExplicitPlacement(content) then
         content.Rotation = RotatorToTable(pawn:K2_GetActorRotation())
         content.Location = VectorToTable(pawn:K2_GetActorLocation())
         content.Location.Z = content.Location.Z - 95
@@ -2972,7 +2981,7 @@ local function HandleSpawnVehicle(session)
 
     -- Legacy direct-spawn path (fallback)
     if content.AssetPath and content.Location then
-      if content.driverGuid ~= nil then
+      if content.driverGuid ~= nil and not UsesExplicitPlacement(content) then
         local PC = GetPlayerControllerFromGuid(content.driverGuid)
         if PC:IsValid() then
           local pawn = PC:K2_GetPawn()

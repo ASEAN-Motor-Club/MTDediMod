@@ -174,6 +174,7 @@ local function LoadWebserver()
     server.registerHandler("/player_vehicles/*/apply_captured_vehicle", "POST", vehicleManager.HandleApplyCapturedVehicle)
 
     -- Asset management
+    server.registerHandler("/vehicles/bounds", "POST", assetManager.HandleMeasureVehicleBounds)
     server.registerHandler("/assets/spawn", "POST", assetManager.HandleSpawnActor)
     server.registerHandler("/assets/despawn", "POST", assetManager.HandleDespawnActor)
 
