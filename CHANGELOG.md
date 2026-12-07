@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
+### [server/v0.44.10] - 2026-12-07
+
+#### Fixed
+- `BuildingDPGuid`: Set `bAlwaysRelevant = true` and `bNetUseOwnerRelevancy = false` on dynamically spawned building `ChildActor` `MTDeliveryPoint` actors so distant clients receive the replicated DP actor and resolve custom non-`.locres` `MissionPointName` values on the delivery board instead of rendering `""`.
+
 ### [server/v0.44.9] - 2026-12-07
 
 #### Fixed

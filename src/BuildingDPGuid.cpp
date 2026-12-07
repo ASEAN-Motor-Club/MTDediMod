@@ -281,6 +281,17 @@ namespace
         return (g.A | g.B | g.C | g.D) == 0;
     }
 
+    void SetActorBoolProp(UObject* obj, const wchar_t* propName, bool value)
+    {
+        if (auto* prop = PropertyCache::GetObjectProp(obj, propName))
+        {
+            if (auto* boolProp = CastField<FBoolProperty>(prop))
+            {
+                boolProp->SetPropertyValueInContainer(obj, value);
+            }
+        }
+    }
+
     bool FGuidEquals(const FGuid& a, const FGuid& b)
     {
         return a.A == b.A && a.B == b.B && a.C == b.C && a.D == b.D;
@@ -408,6 +419,13 @@ namespace
         for (const auto& [compName, dp] : slots)
         {
             if (dp == constrDP || dp == depotDP) continue;
+
+            // Dynamically spawned building ChildActor DPs default to bAlwaysRelevant=false
+            // (~50m net cull radius), so distant clients see ReceiverPoint=NIL and render ""
+            // for custom non-.locres MissionPointName strings. Replicating them everywhere lets
+            // remote delivery boards read PointName directly from the actor.
+            SetActorBoolProp(dp, STR("bAlwaysRelevant"), true);
+            SetActorBoolProp(dp, STR("bNetUseOwnerRelevancy"), false);
 
             auto* dpGuidProp = PropertyCache::GetObjectProp(dp, STR("DeliveryPointGuid"));
             if (!dpGuidProp)
