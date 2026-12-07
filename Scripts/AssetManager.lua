@@ -370,8 +370,46 @@ RegisterKeyBind(Key.UP_ARROW, { ModifierKey.CONTROL, ModifierKey.SHIFT, Modifier
   AddAssetTransformOffset { Rotation = { Roll = 1 * changeRate, Pitch = 0, Yaw = 0 } }
 end)
 
+---Handle POST /vehicles/bounds
+---Body: { AssetPath: string }
+---Spawns the class far above the map, reads its actor-local component bounding
+---box, destroys it, and returns the numbers. Used once per game version to build
+---the backend's vehicle_bounds.json (road-snapped /spawn needs the box to keep
+---large vehicles out of the ground); never called during gameplay.
+---@type RequestPathHandler
+local function HandleMeasureVehicleBounds(session)
+  local content = json.parse(session.content)
+  local assetPath = content and content.AssetPath
+  if not assetPath then
+    return { error = "Missing AssetPath" }, nil, 400
+  end
+  local probeTag = "amc_bounds_probe"
+  local spawned, _, actor = SpawnActor(
+    assetPath,
+    { X = 0.0, Y = 0.0, Z = 400000.0 },
+    { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 },
+    probeTag
+  )
+  ---@cast actor AActor
+  if not spawned or not actor or not actor:IsValid() then
+    return { error = "Failed to spawn probe actor: " .. assetPath }, nil, 500
+  end
+  local box = actor:GetComponentsBoundingBox(true, true)
+  local origin = actor:K2_GetActorLocation()
+  DestroyActor(probeTag)
+  return {
+    bounds = {
+      min_z = box.Min.Z - origin.Z,
+      max_z = box.Max.Z - origin.Z,
+      half_length = (box.Max.X - box.Min.X) / 2.0,
+      half_width = (box.Max.Y - box.Min.Y) / 2.0,
+    },
+  }, nil, 200
+end
+
 return {
   SpawnActor = SpawnActor,
   HandleSpawnActor = HandleSpawnActor,
-  HandleDespawnActor = HandleDespawnActor
+  HandleDespawnActor = HandleDespawnActor,
+  HandleMeasureVehicleBounds = HandleMeasureVehicleBounds
 }

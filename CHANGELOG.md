@@ -6,6 +6,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
+### [server/v0.44.12] - 2026-12-07
+
+#### Added
+- `VehicleSpawn`: `POST /vehicles/bounds` probe spawns a vehicle class far above the map, returns its actor-local component bounding box and destroys it. Used once per game version to build the backend's `vehicle_bounds.json`, which `/spawn` reads to lift a vehicle clear of the ground by its own size.
+
+#### Fixed
+- `VehicleSpawn`: `placement = "explicit"` on `POST /vehicles/spawn` keeps the caller's `Location`/`Rotation` instead of stamping the driver pawn's own transform over it, so the backend can spawn a vehicle on a road spline 20 m away from the admin. Callers that do not send the flag behave exactly as before.
+
 ### [server/v0.44.11] - 2026-12-07
 
 #### Added
