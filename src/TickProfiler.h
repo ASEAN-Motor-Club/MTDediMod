@@ -66,11 +66,14 @@ private:
 	// --- Hang watchdog ---
 	// Detects GameThread stalls (>= MOD_HANG_WATCHDOG_MS, default 5000 ms; 0
 	// disables) from a background thread and captures module+0xRVA stack
-	// traces of the GameThread.  Capture safety: while the GameThread is
+	// traces of the GameThread.  Capture safety: while any thread is
 	// suspended, ONLY GetThreadContext + ReadProcessMemory into pre-allocated
 	// buffers run (zero heap allocation, zero logging, zero VirtualQuery /
 	// DbgHelp); module resolution, unwinding and all I/O happen after the
-	// thread is resumed.  Rate-limited to 4 snapshots per stall (5/15/30/60 s).
+	// thread is resumed.  After resuming GameThread, samples sibling thread
+	// CPU deltas (GetThreadTimes) and captures stacks for active worker
+	// threads one at a time using the same suspend-safe invariant.
+	// Rate-limited to 4 snapshots per stall (5/15/30/60 s).
 	void StartWatchdog();
 	void StopWatchdog();
 	void WatchdogLoop();

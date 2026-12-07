@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
+### [server/v0.44.11] - 2026-12-07
+
+#### Added
+- `HangWatchdog`: After resuming `GameThread` on a stall, sample sibling thread CPU deltas (`GetThreadTimes` over 100 ms, with a fallback to named Unreal worker threads when `GameThread` is waiting in `ntdll.dll`/`kernelbase.dll`) and capture `module+0xRVA` stack traces for up to 4 active worker threads one at a time using the same suspend-safe snapshot path.
+
 ### [server/v0.44.10] - 2026-12-07
 
 #### Fixed
