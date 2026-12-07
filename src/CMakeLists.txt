@@ -34,6 +34,7 @@ FetchContent_MakeAvailable(Boost)
 # (file(GLOB) doesn't work reliably with external add_subdirectory)
 set(SRC_FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/AdminHide.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/BuildingDPGuid.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/dllmain.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/EventManager.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/EventsRoute.cpp"
@@ -50,6 +51,7 @@ set(SRC_FILES
 
 set(HDR_FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/AdminHide.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/BuildingDPGuid.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/dllmain.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/EventManager.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/EventsRoute.h"

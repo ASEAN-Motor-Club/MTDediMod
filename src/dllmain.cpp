@@ -23,6 +23,7 @@
 #include "TickProfiler.h"
 #include "PropertyCache.h"
 #include "AdminHide.h"
+#include "BuildingDPGuid.h"
 #include "TrafficNormalizer.h"
 
 using namespace RC;
@@ -46,6 +47,7 @@ MotorTownMods::~MotorTownMods()
 {
 	// Unregister native hooks and the location tick hook before the generic
 	// UnregisterAllHooks sweep so trampolines and FCallbacks release cleanly.
+	BuildingDPGuid::Uninstall();
 	TrafficNormalizer::Uninstall();
 	LocationSampler::Get().Stop();
 	HookManager::UnregisterAllHooks();
@@ -258,6 +260,10 @@ auto MotorTownMods::on_unreal_init() -> void
 	// Normalize AI traffic density across dense urban and sparse rural roads
 	// (disable with MOD_TRAFFIC_NORM_ENABLE=0).
 	TrafficNormalizer::Install();
+
+	// Assign persistent per-instance GUIDs to AMTBuilding ChildActorComponent DPs
+	// (disable with MOD_BUILDING_DP_GUID_ENABLE=0).
+	BuildingDPGuid::Install();
 
 	// Init API server
 	auto server = Webserver::Get();
@@ -1712,6 +1718,22 @@ auto MotorTownMods::on_lua_start(
 		}
 
 		lua_net.set_bool(true);
+		return 1;
+	});
+
+	// SyncAndAuditBuildingDPGuids() -> { synced = N, total = T, zero_guids = Z, collisions = C }
+	lua.register_function("SyncAndAuditBuildingDPGuids", [](const LuaMadeSimple::Lua& lua_net) -> int {
+		BuildingDPGuid::AuditStats stats = BuildingDPGuid::SyncAndAuditAll();
+		lua_State* L = lua_net.get_lua_state();
+		lua_createtable(L, 0, 4);
+		lua_pushinteger(L, stats.synced);
+		lua_setfield(L, -2, "synced");
+		lua_pushinteger(L, stats.total);
+		lua_setfield(L, -2, "total");
+		lua_pushinteger(L, stats.zero_guids);
+		lua_setfield(L, -2, "zero_guids");
+		lua_pushinteger(L, stats.collisions);
+		lua_setfield(L, -2, "collisions");
 		return 1;
 	});
 }
