@@ -313,12 +313,133 @@ namespace
                            static_cast<uint32_t>(guid.D));
     }
 
+    bool ContainsPtr(const std::vector<UObject*>& vec, UObject* ptr)
+    {
+        return std::find(vec.begin(), vec.end(), ptr) != vec.end();
+    }
+
+    void CollectActorChildDPs(
+        UObject* actor,
+        int depth,
+        UClass* cacClass,
+        UClass* dpClass,
+        std::vector<std::pair<std::wstring, UObject*>>& slots,
+        std::vector<UObject*>& visitedActors,
+        std::vector<UObject*>& visitedComps)
+    {
+        if (!IsLiveInstance(actor) || ContainsPtr(visitedActors, actor)) return;
+        visitedActors.push_back(actor);
+
+        const wchar_t* compArrayProps[] = {
+            STR("BlueprintCreatedComponents"),
+            STR("InstanceComponents"),
+        };
+
+        for (const wchar_t* propName : compArrayProps)
+        {
+            auto* arrProp = PropertyCache::GetObjectProp(actor, propName);
+            if (!arrProp) continue;
+            const auto* comps = arrProp->ContainerPtrToValuePtr<TArray<UObject*>>(actor);
+            if (!comps) continue;
+
+            for (UObject* comp : *comps)
+            {
+                if (!IsLiveInstance(comp) || !comp->IsA(cacClass) || ContainsPtr(visitedComps, comp))
+                {
+                    continue;
+                }
+                visitedComps.push_back(comp);
+
+                auto* childProp = PropertyCache::GetObjectProp(comp, STR("ChildActor"));
+                if (!childProp) continue;
+                UObject* const* childPtr = childProp->ContainerPtrToValuePtr<UObject*>(comp);
+                UObject* child = childPtr ? *childPtr : nullptr;
+                if (!IsLiveInstance(child)) continue;
+
+                if (child->IsA(dpClass))
+                {
+                    slots.emplace_back(comp->GetName(), child);
+                }
+                else if (depth < 2)
+                {
+                    CollectActorChildDPs(child, depth + 1, cacClass, dpClass, slots, visitedActors, visitedComps);
+                }
+            }
+        }
+
+        if (depth < 2)
+        {
+            if (auto* childrenProp = PropertyCache::GetObjectProp(actor, STR("Children")))
+            {
+                if (const auto* children = childrenProp->ContainerPtrToValuePtr<TArray<UObject*>>(actor))
+                {
+                    for (UObject* child : *children)
+                    {
+                        if (!IsLiveInstance(child) || child->IsA(dpClass)) continue;
+                        CollectActorChildDPs(child, depth + 1, cacClass, dpClass, slots, visitedActors, visitedComps);
+                    }
+                }
+            }
+        }
+    }
+
+    int ApplySlotsToBuilding(
+        UObject* bld,
+        const FGuid& bldGuid,
+        std::vector<std::pair<std::wstring, UObject*>>& slots)
+    {
+        // Never overwrite Construction Sites (D+1) or Company Depots (D+2).
+        UObject* constrDP = nullptr;
+        if (auto* cProp = PropertyCache::GetObjectProp(bld, STR("Server_ConstructionDeliveryPoint")))
+        {
+            if (UObject* const* p = cProp->ContainerPtrToValuePtr<UObject*>(bld)) constrDP = *p;
+        }
+        UObject* depotDP = nullptr;
+        if (auto* dProp = PropertyCache::GetObjectProp(bld, STR("Net_DepotDeliveryPoint")))
+        {
+            if (UObject* const* p = dProp->ContainerPtrToValuePtr<UObject*>(bld)) depotDP = *p;
+        }
+
+        std::sort(slots.begin(), slots.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        int synced = 0;
+        uint32_t slotIdx = 0;
+        for (const auto& [compName, dp] : slots)
+        {
+            if (dp == constrDP || dp == depotDP) continue;
+
+            auto* dpGuidProp = PropertyCache::GetObjectProp(dp, STR("DeliveryPointGuid"));
+            if (!dpGuidProp)
+            {
+                ++slotIdx;
+                continue;
+            }
+            const FGuid* curGuid = dpGuidProp->ContainerPtrToValuePtr<FGuid>(dp);
+            FGuid expected = DeriveChildDPGuid(bldGuid, slotIdx);
+            if (!curGuid || !FGuidEquals(*curGuid, expected))
+            {
+                g_set_dp_guid(dp, &expected);
+                ++synced;
+                Output::send<LogLevel::Normal>(
+                    STR("[BuildingDPGuid] Assigned DP {} (comp={}) -> {} from Building {}\n"),
+                    dp->GetName(),
+                    compName,
+                    FormatGuidHexW(expected),
+                    FormatGuidHexW(bldGuid));
+            }
+            ++slotIdx;
+        }
+        return synced;
+    }
+
     int SyncBuildingChildDPs(UObject* filterBuilding)
     {
         if (!g_set_dp_guid) return 0;
 
         static UClass* s_bld_class = nullptr;
         static UClass* s_dp_class = nullptr;
+        static UClass* s_cac_class = nullptr;
         if (!s_bld_class)
         {
             s_bld_class = UObjectGlobals::StaticFindObject<UClass*>(
@@ -329,16 +450,37 @@ namespace
             s_dp_class = UObjectGlobals::StaticFindObject<UClass*>(
                 nullptr, nullptr, STR("/Script/MotorTown.MTDeliveryPoint"));
         }
-        if (!s_bld_class || !s_dp_class) return 0;
+        if (!s_cac_class)
+        {
+            s_cac_class = UObjectGlobals::StaticFindObject<UClass*>(
+                nullptr, nullptr, STR("/Script/Engine.ChildActorComponent"));
+        }
+        if (!s_bld_class || !s_dp_class || !s_cac_class) return 0;
 
+        // Hot path (hook_apply_building_step / OnRep_BuildingGuid): inspect only this building's
+        // own components and child actors so startup does not scan GUObjectArray per building.
         if (filterBuilding)
         {
             if (!IsLiveInstance(filterBuilding) || !filterBuilding->IsA(s_bld_class))
             {
                 return 0;
             }
+
+            auto* guidProp = PropertyCache::GetObjectProp(filterBuilding, STR("Net_BuildingGuid"));
+            if (!guidProp) return 0;
+            const FGuid* bldGuid = guidProp->ContainerPtrToValuePtr<FGuid>(filterBuilding);
+            if (!bldGuid || IsZeroGuid(*bldGuid)) return 0;
+
+            std::vector<std::pair<std::wstring, UObject*>> slots;
+            std::vector<UObject*> visitedActors;
+            std::vector<UObject*> visitedComps;
+            CollectActorChildDPs(filterBuilding, 0, s_cac_class, s_dp_class, slots, visitedActors, visitedComps);
+            if (slots.empty()) return 0;
+
+            return ApplySlotsToBuilding(filterBuilding, *bldGuid, slots);
         }
 
+        // Full-world sweep path (SyncAndAuditAll only).
         std::vector<UObject*> comps;
         UObjectGlobals::FindAllOf(STR("ChildActorComponent"), comps);
 
@@ -383,7 +525,6 @@ namespace
                 cur = next ? next : cur->GetOuterPrivate();
             }
             if (!ownerBld) continue;
-            if (filterBuilding && ownerBld != filterBuilding) continue;
 
             byBuilding[ownerBld].emplace_back(comp->GetName(), dp);
         }
@@ -396,47 +537,7 @@ namespace
             const FGuid* bldGuid = guidProp->ContainerPtrToValuePtr<FGuid>(bld);
             if (!bldGuid || IsZeroGuid(*bldGuid)) continue;
 
-            // Never overwrite Construction Sites (D+1) or Company Depots (D+2).
-            UObject* constrDP = nullptr;
-            if (auto* cProp = PropertyCache::GetObjectProp(bld, STR("Server_ConstructionDeliveryPoint")))
-            {
-                if (UObject* const* p = cProp->ContainerPtrToValuePtr<UObject*>(bld)) constrDP = *p;
-            }
-            UObject* depotDP = nullptr;
-            if (auto* dProp = PropertyCache::GetObjectProp(bld, STR("Net_DepotDeliveryPoint")))
-            {
-                if (UObject* const* p = dProp->ContainerPtrToValuePtr<UObject*>(bld)) depotDP = *p;
-            }
-
-            std::sort(slots.begin(), slots.end(),
-                      [](const auto& a, const auto& b) { return a.first < b.first; });
-
-            uint32_t slotIdx = 0;
-            for (const auto& [compName, dp] : slots)
-            {
-                if (dp == constrDP || dp == depotDP) continue;
-
-                auto* dpGuidProp = PropertyCache::GetObjectProp(dp, STR("DeliveryPointGuid"));
-                if (!dpGuidProp)
-                {
-                    ++slotIdx;
-                    continue;
-                }
-                const FGuid* curGuid = dpGuidProp->ContainerPtrToValuePtr<FGuid>(dp);
-                FGuid expected = DeriveChildDPGuid(*bldGuid, slotIdx);
-                if (!curGuid || !FGuidEquals(*curGuid, expected))
-                {
-                    g_set_dp_guid(dp, &expected);
-                    ++synced;
-                    Output::send<LogLevel::Normal>(
-                        STR("[BuildingDPGuid] Assigned DP {} (comp={}) -> {} from Building {}\n"),
-                        dp->GetName(),
-                        compName,
-                        FormatGuidHexW(expected),
-                        FormatGuidHexW(*bldGuid));
-                }
-                ++slotIdx;
-            }
+            synced += ApplySlotsToBuilding(bld, *bldGuid, slots);
         }
         return synced;
     }

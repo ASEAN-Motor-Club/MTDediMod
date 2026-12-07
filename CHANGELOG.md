@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
+### [server/v0.44.9] - 2026-12-07
+
+#### Fixed
+- `BuildingDPGuid`: Eliminated an O(N_buildings × N_total_UObjects) `FindAllOf("ChildActorComponent")` global scan inside `SyncBuildingChildDPs(filterBuilding)` on the `ApplyBuildingStep` / `OnRep_BuildingGuid` hook path. Per-building sync now inspects only the building's own `BlueprintCreatedComponents`, `InstanceComponents`, and `Children` (and exits early if `Net_BuildingGuid` is zero), removing the multi-minute `GameThread` startup stall on large saves.
+
 ### [server/v0.44.8] - 2026-12-07
 
 #### Fixed
