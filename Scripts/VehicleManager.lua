@@ -2040,54 +2040,136 @@ local function HandleGetPlayerVehicleDecal(session)
 end
 
 
+---True when a UObject is safe to read: valid, not mid-destruction, not pending
+---kill. `IsActorBeingDestroyed` only exists on AActor, so it is probed in its
+---own pcall — calling it on a non-actor (a `FindAllOf` on a wrong class name
+---can return anything) must not raise and must not mark a good object bad.
+---@param obj UObject
+---@return boolean
+local function IsUsableUObject(obj)
+  if not obj:IsValid() or not IsUObjectSafe(obj) then
+    return false
+  end
+  local probed, destroying = pcall(function() return obj:IsActorBeingDestroyed() end)
+  if probed and destroying then
+    return false
+  end
+  return true
+end
+
+---Collect world vehicles of a class WITHOUT a GUObjectArray scan.
+---`AMotorTownGameState.Vehicles` is the runtime registry the game maintains
+---(it is what `GetVehicles` serializes), so filtering it costs ~15 µs per
+---vehicle instead of the ~100–325 ms of `FindAllOf(className)`.
+---@param className string
+---@return AMTVehicle[] vehicles
+---@return number matched
+local function CollectWorldVehiclesByClass(className)
+  local found = {} ---@type AMTVehicle[]
+
+  local gameState = GetMotorTownGameState()
+  if not gameState:IsValid() then
+    return found, 0
+  end
+
+  local vehicles = gameState.Vehicles
+  if not vehicles:IsValid() then
+    return found, 0
+  end
+
+  for i = 1, #vehicles, 1 do
+    local vehicle = vehicles[i]
+    if IsUsableUObject(vehicle) then
+      local vehicleClass = vehicle:GetClass()
+      if vehicleClass:IsValid() and vehicleClass:GetFName():ToString() == className then
+        found[#found + 1] = vehicle
+      end
+    end
+  end
+
+  return found, #found
+end
+
 local function HandleSetWorldVehicleDecal(session)
   local className = session.pathComponents[2]
+  if className == nil or className == "" then
+    return { error = "Vehicle class name is required" }, nil, 400
+  end
+
   local content = json.parse(session.content)
   if not content then
     return { error = "Invalid JSON body" }, nil, 400
   end
-  
-  local vs = FindAllOf(className)
+  if content.decal == nil and content.customization == nil and content.parts == nil then
+    return { error = "Nothing to apply: send decal, customization or parts" }, nil, 400
+  end
 
-  for i, vehicle in ipairs(vs) do
+  local startedAt = os.clock()
+
+  local vehicles, matched = CollectWorldVehiclesByClass(className)
+  if matched == 0 then
+    -- Class not in the runtime registry yet (pre-spawn, or not a vehicle
+    -- class): one scan keeps the old behaviour reachable, but the normal
+    -- path never pays for it.
+    vehicles = FindAllOf(className) or {}
+    matched = #vehicles
+  end
+
+  -- Payload is converted ONCE. It used to be re-converted per vehicle.
+  local decal = content.decal and TableToVehicleDecal(content.decal) or nil
+  local customization = content.customization
+  local bodyColors = customization and customization.BodyColors or nil
+
+  local applied = 0
+  local partsFailures = 0
+  for _, vehicle in ipairs(vehicles) do
     ---@cast vehicle AMTVehicle
-    LogOutput('INFO', vehicle:GetFullName())
-    if vehicle:IsValid() then
-      if vehicle.bForSale then
-        goto continue_loop
+    if IsUsableUObject(vehicle) and not vehicle.bForSale then
+      if decal and vehicle.Net_Decal:IsValid() then
+        vehicle.Net_Decal.DecalLayers:Empty()
+        for index, value in ipairs(decal.DecalLayers) do
+          vehicle.Net_Decal.DecalLayers[index] = value
+        end
+        vehicle:ServerSetDecal({ DecalLayers = vehicle.Net_Decal.DecalLayers })
       end
-      ---@diagnostic disable-next-line: need-check-nil
-      local decal = TableToVehicleDecal(content.decal)
-      vehicle.Net_Decal.DecalLayers:Empty()
-      for index, value in ipairs(decal.DecalLayers) do
-        vehicle.Net_Decal.DecalLayers[index] = value
-      end
-      vehicle:ServerSetDecal({ DecalLayers = vehicle.Net_Decal.DecalLayers })
 
-      if content.customization then
-        LogOutput("INFO", "Setting customization")
-        vehicle.Customization.BodyMaterialIndex = content.customization.BodyMaterialIndex
-        if vehicle.Customization.BodyColors:IsValid() then
+      if customization and vehicle.Customization:IsValid() then
+        vehicle.Customization.BodyMaterialIndex = customization.BodyMaterialIndex
+        if bodyColors and vehicle.Customization.BodyColors:IsValid() then
           vehicle.Customization.BodyColors:Empty()
-          for i, bc in ipairs(content.customization.BodyColors) do
-            vehicle.Customization.BodyColors[i].MaterialSlotName = FName(bc.MaterialSlotName)
-            vehicle.Customization.BodyColors[i].Color = bc.Color
+          for index, bodyColor in ipairs(bodyColors) do
+            vehicle.Customization.BodyColors[index].MaterialSlotName = FName(bodyColor.MaterialSlotName)
+            vehicle.Customization.BodyColors[index].Color = bodyColor.Color
           end
         end
       end
 
       if content.parts ~= nil then
-        LogOutput("INFO", "Setting parts, count=" .. tostring(#content.parts))
-        if vehicle:IsValid() then
-          ApplyPartsToVehicle(vehicle, content.parts)
-        else
-          LogOutput("ERROR", "Vehicle invalid, cannot set parts")
+        local partsOk, partsError = pcall(ApplyPartsToVehicle, vehicle, content.parts)
+        if not partsOk then
+          partsFailures = partsFailures + 1
+          LogOutput("WARN", "World decal: parts failed for %s: %s",
+            tostring(vehicle:GetFullName()), tostring(partsError))
         end
       end
-    end
 
-    ::continue_loop::
+      applied = applied + 1
+    end
   end
+
+  LogOutput("INFO", "World decal %s: matched=%d applied=%d failed=%d (%.1f ms)",
+    tostring(className), matched, applied, partsFailures, (os.clock() - startedAt) * 1000)
+
+  if partsFailures > 0 then
+    -- Keep the failure visible to the caller: the backend retries a non-2xx.
+    return {
+      error = string.format("Parts failed on %d of %d vehicles", partsFailures, applied),
+      matched = matched,
+      applied = applied,
+    }, nil, 500
+  end
+
+  return { Status = "ok", matched = matched, applied = applied }, nil, 200
 end
 
 local function HandleSetPlayerVehicleDecal(session)

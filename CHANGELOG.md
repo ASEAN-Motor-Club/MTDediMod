@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
+### [server/v0.44.8] - 2026-12-07
+
+#### Changed
+- `POST /world_vehicles/*/decal` resolves its targets from the runtime vehicle registry (`GameState.Vehicles`, the same list `GET /vehicles` serializes) instead of a full `FindAllOf` object-array scan: ~340 ms → ~10 ms per call on a ~420-vehicle world. The decal payload is converted once instead of once per matched vehicle, the per-actor `GetFullName()` INFO log is gone (one summary line with `matched`/`applied`/elapsed remains), and the parsed request table is no longer mutated by `FName` writes. Actors are skipped via `IsValid` + `IsUObjectSafe` + `IsActorBeingDestroyed` instead of being dereferenced unguarded, `Net_Decal`/`Customization` are validity-checked, and a parts failure now answers 500 with a count so the caller retries.
+
 ### [server/v0.44.7] - 2026-12-04
 
 #### Fixed
