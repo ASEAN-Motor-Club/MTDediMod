@@ -35,6 +35,7 @@ FetchContent_MakeAvailable(Boost)
 set(SRC_FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/AdminHide.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/BuildingDPGuid.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/CompanyVehicleSpawner.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/dllmain.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/EventManager.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/EventsRoute.cpp"
@@ -52,6 +53,7 @@ set(SRC_FILES
 set(HDR_FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/AdminHide.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/BuildingDPGuid.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/CompanyVehicleSpawner.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/dllmain.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/EventManager.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/EventsRoute.h"
@@ -104,6 +106,11 @@ target_compile_definitions(MotorTownMods PRIVATE _CRT_SECURE_NO_WARNINGS)
 # catches hardware access violations around raw engine pointer reads under /O2.
 set_source_files_properties(
     "${CMAKE_CURRENT_SOURCE_DIR}/TrafficNormalizer.cpp"
+    PROPERTIES COMPILE_OPTIONS "/EHa"
+)
+
+set_source_files_properties(
+    "${CMAKE_CURRENT_SOURCE_DIR}/CompanyVehicleSpawner.cpp"
     PROPERTIES COMPILE_OPTIONS "/EHa"
 )
 
