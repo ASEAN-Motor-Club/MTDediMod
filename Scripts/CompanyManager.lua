@@ -1303,8 +1303,78 @@ local function ScheduleBootAutoSpawn()
   end)
 end
 
+---Convert a company depot to a JSON serializable table.
+---Fields are read individually: converting the whole FMTCompanyDepot (DailyStats,
+---Server_Building) is the known UE4SS struct-to-table GC-corruption crash path.
+---@param depot FMTCompanyDepot
+local function DepotToTable(depot)
+  local data = {}
+  data.BuildingGuid = GuidToString(depot.BuildingGuid)
+  data.HouseGuid = GuidToString(depot.HouseGuid)
+  data.Name = depot.Name:ToString()
+  data.OwnerCharacterId = CharacterIdToTable(depot.OwnerCharacterId)
+  data.CompanyGuid = GuidToString(depot.CompanyGuid)
+  data.bIsUnderConstruction = depot.bIsUnderConstruction
+  data.Storage = depot.Storage
+  data.StorageMultiplier = depot.StorageMultiplier
+  data.NumActiveVehicles = depot.NumActiveVehicles
+  data.RunningCostPer10Mins = depot.RunningCostPer10Mins
+  return data
+end
+
+---Get every depot, or only one company's depots.
+---Storage is the depot fill as a fraction: 0.0 empty, 1.0 full.
+---@param companyGuid string?
+---@param limit integer?
+local function GetDepots(companyGuid, limit)
+  local data = {}
+  local gameState = GetMotorTownGameState()
+  if not gameState:IsValid() then
+    return data
+  end
+  local system = gameState.Net_CompanySystem
+  if not system:IsValid() then
+    return data
+  end
+  local depots = system.Net_Depots
+  for i = 1, #depots, 1 do
+    if limit and limit <= #data then
+      break
+    end
+    local ok, row = pcall(DepotToTable, depots[i])
+    if ok and row then
+      if companyGuid and companyGuid ~= row.CompanyGuid then
+        goto continue
+      end
+      table.insert(data, row)
+    end
+    ::continue::
+  end
+  return data
+end
+
+---GET /depots and GET /companies/*/depots
+---@type RequestPathHandler
+local function HandleGetDepots(session)
+  local companyGuid = session.pathComponents[2]
+  if companyGuid then
+    companyGuid = companyGuid:upper()
+  end
+  local limit = nil
+  if session.queryComponents then
+    limit = tonumber(session.queryComponents.limit)
+  end
+
+  local depots = GetDepots(companyGuid, limit)
+  if companyGuid and #depots == 0 then
+    return { message = string.format("Depots for company %s not found", companyGuid) }, nil, 404
+  end
+  return { data = depots }
+end
+
 return {
   HandleGetCompanies = HandleGetCompanies,
+  HandleGetDepots = HandleGetDepots,
   HandleGetCorporations = HandleGetCorporations,
   HandleGetSpawnerStatus = HandleGetSpawnerStatus,
   HandleSpawnCompanyVehicles = HandleSpawnCompanyVehicles,
