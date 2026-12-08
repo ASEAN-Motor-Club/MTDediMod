@@ -458,7 +458,13 @@ local function HandleGetCorporations(session)
   return { data = corps }, nil, 200
 end
 
-local function BuildPendingSpawnQueue(companyGuid, vehicleIds, includeNonCorp)
+local function HasRouteGuid(routeGuid)
+  return type(routeGuid) == "string"
+    and #routeGuid == 32
+    and routeGuid ~= "00000000000000000000000000000000"
+end
+
+local function BuildPendingSpawnQueue(companyGuid, vehicleIds, includeNonCorp, onlyRouted)
   local listFn = rawget(_G, "MTListCorporations")
   if type(listFn) ~= "function" then
     return nil, "MTListCorporations C++ binding not registered"
@@ -493,7 +499,8 @@ local function BuildPendingSpawnQueue(companyGuid, vehicleIds, includeNonCorp)
         for _, v in ipairs(c.vehicles) do
           local vid = tonumber(v.vehicleId)
           local wantsThis = (not wantIdSet) or (vid and wantIdSet[vid])
-          if wantsThis and (not v.isSpawned) and v.hasOwnData then
+          local routeOk = (onlyRouted == false) or HasRouteGuid(v.routeGuid)
+          if wantsThis and routeOk and (not v.isSpawned) and v.hasOwnData then
             table.insert(queue, {
               guid = c.guid,
               companyName = c.name,
@@ -528,7 +535,7 @@ local function SpawnCompanyVehicles(opts)
     return nil, "MTSpawnCompanyVehicle C++ binding not registered", 503
   end
 
-  local queue, qErr = BuildPendingSpawnQueue(opts.companyGuid, opts.vehicleIds, opts.includeNonCorp)
+  local queue, qErr = BuildPendingSpawnQueue(opts.companyGuid, opts.vehicleIds, opts.includeNonCorp, opts.onlyRouted ~= false)
   if not queue then
     local statusCode = (opts.companyGuid and qErr and qErr:find("not found", 1, true)) and 404 or 500
     return nil, qErr, statusCode
@@ -657,6 +664,7 @@ local function HandleSpawnCompanyVehicles(session)
     companyGuid = pathGuid or body.companyGuid,
     vehicleIds = body.vehicleIds,
     includeNonCorp = body.includeNonCorp == true,
+    onlyRouted = (body.onlyRouted ~= false),
     handoverToAI = body.handoverToAI ~= false,
     delayMs = body.delayMs,
     sync = body.sync == true,
@@ -676,11 +684,13 @@ local function ScheduleBootAutoSpawn()
   local bootDelayMs = math.max(1000, math.floor(tonumber(os.getenv("MOD_AUTO_SPAWN_DELAY_MS")) or 15000))
   local staggerMs = math.max(100, math.floor(tonumber(os.getenv("MOD_AUTO_SPAWN_STAGGER_MS")) or 500))
   local includeNonCorp = (os.getenv("MOD_AUTO_SPAWN_INCLUDE_NON_CORP") == "1")
+  local onlyRouted = (os.getenv("MOD_AUTO_SPAWN_ONLY_ROUTED") ~= "0")
 
-  LogOutput("INFO", "[CorpAutoSpawn] Boot auto-spawn armed (delayMs=%d staggerMs=%d)", bootDelayMs, staggerMs)
+  LogOutput("INFO", "[CorpAutoSpawn] Boot auto-spawn armed (delayMs=%d staggerMs=%d onlyRouted=%s)", bootDelayMs, staggerMs, tostring(onlyRouted))
   ExecuteInGameThreadWithDelay(bootDelayMs, function()
     local data, errMsg = SpawnCompanyVehicles({
       includeNonCorp = includeNonCorp,
+      onlyRouted = onlyRouted,
       handoverToAI = true,
       delayMs = staggerMs,
       sync = false,

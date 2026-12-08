@@ -25,6 +25,7 @@
 #pragma pop_macro("check")
 
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
@@ -95,6 +96,8 @@ namespace
     uint32_t g_admin_auth_offset = 0;
     std::string g_init_error;
 
+    UObject* g_company_system = nullptr;
+    UWorld* g_company_system_world = nullptr;
     UObject* g_helper_pc = nullptr;
     UObject* g_helper_ps = nullptr;
     UWorld* g_helper_world = nullptr;
@@ -188,31 +191,6 @@ namespace
                 *rolePtr = 3;
             }
             *afterOut = *rolePtr;
-            return true;
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            return false;
-        }
-    }
-
-    __declspec(noinline) bool seh_read_gamestate_limits(
-        void* world,
-        void** gsOut,
-        uint8_t* bLimitOut,
-        int32_t* maxCorpOut,
-        int32_t* maxTotalCorpOut)
-    {
-        __try
-        {
-            void* gs = *reinterpret_cast<void**>(static_cast<uint8_t*>(world) + 0x160);
-            *gsOut = gs;
-            if (gs)
-            {
-                *bLimitOut = *(static_cast<uint8_t*>(gs) + 0x78c);
-                *maxCorpOut = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(gs) + 0x798);
-                *maxTotalCorpOut = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(gs) + 0x79c);
-            }
             return true;
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
@@ -340,6 +318,19 @@ namespace
 
     UObject* FindCompanySystem(UWorld** worldOut)
     {
+        if (IsLiveUObject(g_company_system))
+        {
+            UWorld* w = g_company_system->GetWorld();
+            if (w && IsLiveUObject(w) && w == g_company_system_world)
+            {
+                if (worldOut) *worldOut = w;
+                return g_company_system;
+            }
+        }
+
+        g_company_system = nullptr;
+        g_company_system_world = nullptr;
+
         std::vector<UObject*> systems;
         UObjectGlobals::FindAllOf(STR("MTCompanySystem"), systems);
         for (UObject* sys : systems)
@@ -347,6 +338,8 @@ namespace
             if (!IsLiveUObject(sys)) continue;
             UWorld* world = sys->GetWorld();
             if (!world || !IsLiveUObject(world)) continue;
+            g_company_system = sys;
+            g_company_system_world = world;
             if (worldOut) *worldOut = world;
             return sys;
         }
@@ -387,6 +380,8 @@ namespace
             return true;
         }
 
+        g_company_system = nullptr;
+        g_company_system_world = nullptr;
         g_helper_pc = nullptr;
         g_helper_ps = nullptr;
         g_helper_world = nullptr;
@@ -1207,7 +1202,7 @@ namespace CompanyVehicleSpawner
                 }
             }
 
-            // Re-affirm helperPC admin + Role authority and gather pre-call diagnostics.
+            // Re-affirm helperPC admin + Role authority and invoke SpawnVehicleInternal.
             if (!EnsureHelperPC(world, companySystem->GetOuterPrivate(), helperErr))
             {
                 spawnParamsProp->DestroyValue(spawnParamsPtr);
@@ -1218,43 +1213,7 @@ namespace CompanyVehicleSpawner
             uint8_t roleBefore = 0, roleAfter = 0;
             seh_ensure_role_authority(g_helper_pc, &roleBefore, &roleAfter);
 
-            void* gsPtr = nullptr;
-            uint8_t bLimit = 0;
-            int32_t maxCorp = -1, maxTotalCorp = -1;
-            seh_read_gamestate_limits(world, &gsPtr, &bLimit, &maxCorp, &maxTotalCorp);
-
-            auto countPcSpawned = [&]() -> int32_t {
-                auto* prop = static_cast<FArrayProperty*>(PropertyCache::GetObjectProp(g_helper_pc, STR("Net_SpawnedVehicles")));
-                if (!prop) return -1;
-                auto* arr = prop->ContainerPtrToValuePtr<FScriptArray>(g_helper_pc);
-                return arr ? arr->Num() : -1;
-            };
-            auto countWorldVeh = [&]() -> int32_t {
-                std::vector<UObject*> vs;
-                UObjectGlobals::FindAllOf(STR("MTVehicle"), vs);
-                int32_t n = 0;
-                for (UObject* o : vs) { if (IsLiveUObject(o)) ++n; }
-                return n;
-            };
-
-            int64_t spVid = 0;
-            std::wstring spKeyW = STR("?");
-            std::string spGuidHex = "?";
-            if (auto* p = PropertyCache::GetStructField(spawnParamsStruct, STR("VehicleId")))
-            {
-                spVid = *p->ContainerPtrToValuePtr<int64_t>(spawnParamsPtr);
-            }
-            if (auto* p = PropertyCache::GetStructField(spawnParamsStruct, STR("VehicleKey")))
-            {
-                spKeyW = p->ContainerPtrToValuePtr<FName>(spawnParamsPtr)->ToString();
-            }
-            if (auto* p = PropertyCache::GetStructField(spawnParamsStruct, STR("OwnerCompanyGuid")))
-            {
-                spGuidHex = FormatGuidHex(*p->ContainerPtrToValuePtr<FGuid>(spawnParamsPtr));
-            }
-
-            const int32_t pcSpawnedBefore = countPcSpawned();
-            const int32_t worldVehBefore = countWorldVeh();
+            const auto tSpawn0 = std::chrono::steady_clock::now();
 
             EmptyActorSet emptySet{};
             bool spawnCallOk = seh_call_spawn_vehicle_internal(
@@ -1269,26 +1228,6 @@ namespace CompanyVehicleSpawner
             // Destroy FMTVehicleSpawnParams members cleanly and free parameter buffer.
             spawnParamsProp->DestroyValue(spawnParamsPtr);
             FMemory::Free(paramsBuf);
-
-            const int32_t pcSpawnedAfter = countPcSpawned();
-            const int32_t worldVehAfter = countWorldVeh();
-
-            Output::send<LogLevel::Normal>(
-                STR("[CompanyVehicleSpawner] SpawnDiag vid={} spVid={} spKey={} spGuid={} role={}->{} gs=0x{:X} bLimit={} maxCorp={} maxTotal={} pcSpawned={}->{} worldVeh={}->{}\n"),
-                vehicleId,
-                spVid,
-                spKeyW,
-                to_wstring(spGuidHex),
-                roleBefore,
-                roleAfter,
-                reinterpret_cast<uintptr_t>(gsPtr),
-                bLimit,
-                maxCorp,
-                maxTotalCorp,
-                pcSpawnedBefore,
-                pcSpawnedAfter,
-                worldVehBefore,
-                worldVehAfter);
 
             if (!spawnCallOk)
             {
@@ -1342,9 +1281,19 @@ namespace CompanyVehicleSpawner
                 }
             }
 
+            const auto tSpawn1 = std::chrono::steady_clock::now();
+            const double elapsedMs = std::chrono::duration<double, std::milli>(tSpawn1 - tSpawn0).count();
             int32_t finalState = vStateProp ? static_cast<int32_t>(*vStateProp->ContainerPtrToValuePtr<uint8_t>(spawnedEntry)) : 0;
 
-            lua_createtable(L, 0, 7);
+            Output::send<LogLevel::Normal>(
+                STR("[CompanyVehicleSpawner] Spawned vid={} key={} actor={} state={} elapsed_ms={:.1f}\n"),
+                vehicleId,
+                to_wstring(vehicleKeyStr),
+                spawnedActor->GetName(),
+                finalState,
+                elapsedMs);
+
+            lua_createtable(L, 0, 8);
             lua_pushboolean(L, 1);
             lua_setfield(L, -2, "ok");
             lua_pushboolean(L, 0);
@@ -1359,6 +1308,8 @@ namespace CompanyVehicleSpawner
             lua_setfield(L, -2, "handoverAttempted");
             lua_pushstring(L, to_string(spawnedActor->GetName()).c_str());
             lua_setfield(L, -2, "actorName");
+            lua_pushnumber(L, elapsedMs);
+            lua_setfield(L, -2, "elapsedMs");
             return 1;
         });
     }
