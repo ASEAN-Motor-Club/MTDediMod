@@ -437,7 +437,24 @@ local function HandleGetSpawnerStatus(session)
   return { data = GetSpawnerStatusTable() }, nil, 200
 end
 
----GET /companies/corporations[?include_non_corp=1]
+local function NormalizeGuid(g)
+  if type(g) ~= "string" then return nil end
+  local cleaned = g:gsub("%s+", ""):gsub("-", ""):upper()
+  if #cleaned == 0 then return nil end
+  return cleaned
+end
+
+local function ParseGuidListCsv(csv)
+  local out = {}
+  if type(csv) ~= "string" or #csv == 0 then return out end
+  for part in csv:gmatch("[^,]+") do
+    local n = NormalizeGuid(part)
+    if n then table.insert(out, n) end
+  end
+  return out
+end
+
+---GET /companies/corporations[?include_non_corp=1&company_guid=...&company_guids=...]
 ---@type RequestPathHandler
 local function HandleGetCorporations(session)
   local fn = rawget(_G, "MTListCorporations")
@@ -445,15 +462,33 @@ local function HandleGetCorporations(session)
     return { message = "MTListCorporations C++ binding not registered" }, nil, 503
   end
   local inc = false
+  local wantGuids = nil
   if session and session.queryComponents then
     local q = session.queryComponents.include_non_corp
     if q == "1" or q == "true" then
       inc = true
     end
+    local gSingle = NormalizeGuid(session.queryComponents.company_guid)
+    local gList = ParseGuidListCsv(session.queryComponents.company_guids)
+    if gSingle or #gList > 0 then
+      wantGuids = {}
+      if gSingle then wantGuids[gSingle] = true end
+      for _, g in ipairs(gList) do wantGuids[g] = true end
+    end
   end
   local ok, corps = pcall(fn, inc)
   if not ok then
     return { message = "MTListCorporations failed: " .. tostring(corps) }, nil, 500
+  end
+  if wantGuids and type(corps) == "table" then
+    local filtered = {}
+    for _, c in ipairs(corps) do
+      local cg = NormalizeGuid(c.guid)
+      if cg and wantGuids[cg] then
+        table.insert(filtered, c)
+      end
+    end
+    corps = filtered
   end
   return { data = corps }, nil, 200
 end
@@ -464,63 +499,214 @@ local function HasRouteGuid(routeGuid)
     and routeGuid ~= "00000000000000000000000000000000"
 end
 
-local function BuildPendingSpawnQueue(companyGuid, vehicleIds, includeNonCorp, onlyRouted)
+local function ParseVehicleIdSet(vehicleIds)
+  if type(vehicleIds) ~= "table" then return nil, 0 end
+  local set = {}
+  local count = 0
+  for _, id in ipairs(vehicleIds) do
+    local n = tonumber(id)
+    if n and not set[n] then
+      set[n] = true
+      count = count + 1
+    end
+  end
+  return set, count
+end
+
+local function ResolveSpawnTargets(opts)
   local listFn = rawget(_G, "MTListCorporations")
   if type(listFn) ~= "function" then
-    return nil, "MTListCorporations C++ binding not registered"
+    return nil, "MTListCorporations C++ binding not registered", 503
   end
 
-  local wantIdSet = nil
-  if type(vehicleIds) == "table" and #vehicleIds > 0 then
-    wantIdSet = {}
-    for _, id in ipairs(vehicleIds) do
-      local n = tonumber(id)
-      if n then wantIdSet[n] = true end
+  local ok, corps = pcall(listFn, opts.includeNonCorp == true)
+  if not ok or type(corps) ~= "table" then
+    return nil, "MTListCorporations failed: " .. tostring(corps), 500
+  end
+
+  local compByGuid = {}
+  for _, c in ipairs(corps) do
+    local cg = NormalizeGuid(c.guid)
+    if cg then compByGuid[cg] = c end
+  end
+
+  local defaultX = tonumber(opts.x) or tonumber(os.getenv("MOD_AUTO_SPAWN_X")) or -48329.0
+  local defaultY = tonumber(opts.y) or tonumber(os.getenv("MOD_AUTO_SPAWN_Y")) or 153460.0
+  local defaultZ = tonumber(opts.z) or tonumber(os.getenv("MOD_AUTO_SPAWN_Z")) or -20850.0
+  local defaultYaw = tonumber(opts.yaw) or tonumber(os.getenv("MOD_AUTO_SPAWN_YAW")) or 90.0
+  local defaultHandover = (opts.handoverToAI ~= false)
+
+  local targetSpecs = {}
+  local isSingleCompanyRequest = false
+
+  if type(opts.targets) == "table" and #opts.targets > 0 then
+    for ti, t in ipairs(opts.targets) do
+      if type(t) ~= "table" then
+        return nil, string.format("targets[%d] must be an object", ti), 400
+      end
+      local ng = NormalizeGuid(t.companyGuid or t.guid)
+      if not ng or #ng ~= 32 then
+        return nil, string.format("targets[%d].companyGuid is missing or invalid", ti), 400
+      end
+      table.insert(targetSpecs, {
+        guid = ng,
+        vehicleIds = t.vehicleIds,
+        onlyRouted = t.onlyRouted,
+        handoverToAI = t.handoverToAI,
+        location = t.location or t.Location,
+        x = t.x or t.X,
+        y = t.y or t.Y,
+        z = t.z or t.Z,
+        yaw = t.yaw or t.Yaw,
+      })
+    end
+  elseif type(opts.companyGuids) == "table" and #opts.companyGuids > 0 then
+    for ci, cg in ipairs(opts.companyGuids) do
+      local ng = NormalizeGuid(cg)
+      if not ng or #ng ~= 32 then
+        return nil, string.format("companyGuids[%d] is invalid", ci), 400
+      end
+      table.insert(targetSpecs, {
+        guid = ng,
+        vehicleIds = opts.vehicleIds,
+      })
+    end
+  elseif opts.companyGuid ~= nil and #tostring(opts.companyGuid) > 0 then
+    local ng = NormalizeGuid(opts.companyGuid)
+    if not ng or #ng ~= 32 then
+      return nil, "Invalid companyGuid", 400
+    end
+    isSingleCompanyRequest = true
+    table.insert(targetSpecs, {
+      guid = ng,
+      vehicleIds = opts.vehicleIds,
+    })
+  else
+    for _, c in ipairs(corps) do
+      local ng = NormalizeGuid(c.guid)
+      if ng then
+        table.insert(targetSpecs, {
+          guid = ng,
+          vehicleIds = opts.vehicleIds,
+        })
+      end
     end
   end
 
-  local wantGuidUpper = nil
-  if type(companyGuid) == "string" and #companyGuid > 0 then
-    wantGuidUpper = companyGuid:gsub("-", ""):upper()
-  end
-
-  local ok, corps = pcall(listFn, includeNonCorp == true)
-  if not ok or type(corps) ~= "table" then
-    return nil, "MTListCorporations failed: " .. tostring(corps)
-  end
-
   local queue = {}
-  local matchedCompany = false
-  for _, c in ipairs(corps) do
-    local cGuid = type(c.guid) == "string" and c.guid:upper() or ""
-    if (not wantGuidUpper) or (cGuid == wantGuidUpper) then
-      matchedCompany = true
-      if type(c.vehicles) == "table" then
-        for _, v in ipairs(c.vehicles) do
+  local alreadySpawned = {}
+  local notFoundCompanies = {}
+  local notFoundVehicles = {}
+  local seenQueued = {}
+  local seenNotFoundComp = {}
+
+  for _, spec in ipairs(targetSpecs) do
+    local c = compByGuid[spec.guid]
+    if not c then
+      if not seenNotFoundComp[spec.guid] then
+        seenNotFoundComp[spec.guid] = true
+        table.insert(notFoundCompanies, spec.guid)
+      end
+    else
+      local idSet, idCount = ParseVehicleIdSet(spec.vehicleIds)
+      local useOnlyRouted
+      if spec.onlyRouted ~= nil then
+        useOnlyRouted = (spec.onlyRouted == true)
+      elseif opts.onlyRouted ~= nil then
+        useOnlyRouted = (opts.onlyRouted == true)
+      else
+        useOnlyRouted = (idCount == 0)
+      end
+
+      local tLoc = spec.location or {}
+      local tx = tonumber(tLoc.x or tLoc.X or spec.x) or defaultX
+      local ty = tonumber(tLoc.y or tLoc.Y or spec.y) or defaultY
+      local tz = tonumber(tLoc.z or tLoc.Z or spec.z) or defaultZ
+      local tyaw = tonumber(tLoc.yaw or tLoc.Yaw or spec.yaw) or defaultYaw
+      local tHandover
+      if spec.handoverToAI ~= nil then
+        tHandover = (spec.handoverToAI ~= false)
+      else
+        tHandover = defaultHandover
+      end
+
+      local vehById = {}
+      local vehs = type(c.vehicles) == "table" and c.vehicles or {}
+      for _, v in ipairs(vehs) do
+        local vid = tonumber(v.vehicleId)
+        if vid then vehById[vid] = v end
+      end
+
+      if idSet and idCount > 0 then
+        for vid, _ in pairs(idSet) do
+          local v = vehById[vid]
+          if not v or not v.hasOwnData then
+            table.insert(notFoundVehicles, { companyGuid = c.guid, vehicleId = vid })
+          elseif v.isSpawned then
+            table.insert(alreadySpawned, { companyGuid = c.guid, vehicleId = vid, vehicleKey = v.vehicleKey })
+          elseif (not useOnlyRouted) or HasRouteGuid(v.routeGuid) then
+            local dedupKey = c.guid .. ":" .. tostring(vid)
+            if not seenQueued[dedupKey] then
+              seenQueued[dedupKey] = true
+              table.insert(queue, {
+                guid = c.guid,
+                companyName = c.name,
+                vehicleId = vid,
+                vehicleKey = v.vehicleKey,
+                vehicleName = v.vehicleName,
+                routeGuid = v.routeGuid,
+                vehicleState = v.vehicleState,
+                handoverToAI = tHandover,
+                x = tx,
+                y = ty,
+                z = tz,
+                yaw = tyaw,
+              })
+            end
+          end
+        end
+      else
+        for _, v in ipairs(vehs) do
           local vid = tonumber(v.vehicleId)
-          local wantsThis = (not wantIdSet) or (vid and wantIdSet[vid])
-          local routeOk = (onlyRouted == false) or HasRouteGuid(v.routeGuid)
-          if wantsThis and routeOk and (not v.isSpawned) and v.hasOwnData then
-            table.insert(queue, {
-              guid = c.guid,
-              companyName = c.name,
-              vehicleId = vid,
-              vehicleKey = v.vehicleKey,
-              vehicleName = v.vehicleName,
-              routeGuid = v.routeGuid,
-              vehicleState = v.vehicleState,
-            })
+          if vid and v.hasOwnData then
+            if v.isSpawned then
+              table.insert(alreadySpawned, { companyGuid = c.guid, vehicleId = vid, vehicleKey = v.vehicleKey })
+            elseif (not useOnlyRouted) or HasRouteGuid(v.routeGuid) then
+              local dedupKey = c.guid .. ":" .. tostring(vid)
+              if not seenQueued[dedupKey] then
+                seenQueued[dedupKey] = true
+                table.insert(queue, {
+                  guid = c.guid,
+                  companyName = c.name,
+                  vehicleId = vid,
+                  vehicleKey = v.vehicleKey,
+                  vehicleName = v.vehicleName,
+                  routeGuid = v.routeGuid,
+                  vehicleState = v.vehicleState,
+                  handoverToAI = tHandover,
+                  x = tx,
+                  y = ty,
+                  z = tz,
+                  yaw = tyaw,
+                })
+              end
+            end
           end
         end
       end
     end
   end
 
-  if wantGuidUpper and not matchedCompany then
-    return nil, string.format("Company %s not found in active companies", wantGuidUpper)
+  if isSingleCompanyRequest and #notFoundCompanies == 1 and #queue == 0 and #alreadySpawned == 0 then
+    return nil, string.format("Company %s not found in active companies", notFoundCompanies[1]), 404
   end
 
-  return queue, nil
+  return {
+    queue = queue,
+    alreadySpawned = alreadySpawned,
+    notFoundCompanies = notFoundCompanies,
+    notFoundVehicles = notFoundVehicles,
+  }, nil, 200
 end
 
 local function SpawnCompanyVehicles(opts)
@@ -535,10 +721,21 @@ local function SpawnCompanyVehicles(opts)
     return nil, "MTSpawnCompanyVehicle C++ binding not registered", 503
   end
 
-  local queue, qErr = BuildPendingSpawnQueue(opts.companyGuid, opts.vehicleIds, opts.includeNonCorp, opts.onlyRouted ~= false)
-  if not queue then
-    local statusCode = (opts.companyGuid and qErr and qErr:find("not found", 1, true)) and 404 or 500
-    return nil, qErr, statusCode
+  local resolved, rErr, rCode = ResolveSpawnTargets(opts)
+  if not resolved then
+    return nil, rErr, rCode or 500
+  end
+
+  local queue = resolved.queue
+  if opts.dryRun == true then
+    return {
+      status = "dry_run",
+      totalQueued = #queue,
+      vehicles = queue,
+      alreadySpawned = resolved.alreadySpawned,
+      notFoundCompanies = resolved.notFoundCompanies,
+      notFoundVehicles = resolved.notFoundVehicles,
+    }, nil, 200
   end
 
   if #queue == 0 then
@@ -546,23 +743,39 @@ local function SpawnCompanyVehicles(opts)
       status = "noop",
       totalQueued = 0,
       message = "No unspawned vehicles with OwnVehicles data matched",
+      alreadySpawned = resolved.alreadySpawned,
+      notFoundCompanies = resolved.notFoundCompanies,
+      notFoundVehicles = resolved.notFoundVehicles,
     }, nil, 200
   end
 
-  local baseX = tonumber(opts.x) or tonumber(os.getenv("MOD_AUTO_SPAWN_X")) or -48329.0
-  local baseY = tonumber(opts.y) or tonumber(os.getenv("MOD_AUTO_SPAWN_Y")) or 153460.0
-  local baseZ = tonumber(opts.z) or tonumber(os.getenv("MOD_AUTO_SPAWN_Z")) or -20850.0
-  local yaw = tonumber(opts.yaw) or tonumber(os.getenv("MOD_AUTO_SPAWN_YAW")) or 90.0
-  local handover = (opts.handoverToAI ~= false)
+  local posCounts = {}
+  for _, item in ipairs(queue) do
+    local pkey = string.format("%.1f,%.1f,%.1f", item.x, item.y, item.z)
+    local slot = posCounts[pkey] or 0
+    posCounts[pkey] = slot + 1
+    item.spawnX = item.x + (slot % 5) * 600.0
+    item.spawnY = item.y + math.floor(slot / 5) * 600.0
+    item.spawnZ = item.z
+    item.spawnYaw = item.yaw
+  end
+
   local delayMs = math.max(100, math.floor(tonumber(opts.delayMs) or 500))
 
   if opts.sync == true then
     local results = {}
     local okCount, errCount = 0, 0
-    for i, item in ipairs(queue) do
-      local offX = baseX + ((i - 1) % 5) * 600.0
-      local offY = baseY + math.floor((i - 1) / 5) * 600.0
-      local callOk, res = pcall(spawnFn, item.guid, item.vehicleId, offX, offY, baseZ, yaw, handover)
+    for _, item in ipairs(queue) do
+      local callOk, res = pcall(
+        spawnFn,
+        item.guid,
+        item.vehicleId,
+        item.spawnX,
+        item.spawnY,
+        item.spawnZ,
+        item.spawnYaw,
+        item.handoverToAI
+      )
       if callOk and type(res) == "table" and res.ok then
         okCount = okCount + 1
       else
@@ -581,6 +794,9 @@ local function SpawnCompanyVehicles(opts)
       succeeded = okCount,
       failed = errCount,
       results = results,
+      alreadySpawned = resolved.alreadySpawned,
+      notFoundCompanies = resolved.notFoundCompanies,
+      notFoundVehicles = resolved.notFoundVehicles,
     }, nil, 200
   end
 
@@ -599,12 +815,18 @@ local function SpawnCompanyVehicles(opts)
       if handle then CancelDelayedAction(handle) end
       return true
     end
-
-    local offX = baseX + ((idx - 1) % 5) * 600.0
-    local offY = baseY + math.floor((idx - 1) / 5) * 600.0
     idx = idx + 1
 
-    local callOk, res = pcall(spawnFn, item.guid, item.vehicleId, offX, offY, baseZ, yaw, handover)
+    local callOk, res = pcall(
+      spawnFn,
+      item.guid,
+      item.vehicleId,
+      item.spawnX,
+      item.spawnY,
+      item.spawnZ,
+      item.spawnYaw,
+      item.handoverToAI
+    )
     if callOk and type(res) == "table" and res.ok then
       if res.alreadySpawned then
         skippedCount = skippedCount + 1
@@ -635,8 +857,10 @@ local function SpawnCompanyVehicles(opts)
     status = "scheduled",
     totalQueued = #queue,
     delayMs = delayMs,
-    handoverToAI = handover,
     vehicles = queue,
+    alreadySpawned = resolved.alreadySpawned,
+    notFoundCompanies = resolved.notFoundCompanies,
+    notFoundVehicles = resolved.notFoundVehicles,
   }, nil, 202
 end
 
@@ -661,11 +885,14 @@ local function HandleSpawnCompanyVehicles(session)
 
   local loc = body.location or body.Location or {}
   local data, errMsg, code = SpawnCompanyVehicles({
+    targets = body.targets,
+    companyGuids = body.companyGuids,
     companyGuid = pathGuid or body.companyGuid,
     vehicleIds = body.vehicleIds,
     includeNonCorp = body.includeNonCorp == true,
-    onlyRouted = (body.onlyRouted ~= false),
-    handoverToAI = body.handoverToAI ~= false,
+    onlyRouted = body.onlyRouted,
+    dryRun = body.dryRun == true,
+    handoverToAI = body.handoverToAI,
     delayMs = body.delayMs,
     sync = body.sync == true,
     x = loc.x or loc.X or body.x,
@@ -685,10 +912,13 @@ local function ScheduleBootAutoSpawn()
   local staggerMs = math.max(100, math.floor(tonumber(os.getenv("MOD_AUTO_SPAWN_STAGGER_MS")) or 500))
   local includeNonCorp = (os.getenv("MOD_AUTO_SPAWN_INCLUDE_NON_CORP") == "1")
   local onlyRouted = (os.getenv("MOD_AUTO_SPAWN_ONLY_ROUTED") ~= "0")
+  local envCompanyGuids = ParseGuidListCsv(os.getenv("MOD_AUTO_SPAWN_COMPANY_GUIDS") or "")
 
-  LogOutput("INFO", "[CorpAutoSpawn] Boot auto-spawn armed (delayMs=%d staggerMs=%d onlyRouted=%s)", bootDelayMs, staggerMs, tostring(onlyRouted))
+  LogOutput("INFO", "[CorpAutoSpawn] Boot auto-spawn armed (delayMs=%d staggerMs=%d onlyRouted=%s companyFilterCount=%d)",
+    bootDelayMs, staggerMs, tostring(onlyRouted), #envCompanyGuids)
   ExecuteInGameThreadWithDelay(bootDelayMs, function()
     local data, errMsg = SpawnCompanyVehicles({
+      companyGuids = (#envCompanyGuids > 0) and envCompanyGuids or nil,
       includeNonCorp = includeNonCorp,
       onlyRouted = onlyRouted,
       handoverToAI = true,
