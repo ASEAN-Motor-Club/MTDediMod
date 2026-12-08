@@ -19,7 +19,12 @@ local routes = {}
 local ROUTE_CAP = 512
 local routeCount = 0
 
----deliveryPointGuid -> { BuildingGuid, PlotGuid, Name, Loc = {X,Y,Z} }
+---Only vanilla depot buildings earn the resupply subsidy. Custom AMC buildings
+---(AMC_MissileFactory_01, AMC_Centrifuge_01) also register depots but are stocked
+---through their own chains, not by haulers.
+local VANILLA_DEPOT_KEYS = { Depot_01 = true, Depot_02 = true }
+
+---deliveryPointGuid -> { BuildingGuid, PlotGuid, Name, BuildingKey, Loc = {X,Y,Z} }
 local depotByPoint = {}
 local mapBuiltAt = 0
 local MAP_TTL_SECONDS = 30
@@ -49,6 +54,7 @@ local function RefreshDepotMap()
     local system = gs.Net_CompanySystem
     if not system or not system:IsValid() then return end
     local rebuilt = {}
+    local skipped = 0
     local depots = system.Net_Depots
     for i = 1, #depots, 1 do
       local d = depots[i]
@@ -63,17 +69,27 @@ local function RefreshDepotMap()
               local l = dp:K2_GetActorLocation()
               loc = { X = l.X, Y = l.Y, Z = l.Z }
             end)
-            rebuilt[pointGuid] = {
-              BuildingGuid = GuidToString(d.BuildingGuid),
-              PlotGuid = GuidToString(d.HouseGuid),
-              Name = d.Name:ToString(),
-              Loc = loc,
-            }
+            local buildingKey
+            pcall(function() buildingKey = b.Net_BuildingKey:ToString() end)
+            if not (buildingKey and VANILLA_DEPOT_KEYS[buildingKey]) then
+              skipped = skipped + 1
+            else
+              rebuilt[pointGuid] = {
+                BuildingGuid = GuidToString(d.BuildingGuid),
+                PlotGuid = GuidToString(d.HouseGuid),
+                Name = d.Name:ToString(),
+                BuildingKey = buildingKey,
+                Loc = loc,
+              }
+            end
           end
         end
       end
     end
     depotByPoint = rebuilt
+    if skipped > 0 then
+      LogOutput("INFO", "%s skipped %d non-vanilla depot(s)", TAG, skipped)
+    end
   end)
   if not ok then
     LogOutput("ERROR", "%s depot map refresh failed: %s", TAG, tostring(err))
@@ -191,7 +207,8 @@ local function OnCargoArrived(PC, Cargos)
             entry = {
               BuildingGuid = depot.BuildingGuid,
               PlotGuid = depot.PlotGuid,
-              DepotName = depot.Name,
+              Name = depot.Name,
+              BuildingKey = depot.BuildingKey,
               Pallets = 0,
               CargoKeys = {},
               Payment = 0,
