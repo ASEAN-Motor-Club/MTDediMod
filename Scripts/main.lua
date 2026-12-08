@@ -23,6 +23,8 @@ local cargoManager = require("CargoManager")
 local chatManager = require("ChatManager")
 local widgetManager = require("ViewportManager")
 local companyManager = require("CompanyManager")
+-- Settlement-event hook: a failure here must not take the rest of the mod down.
+pcall(function() require("DepotManager") end)
 local characterManager = require("CharacterManager")
 local Commands = require("Commands")
 local rpManager = require("RPManager")
