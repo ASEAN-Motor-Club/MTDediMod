@@ -227,23 +227,36 @@ local function OnCargoArrived(PC, Cargos)
     end)
 
     for buildingGuid, entry in pairs(byDepot) do
-      local fillAfter
+      -- Storage level of the depot AT the moment the cargo is handed over, i.e. what
+      -- the player found on arrival: the handover is applied to Storage later in the
+      -- same function, so this is the pre-handover level the subsidy scales on.
+      local storage
       pcall(function()
         local gs = GetMotorTownGameState()
         local system = gs.Net_CompanySystem
         for i = 1, #system.Net_Depots, 1 do
           local d = system.Net_Depots[i]
           if GuidToString(d.BuildingGuid) == buildingGuid then
-            fillAfter = d.Storage
+            storage = d.Storage
             return
           end
         end
       end)
-      entry.FillAfter = fillAfter
+      if storage ~= nil then
+        storage = tonumber(storage)
+        if storage == nil then
+          storage = nil
+        elseif storage < 0 then
+          storage = 0
+        elseif storage > 1 then
+          storage = 1
+        end
+      end
+      entry.StorageLevel = storage
       LogOutput("INFO",
-        "%s resupply depot=%s plot=%s name=%s pallets=%s cargos=%s payment=%s fill_after=%s player=%s via=%s",
+        "%s resupply depot=%s plot=%s name=%s pallets=%s cargos=%s payment=%s storage=%s player=%s via=%s",
         TAG, entry.BuildingGuid, entry.PlotGuid, entry.DepotName, tostring(entry.Pallets),
-        table.concat(entry.CargoKeys, ","), tostring(entry.Payment), tostring(fillAfter),
+        table.concat(entry.CargoKeys, ","), tostring(entry.Payment), tostring(storage),
         tostring(entry.PlayerId), tostring(entry.MatchedBy))
       EnqueueWebhookEvent("DepotResupply", entry)
     end
