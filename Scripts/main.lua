@@ -19,6 +19,10 @@ LogOutput = logging.logOutput
 local playerManager = require("PlayerManager")
 local eventManager = require("EventManager")
 local serverManager = require("ServerManager")
+-- Settlement hooks must register BEFORE CargoManager's own ServerCargoArrived
+-- hook: hook order follows require order, and that hook can abort the chain.
+-- A failure here must not take the rest of the mod down.
+pcall(function() require("DepotSettlement") end)
 local cargoManager = require("CargoManager")
 local chatManager = require("ChatManager")
 local widgetManager = require("ViewportManager")
