@@ -11,7 +11,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 #### Added
 - `CompanyVehicleSpawner`: Added native headless corporation vehicle spawning and AI handover (`src/CompanyVehicleSpawner.{h,cpp}`) using dynamic `.text` AOB resolution (`BuildSpawnParams`, `SpawnVehicleInternal`, `HandoverToAI`, `IsAdminCheck`) and a non-replicated helper `MotorTownPlayerController`/`MotorTownPlayerState` so `GameState->PlayerArray` (`/players`) is never polluted. Filters `Company.OwnVehicleParts` by `InstalledVehicleId` before building spawn params and caches `MTCompanySystem` for ~8–18 ms per-vehicle spawns.
 - `CompanyManager`: Added `GET /companies/corporations` (with optional `company_guid`, `company_guids`, `include_non_corp` filters), `GET /companies/spawner_status`, `POST /companies/spawn_vehicles`, and `POST /companies/:guid/spawn_vehicles` supporting per-company/per-vehicle `targets`, `companyGuids`, `vehicleIds`, `onlyRouted` (default `true` unless `vehicleIds` is explicit), `handoverToAI`, `sync`, and `dryRun`.
-- `main.lua`: Added opt-in boot auto-spawn hook gated behind `MOD_AUTO_SPAWN_CORP_VEHICLES=1` (defaults to OFF; supports `MOD_AUTO_SPAWN_COMPANY_GUIDS`, `MOD_AUTO_SPAWN_ONLY_ROUTED`, `MOD_AUTO_SPAWN_DELAY_MS`, `MOD_AUTO_SPAWN_STAGGER_MS`).
+- `main.lua`: Added opt-in boot auto-spawn hook gated behind `MOD_AUTO_SPAWN_CORP_VEHICLES=1` (defaults to OFF; supports fail-closed boot whitelists via `MOD_AUTO_SPAWN_CONFIG_FILE` JSON, `MOD_AUTO_SPAWN_TARGETS` JSON array or compact `GUID:id1,id2;GUID2` syntax, `MOD_AUTO_SPAWN_COMPANY_GUIDS`, `MOD_AUTO_SPAWN_VEHICLE_IDS`, `MOD_AUTO_SPAWN_ONLY_ROUTED`, `MOD_AUTO_SPAWN_DELAY_MS`, and `MOD_AUTO_SPAWN_STAGGER_MS`).
 
 ### [server/v0.44.11] - 2026-12-07
 

@@ -638,7 +638,12 @@ local function ResolveSpawnTargets(opts)
       end
 
       if idSet and idCount > 0 then
+        local sortedIds = {}
         for vid, _ in pairs(idSet) do
+          table.insert(sortedIds, vid)
+        end
+        table.sort(sortedIds)
+        for _, vid in ipairs(sortedIds) do
           local v = vehById[vid]
           if not v or not v.hasOwnData then
             table.insert(notFoundVehicles, { companyGuid = c.guid, vehicleId = vid })
@@ -907,24 +912,388 @@ local function HandleSpawnCompanyVehicles(session)
   return { data = data }, nil, code or 200
 end
 
-local function ScheduleBootAutoSpawn()
-  local bootDelayMs = math.max(1000, math.floor(tonumber(os.getenv("MOD_AUTO_SPAWN_DELAY_MS")) or 15000))
-  local staggerMs = math.max(100, math.floor(tonumber(os.getenv("MOD_AUTO_SPAWN_STAGGER_MS")) or 500))
-  local includeNonCorp = (os.getenv("MOD_AUTO_SPAWN_INCLUDE_NON_CORP") == "1")
-  local onlyRouted = (os.getenv("MOD_AUTO_SPAWN_ONLY_ROUTED") ~= "0")
-  local envCompanyGuids = ParseGuidListCsv(os.getenv("MOD_AUTO_SPAWN_COMPANY_GUIDS") or "")
+local function TrimString(s)
+  if type(s) ~= "string" then return "" end
+  return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
 
-  LogOutput("INFO", "[CorpAutoSpawn] Boot auto-spawn armed (delayMs=%d staggerMs=%d onlyRouted=%s companyFilterCount=%d)",
-    bootDelayMs, staggerMs, tostring(onlyRouted), #envCompanyGuids)
-  ExecuteInGameThreadWithDelay(bootDelayMs, function()
-    local data, errMsg = SpawnCompanyVehicles({
-      companyGuids = (#envCompanyGuids > 0) and envCompanyGuids or nil,
-      includeNonCorp = includeNonCorp,
-      onlyRouted = onlyRouted,
-      handoverToAI = true,
-      delayMs = staggerMs,
-      sync = false,
-    })
+local function IsValidHexGuid(ng)
+  return type(ng) == "string" and #ng == 32 and ng:match("^[0-9A-F]+$") ~= nil
+end
+
+local function ParseEnvBool(val)
+  if val == nil or val == json.null then return nil, nil end
+  if type(val) == "boolean" then return val, nil end
+  local s = TrimString(tostring(val)):lower()
+  if #s == 0 then return nil, nil end
+  if s == "1" or s == "true" or s == "yes" then return true, nil end
+  if s == "0" or s == "false" or s == "no" then return false, nil end
+  return nil, "invalid boolean value: " .. tostring(val)
+end
+
+local function ParseVehicleIdCsv(csv)
+  local ids = {}
+  local seen = {}
+  if type(csv) ~= "string" then return nil, "vehicle ID list must be a string" end
+  local trimmed = TrimString(csv)
+  if #trimmed == 0 then return nil, "empty vehicle ID list" end
+  for part in trimmed:gmatch("[^,%s]+") do
+    local n = tonumber(part)
+    if not n or math.floor(n) ~= n or n < 0 then
+      return nil, "invalid vehicle ID: " .. tostring(part)
+    end
+    if not seen[n] then
+      seen[n] = true
+      table.insert(ids, n)
+    end
+  end
+  if #ids == 0 then return nil, "empty vehicle ID list" end
+  return ids, nil
+end
+
+local function ParseCompanyGuidCsvStrict(csv)
+  local guids = {}
+  local seen = {}
+  if type(csv) ~= "string" then return nil, "company GUID list must be a string" end
+  local trimmed = TrimString(csv)
+  if #trimmed == 0 then return nil, "empty company GUID list" end
+  for part in trimmed:gmatch("[^,]+") do
+    local tok = TrimString(part)
+    if #tok > 0 then
+      local ng = NormalizeGuid(tok)
+      if not IsValidHexGuid(ng) then
+        return nil, "invalid company GUID: " .. tostring(tok)
+      end
+      if not seen[ng] then
+        seen[ng] = true
+        table.insert(guids, ng)
+      end
+    end
+  end
+  if #guids == 0 then return nil, "empty company GUID list" end
+  return guids, nil
+end
+
+local function ParseCompactTargets(specStr)
+  local targets = {}
+  for rawEntry in tostring(specStr):gmatch("[^;\r\n]+") do
+    local entry = TrimString(rawEntry)
+    if #entry > 0 then
+      local colon = entry:find(":", 1, true)
+      local guidPart, idsPart
+      if colon then
+        guidPart = TrimString(entry:sub(1, colon - 1))
+        idsPart = TrimString(entry:sub(colon + 1))
+      else
+        guidPart = entry
+        idsPart = nil
+      end
+      local ng = NormalizeGuid(guidPart)
+      if not IsValidHexGuid(ng) then
+        return nil, "invalid target company GUID: " .. tostring(guidPart)
+      end
+      local target = { companyGuid = ng }
+      if colon then
+        if not idsPart or #idsPart == 0 then
+          return nil, "missing vehicle IDs after : for company " .. ng
+        end
+        local ids, err = ParseVehicleIdCsv(idsPart)
+        if not ids then
+          return nil, err
+        end
+        target.vehicleIds = ids
+      end
+      table.insert(targets, target)
+    end
+  end
+  return targets, nil
+end
+
+local function ValidateWhitelistTargets(rawTargets)
+  if type(rawTargets) ~= "table" or rawTargets == json.null then
+    return nil, "targets must be a JSON array"
+  end
+  if rawTargets[1] == nil and next(rawTargets) ~= nil then
+    return nil, "targets must be a JSON array"
+  end
+  local validated = {}
+  for ti, t in ipairs(rawTargets) do
+    if type(t) ~= "table" or t == json.null then
+      return nil, string.format("targets[%d] must be an object", ti)
+    end
+    local ng = NormalizeGuid(t.companyGuid or t.guid)
+    if not IsValidHexGuid(ng) then
+      return nil, string.format("targets[%d].companyGuid is missing or invalid", ti)
+    end
+    local entry = { companyGuid = ng }
+    if t.onlyRouted ~= nil and t.onlyRouted ~= json.null then
+      local b, err = ParseEnvBool(t.onlyRouted)
+      if err then return nil, string.format("targets[%d].onlyRouted: %s", ti, err) end
+      entry.onlyRouted = b
+    end
+    if t.handoverToAI ~= nil and t.handoverToAI ~= json.null then
+      local b, err = ParseEnvBool(t.handoverToAI)
+      if err then return nil, string.format("targets[%d].handoverToAI: %s", ti, err) end
+      entry.handoverToAI = b
+    end
+    local loc = (type(t.location) == "table" and t.location ~= json.null) and t.location or t
+    if loc.x ~= nil and loc.x ~= json.null then entry.x = tonumber(loc.x) end
+    if loc.y ~= nil and loc.y ~= json.null then entry.y = tonumber(loc.y) end
+    if loc.z ~= nil and loc.z ~= json.null then entry.z = tonumber(loc.z) end
+    if loc.yaw ~= nil and loc.yaw ~= json.null then entry.yaw = tonumber(loc.yaw) end
+
+    if t.vehicleIds ~= nil and t.vehicleIds ~= json.null then
+      if type(t.vehicleIds) ~= "table" then
+        return nil, string.format("targets[%d].vehicleIds must be an array", ti)
+      end
+      if t.vehicleIds[1] == nil and next(t.vehicleIds) ~= nil then
+        return nil, string.format("targets[%d].vehicleIds must be an array", ti)
+      end
+      if #t.vehicleIds > 0 then
+        local ids = {}
+        local seen = {}
+        for vi, rawId in ipairs(t.vehicleIds) do
+          local n = tonumber(rawId)
+          if not n or math.floor(n) ~= n or n < 0 then
+            return nil, string.format("targets[%d].vehicleIds[%d] is invalid: %s", ti, vi, tostring(rawId))
+          end
+          if not seen[n] then
+            seen[n] = true
+            table.insert(ids, n)
+          end
+        end
+        entry.vehicleIds = ids
+        table.insert(validated, entry)
+      end
+      -- Empty vehicleIds = [] skips this target rather than spawning whole company
+    else
+      table.insert(validated, entry)
+    end
+  end
+  return validated, nil
+end
+
+local function DefaultReadFile(path)
+  local f, err = io.open(path, "r")
+  if not f then return nil, err or ("cannot open " .. tostring(path)) end
+  local content = f:read("*a")
+  f:close()
+  return content, nil
+end
+
+local function BuildBootAutoSpawnConfig(getenvFn, readFileFn)
+  getenvFn = getenvFn or os.getenv
+  readFileFn = readFileFn or DefaultReadFile
+
+  local bootDelayMs = math.max(1000, math.floor(tonumber(getenvFn("MOD_AUTO_SPAWN_DELAY_MS")) or 15000))
+  local staggerMs = math.max(100, math.floor(tonumber(getenvFn("MOD_AUTO_SPAWN_STAGGER_MS")) or 500))
+  local includeNonCorpVal, incErr = ParseEnvBool(getenvFn("MOD_AUTO_SPAWN_INCLUDE_NON_CORP"))
+  if incErr then return nil, "MOD_AUTO_SPAWN_INCLUDE_NON_CORP: " .. incErr end
+  local includeNonCorp = (includeNonCorpVal == true)
+
+  local onlyRouted, onlyErr = ParseEnvBool(getenvFn("MOD_AUTO_SPAWN_ONLY_ROUTED"))
+  if onlyErr then return nil, "MOD_AUTO_SPAWN_ONLY_ROUTED: " .. onlyErr end
+
+  local spawnOpts = {
+    includeNonCorp = includeNonCorp,
+    onlyRouted = onlyRouted,
+    handoverToAI = true,
+    delayMs = staggerMs,
+    sync = false,
+    x = tonumber(getenvFn("MOD_AUTO_SPAWN_X")),
+    y = tonumber(getenvFn("MOD_AUTO_SPAWN_Y")),
+    z = tonumber(getenvFn("MOD_AUTO_SPAWN_Z")),
+    yaw = tonumber(getenvFn("MOD_AUTO_SPAWN_YAW")),
+  }
+
+  local configFile = TrimString(getenvFn("MOD_AUTO_SPAWN_CONFIG_FILE") or "")
+  local rawTargetsEnv = TrimString(getenvFn("MOD_AUTO_SPAWN_TARGETS") or "")
+  local rawCompanyGuidsEnv = TrimString(getenvFn("MOD_AUTO_SPAWN_COMPANY_GUIDS") or "")
+  local rawVehicleIdsEnv = TrimString(getenvFn("MOD_AUTO_SPAWN_VEHICLE_IDS") or "")
+
+  if #configFile > 0 then
+    local content, readErr = readFileFn(configFile)
+    if not content then
+      return nil, string.format("failed to read MOD_AUTO_SPAWN_CONFIG_FILE (%s): %s", configFile, tostring(readErr))
+    end
+    local parseOk, parsed = pcall(json.parse, content)
+    if not parseOk or type(parsed) ~= "table" or parsed == json.null then
+      return nil, string.format("invalid JSON in MOD_AUTO_SPAWN_CONFIG_FILE (%s)", configFile)
+    end
+    local src = "config_file:" .. configFile
+    if next(parsed) == nil then
+      return { bootDelayMs = bootDelayMs, staggerMs = staggerMs, source = src, empty = true, spawnOpts = spawnOpts }, nil
+    elseif parsed[1] ~= nil then
+      local validated, err = ValidateWhitelistTargets(parsed)
+      if not validated then return nil, err end
+      if #validated == 0 then
+        return { bootDelayMs = bootDelayMs, staggerMs = staggerMs, source = src, empty = true, spawnOpts = spawnOpts }, nil
+      end
+      spawnOpts.targets = validated
+      return { bootDelayMs = bootDelayMs, staggerMs = staggerMs, source = src, empty = false, spawnOpts = spawnOpts }, nil
+    else
+      if parsed.delayMs ~= nil and parsed.delayMs ~= json.null then
+        bootDelayMs = math.max(1000, math.floor(tonumber(parsed.delayMs) or bootDelayMs))
+      end
+      if parsed.staggerMs ~= nil and parsed.staggerMs ~= json.null then
+        staggerMs = math.max(100, math.floor(tonumber(parsed.staggerMs) or staggerMs))
+        spawnOpts.delayMs = staggerMs
+      end
+      if parsed.includeNonCorp ~= nil and parsed.includeNonCorp ~= json.null then
+        local b, err = ParseEnvBool(parsed.includeNonCorp)
+        if err then return nil, "config_file.includeNonCorp: " .. err end
+        spawnOpts.includeNonCorp = (b == true)
+      end
+      if parsed.onlyRouted ~= nil and parsed.onlyRouted ~= json.null then
+        local b, err = ParseEnvBool(parsed.onlyRouted)
+        if err then return nil, "config_file.onlyRouted: " .. err end
+        spawnOpts.onlyRouted = b
+      end
+      if parsed.handoverToAI ~= nil and parsed.handoverToAI ~= json.null then
+        local b, err = ParseEnvBool(parsed.handoverToAI)
+        if err then return nil, "config_file.handoverToAI: " .. err end
+        spawnOpts.handoverToAI = (b ~= false)
+      end
+      if parsed.x ~= nil and parsed.x ~= json.null then spawnOpts.x = tonumber(parsed.x) end
+      if parsed.y ~= nil and parsed.y ~= json.null then spawnOpts.y = tonumber(parsed.y) end
+      if parsed.z ~= nil and parsed.z ~= json.null then spawnOpts.z = tonumber(parsed.z) end
+      if parsed.yaw ~= nil and parsed.yaw ~= json.null then spawnOpts.yaw = tonumber(parsed.yaw) end
+
+      local hasExplicitFilter = false
+      if parsed.targets ~= nil and parsed.targets ~= json.null then
+        hasExplicitFilter = true
+        local validated, err = ValidateWhitelistTargets(parsed.targets)
+        if not validated then return nil, err end
+        if #validated == 0 then
+          return { bootDelayMs = bootDelayMs, staggerMs = staggerMs, source = src, empty = true, spawnOpts = spawnOpts }, nil
+        end
+        spawnOpts.targets = validated
+      end
+      if not spawnOpts.targets and parsed.companyGuids ~= nil and parsed.companyGuids ~= json.null then
+        hasExplicitFilter = true
+        if type(parsed.companyGuids) ~= "table" then
+          return nil, "config_file.companyGuids must be a JSON array"
+        end
+        if #parsed.companyGuids == 0 then
+          return { bootDelayMs = bootDelayMs, staggerMs = staggerMs, source = src, empty = true, spawnOpts = spawnOpts }, nil
+        end
+        local guids = {}
+        local seen = {}
+        for gi, rawG in ipairs(parsed.companyGuids) do
+          local ng = NormalizeGuid(rawG)
+          if not IsValidHexGuid(ng) then
+            return nil, string.format("config_file.companyGuids[%d] is invalid: %s", gi, tostring(rawG))
+          end
+          if not seen[ng] then
+            seen[ng] = true
+            table.insert(guids, ng)
+          end
+        end
+        spawnOpts.companyGuids = guids
+      end
+      if not spawnOpts.targets and parsed.vehicleIds ~= nil and parsed.vehicleIds ~= json.null then
+        hasExplicitFilter = true
+        if type(parsed.vehicleIds) ~= "table" then
+          return nil, "config_file.vehicleIds must be a JSON array"
+        end
+        if #parsed.vehicleIds == 0 then
+          return { bootDelayMs = bootDelayMs, staggerMs = staggerMs, source = src, empty = true, spawnOpts = spawnOpts }, nil
+        end
+        local ids = {}
+        local seen = {}
+        for vi, rawId in ipairs(parsed.vehicleIds) do
+          local n = tonumber(rawId)
+          if not n or math.floor(n) ~= n or n < 0 then
+            return nil, string.format("config_file.vehicleIds[%d] is invalid: %s", vi, tostring(rawId))
+          end
+          if not seen[n] then
+            seen[n] = true
+            table.insert(ids, n)
+          end
+        end
+        spawnOpts.vehicleIds = ids
+      end
+      if not hasExplicitFilter then
+        return nil, string.format("MOD_AUTO_SPAWN_CONFIG_FILE (%s) must contain targets or companyGuids/vehicleIds", configFile)
+      end
+      return { bootDelayMs = bootDelayMs, staggerMs = staggerMs, source = src, empty = false, spawnOpts = spawnOpts }, nil
+    end
+  elseif #rawTargetsEnv > 0 then
+    local src = "env:MOD_AUTO_SPAWN_TARGETS"
+    if rawTargetsEnv:sub(1, 1) == "[" then
+      local parseOk, parsed = pcall(json.parse, rawTargetsEnv)
+      if not parseOk or type(parsed) ~= "table" or parsed == json.null then
+        return nil, "invalid JSON array in MOD_AUTO_SPAWN_TARGETS"
+      end
+      local validated, err = ValidateWhitelistTargets(parsed)
+      if not validated then return nil, err end
+      if #validated == 0 then
+        return { bootDelayMs = bootDelayMs, staggerMs = staggerMs, source = src, empty = true, spawnOpts = spawnOpts }, nil
+      end
+      spawnOpts.targets = validated
+      return { bootDelayMs = bootDelayMs, staggerMs = staggerMs, source = src, empty = false, spawnOpts = spawnOpts }, nil
+    else
+      local parsedTargets, err = ParseCompactTargets(rawTargetsEnv)
+      if not parsedTargets then
+        return nil, "MOD_AUTO_SPAWN_TARGETS: " .. tostring(err)
+      end
+      if #parsedTargets == 0 then
+        return { bootDelayMs = bootDelayMs, staggerMs = staggerMs, source = src, empty = true, spawnOpts = spawnOpts }, nil
+      end
+      spawnOpts.targets = parsedTargets
+      return { bootDelayMs = bootDelayMs, staggerMs = staggerMs, source = src, empty = false, spawnOpts = spawnOpts }, nil
+    end
+  elseif #rawCompanyGuidsEnv > 0 or #rawVehicleIdsEnv > 0 then
+    local parts = {}
+    if #rawCompanyGuidsEnv > 0 then
+      local guids, err = ParseCompanyGuidCsvStrict(rawCompanyGuidsEnv)
+      if not guids then return nil, "MOD_AUTO_SPAWN_COMPANY_GUIDS: " .. tostring(err) end
+      spawnOpts.companyGuids = guids
+      table.insert(parts, "MOD_AUTO_SPAWN_COMPANY_GUIDS")
+    end
+    if #rawVehicleIdsEnv > 0 then
+      local ids, err = ParseVehicleIdCsv(rawVehicleIdsEnv)
+      if not ids then return nil, "MOD_AUTO_SPAWN_VEHICLE_IDS: " .. tostring(err) end
+      spawnOpts.vehicleIds = ids
+      table.insert(parts, "MOD_AUTO_SPAWN_VEHICLE_IDS")
+    end
+    return {
+      bootDelayMs = bootDelayMs,
+      staggerMs = staggerMs,
+      source = "env:" .. table.concat(parts, "+"),
+      empty = false,
+      spawnOpts = spawnOpts,
+    }, nil
+  end
+
+  return {
+    bootDelayMs = bootDelayMs,
+    staggerMs = staggerMs,
+    source = "all_corporations",
+    empty = false,
+    spawnOpts = spawnOpts,
+  }, nil
+end
+
+local function ScheduleBootAutoSpawn()
+  local cfg, cfgErr = BuildBootAutoSpawnConfig(os.getenv)
+  if not cfg then
+    LogOutput("ERROR", "[CorpAutoSpawn] Boot auto-spawn aborted (invalid config): %s", tostring(cfgErr))
+    return
+  end
+  if cfg.empty then
+    LogOutput("INFO", "[CorpAutoSpawn] Boot auto-spawn skipped (empty whitelist from %s)", tostring(cfg.source))
+    return
+  end
+
+  local opts = cfg.spawnOpts
+  local targetCount = opts.targets and #opts.targets or 0
+  local companyCount = opts.companyGuids and #opts.companyGuids or 0
+  local vehicleCount = opts.vehicleIds and #opts.vehicleIds or 0
+  LogOutput("INFO", "[CorpAutoSpawn] Boot auto-spawn armed (source=%s delayMs=%d staggerMs=%d onlyRouted=%s targets=%d companies=%d vehicles=%d)",
+    tostring(cfg.source), cfg.bootDelayMs, cfg.staggerMs, tostring(opts.onlyRouted), targetCount, companyCount, vehicleCount)
+  ExecuteInGameThreadWithDelay(cfg.bootDelayMs, function()
+    local data, errMsg = SpawnCompanyVehicles(opts)
     if not data then
       LogOutput("ERROR", "[CorpAutoSpawn] Boot auto-spawn aborted: %s", tostring(errMsg))
     else
@@ -940,4 +1309,6 @@ return {
   HandleGetSpawnerStatus = HandleGetSpawnerStatus,
   HandleSpawnCompanyVehicles = HandleSpawnCompanyVehicles,
   ScheduleBootAutoSpawn = ScheduleBootAutoSpawn,
+  BuildBootAutoSpawnConfig = BuildBootAutoSpawnConfig,
+  ResolveSpawnTargets = ResolveSpawnTargets,
 }
