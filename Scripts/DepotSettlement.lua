@@ -207,7 +207,7 @@ local function OnCargoArrived(PC, Cargos)
             entry = {
               BuildingGuid = depot.BuildingGuid,
               PlotGuid = depot.PlotGuid,
-              Name = depot.Name,
+              DepotName = depot.Name,
               BuildingKey = depot.BuildingKey,
               Pallets = 0,
               CargoKeys = {},
