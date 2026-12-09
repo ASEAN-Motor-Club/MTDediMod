@@ -1047,6 +1047,28 @@ return {
     GetImpulseOriginMode = GetImpulseOriginMode,
     GetRightClickAction = GetRightClickAction,
     GetAimedMassKg = function() return GetActorMassKg(GetAimedActorNow()) end,
+    --- Aimed actor's class name and distance from the player, or "", -1.
+    --- The overlay's Impulse panel shows these next to the mass meter.
+    GetAimedInfo = function()
+        local actor = GetAimedActorNow()
+        if not actor then return "", -1 end
+        local class = ""
+        pcall(function() class = actor:GetClass():GetFName():ToString() end)
+        local dist = -1
+        local okPC, PC = pcall(GetMyPlayerController)
+        if okPC and PC and PC:IsValid() then
+            local okPawn, pawn = pcall(function() return PC:K2_GetPawn() end)
+            if okPawn and pawn and pawn:IsValid() then
+                local okA, a = pcall(function() return pawn:K2_GetActorLocation() end)
+                local okB, b = pcall(function() return actor:K2_GetActorLocation() end)
+                if okA and okB and a and b then
+                    local dx, dy, dz = a.X - b.X, a.Y - b.Y, a.Z - b.Z
+                    dist = math.sqrt(dx * dx + dy * dy + dz * dz) / 100.0
+                end
+            end
+        end
+        return class, dist
+    end,
 
     SetImpulseStrength = SetImpulseStrength,
     SetSpeedKmh = SetSpeedKmh,

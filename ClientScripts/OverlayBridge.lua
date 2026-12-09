@@ -98,6 +98,18 @@ end
 
 ---The local character's guid, for the report window's default target.
 ---@return string
+---The local character's display name, for `/tpto <who> <me>`.
+---@return string
+local function SelfName()
+    local PC = GetMyPlayerController()
+    if not PC or not PC:IsValid() then return "" end
+    local PS = PC.PlayerState
+    if not PS or not PS:IsValid() then return "" end
+    local ok, name = pcall(function() return PS:GetPlayerName():ToString() end)
+    if ok and type(name) == "string" then return name end
+    return ""
+end
+
 local function SelfGuid()
     local PC = GetMyPlayerController()
     if not PC or not PC:IsValid() then return "" end
@@ -167,11 +179,20 @@ local function BuildRequest()
     if overlayVisible and pollCounter % MASS_EVERY_N_POLLS == 0 then
         local okMass, mass = pcall(SHORTCUTS.GetAimedMassKg)
         state.aimed_mass_kg = okMass and mass or 0
+        local okInfo, cls, dist = pcall(SHORTCUTS.GetAimedInfo)
+        if okInfo then
+            state.aimed_class = type(cls) == "string" and cls or ""
+            -- Leave the key out rather than send -1: the DLL shows no distance.
+            if type(dist) == "number" and dist >= 0 then
+                state.aimed_distance_m = dist
+            end
+        end
     end
     -- The report window needs the guid and the instance's API base to fetch
     -- the player list itself; neither changes often, so poll them slowly.
     if pollCounter % IDENTITY_EVERY_N_POLLS == 0 then
         state.self_guid = SelfGuid()
+        state.self_name = SelfName()
         state.api_url = config.GetModConfig("modApiUrl") or ""
     end
     local req = { state = state }

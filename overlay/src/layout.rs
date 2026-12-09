@@ -26,6 +26,17 @@ pub fn get(key: &str) -> Option<egui::Pos2> {
     with(|m| m.get(key).map(|p| egui::pos2(p[0], p[1])))
 }
 
+/// Forget every saved position: the panels go back to their default spots.
+pub fn reset() {
+    let json = with(|m| {
+        m.clear();
+        serde_json::to_string_pretty(m).ok()
+    });
+    if let Some(json) = json {
+        let _ = std::fs::write(log::beside_dll(FILE), json);
+    }
+}
+
 /// Record a window position; writes the file only when it actually moved.
 pub fn set(key: &str, pos: egui::Pos2) {
     let changed = with(|m| {
