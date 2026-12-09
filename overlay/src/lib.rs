@@ -19,6 +19,10 @@ mod input;
 mod layout;
 mod log;
 mod painter;
+#[cfg(feature = "admin")]
+mod catalog;
+#[cfg(feature = "admin")]
+mod report;
 mod teleports;
 mod ui;
 
@@ -34,11 +38,14 @@ use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 pub(crate) static ADMIN_OPEN: AtomicBool = AtomicBool::new(false);
 /// Teleport + emote menu open (Tab / console `tpmenu`).
 pub(crate) static TELEPORT_OPEN: AtomicBool = AtomicBool::new(false);
+/// Parts/mods report modal, opened from the admin panel.
+#[cfg(feature = "admin")]
+pub(crate) static REPORT_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// Any window showing: we draw, Lua shows the mouse cursor.
 pub(crate) fn any_open() -> bool {
     #[cfg(feature = "admin")]
-    if ADMIN_OPEN.load(Ordering::Relaxed) {
+    if ADMIN_OPEN.load(Ordering::Relaxed) || REPORT_OPEN.load(Ordering::Relaxed) {
         return true;
     }
     TELEPORT_OPEN.load(Ordering::Relaxed)
@@ -65,7 +72,11 @@ extern "system" fn DllMain(module: HMODULE, reason: u32, _reserved: *mut c_void)
         // DllMain holds the loader lock: do no real work here. A thread
         // started now runs once the lock is released.
         std::thread::spawn(|| {
-            log::info(concat!("mt_overlay ", env!("CARGO_PKG_VERSION"), " loaded"));
+            log::info(&format!(
+                "mt_overlay {} (build {}) loaded",
+                env!("CARGO_PKG_VERSION"),
+                env!("MT_OVERLAY_BUILD")
+            ));
             bridge::start();
             if let Err(e) = unsafe { hook::install() } {
                 log::error(&format!("hook install failed: {e}"));

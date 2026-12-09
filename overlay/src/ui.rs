@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use egui::{Align2, Color32, RichText};
 
 use crate::bridge::{self, Command, GameState};
+#[cfg(feature = "admin")]
+use crate::catalog;
+#[cfg(feature = "admin")]
+use crate::report;
 use crate::{layout, teleports};
 
 const TITLE: Color32 = Color32::from_rgb(0, 204, 255);
@@ -30,6 +34,8 @@ struct WindowDef {
 
 #[cfg(feature = "admin")]
 const ADMIN: WindowDef = WindowDef { key: "admin", flag: &crate::ADMIN_OPEN };
+#[cfg(feature = "admin")]
+const REPORT: WindowDef = WindowDef { key: "report", flag: &crate::REPORT_OPEN };
 const TELEPORT: WindowDef = WindowDef { key: "teleport", flag: &crate::TELEPORT_OPEN };
 
 fn window_id(def: &WindowDef) -> egui::Id {
@@ -39,6 +45,13 @@ fn window_id(def: &WindowDef) -> egui::Id {
 #[derive(Default)]
 pub struct Panels {
     teleport_filter: String,
+    #[cfg(feature = "admin")]
+    report_filter: String,
+    /// (guid, name) picked in the report window; drives what Parts/Mods ask for.
+    #[cfg(feature = "admin")]
+    report_sel: Option<(String, String)>,
+    #[cfg(feature = "admin")]
+    form: AdminForm,
     /// Window keys being dragged; saved to the layout when the drag ends.
     dragging: std::collections::HashSet<&'static str>,
     /// Pivot each window was first placed with. egui stores the pivot's
@@ -70,6 +83,8 @@ fn apply(cmd: Command) {
             Command::SetRightClick(v) => st.right_click = v.clone(),
             #[cfg(feature = "admin")]
             Command::Trigger(_) => {}
+            #[cfg(feature = "admin")]
+            Command::Chat(_) => {}
             Command::Teleport(_) | Command::Emote(_) => {}
         }
     }
@@ -78,6 +93,31 @@ fn apply(cmd: Command) {
         Command::Teleport(_) | Command::Emote(_) => {}
     }
     bridge::send(cmd);
+}
+
+/// Text arguments for the chat-driven server commands, plus the last line
+/// sent so the operator can see what actually went out (chat replies are not
+/// renderable here).
+#[cfg(feature = "admin")]
+#[derive(Default)]
+pub struct AdminForm {
+    vehicle: String,
+    garage: String,
+    dealership: String,
+    dealership_filter: String,
+    display: String,
+    last: String,
+}
+
+/// One chat button. Disabled unless its argument is filled in, because the
+/// handler would otherwise answer with a usage popup that this panel cannot
+/// show.
+#[cfg(feature = "admin")]
+fn send_chat(ui: &mut egui::Ui, form: &mut AdminForm, enabled: bool, label: &str, cmd: String) {
+    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+        form.last = cmd.clone();
+        apply(Command::Chat(cmd));
+    }
 }
 
 /// A row of mutually exclusive options; the active one is highlighted.
@@ -161,14 +201,18 @@ impl Panels {
         // Defaults match the UMG widgets: admin on the right edge, vertically
         // centred; teleport centred horizontally, above the lower third.
         #[cfg(feature = "admin")]
-        movable_window(
-            ctx,
-            self,
-            &ADMIN,
-            "Admin Tools",
-            (egui::pos2(screen.max.x - 40.0, screen.center().y), Align2::RIGHT_CENTER),
-            |ui| admin_contents(ui, &_state, connected),
-        );
+        {
+            let mut form = std::mem::take(&mut self.form);
+            movable_window(
+                ctx,
+                self,
+                &ADMIN,
+                "Admin Tools",
+                (egui::pos2(screen.max.x - 40.0, screen.center().y), Align2::RIGHT_CENTER),
+                |ui| admin_contents(ui, &_state, connected, &mut form),
+            );
+            self.form = form;
+        }
 
         let mut filter = std::mem::take(&mut self.teleport_filter);
         movable_window(
@@ -180,12 +224,31 @@ impl Panels {
             |ui| teleport_contents(ui, &mut filter, connected),
         );
         self.teleport_filter = filter;
+
+        #[cfg(feature = "admin")]
+        {
+            let mut filter = std::mem::take(&mut self.report_filter);
+            let mut sel = std::mem::take(&mut self.report_sel);
+            movable_window(
+                ctx,
+                self,
+                &REPORT,
+                "Parts report",
+                (
+                    egui::pos2(screen.center().x, screen.center().y),
+                    Align2::CENTER_CENTER,
+                ),
+                |ui| report_contents(ui, &mut filter, &mut sel, &_state, connected),
+            );
+            self.report_filter = filter;
+            self.report_sel = sel;
+        }
     }
 
     /// Rects (in points) of the windows currently open, for input hit-testing.
     pub fn open_rects(&self, ctx: &egui::Context) -> Vec<egui::Rect> {
         #[cfg(feature = "admin")]
-        let defs = [ADMIN, TELEPORT];
+        let defs = [ADMIN, TELEPORT, REPORT];
         #[cfg(not(feature = "admin"))]
         let defs = [TELEPORT];
         defs.iter()
@@ -196,7 +259,12 @@ impl Panels {
 }
 
 #[cfg(feature = "admin")]
-fn admin_contents(ui: &mut egui::Ui, state: &GameState, connected: bool) {
+fn admin_contents(
+    ui: &mut egui::Ui,
+    state: &GameState,
+    connected: bool,
+    form: &mut AdminForm,
+) {
     ui.set_width(300.0);
     if !connected {
         ui.colored_label(Color32::YELLOW, "Waiting for the Lua mod...");
@@ -306,6 +374,138 @@ fn admin_contents(ui: &mut egui::Ui, state: &GameState, connected: bool) {
         ui.weak(format!("panel 127.0.0.1:{}", rc.port));
     }
     ui.separator();
+
+    // Chat-driven backend admin commands. The reply lands in game chat: this
+    // panel cannot render it, so every button names the exact line it sends
+    // and the last one is echoed below.
+    ui.label("Vehicles");
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut form.vehicle)
+                .hint_text("alias")
+                .desired_width(80.0),
+        );
+        let alias = form.vehicle.trim().to_string();
+        let ready = !alias.is_empty();
+        send_chat(ui, form, ready, "Save current", format!("/save_vehicle {alias}"));
+        send_chat(ui, form, ready, "Spawn", format!("/spawn_vehicle {alias}"));
+    });
+    ui.weak("alias from /save_vehicle; Spawn uses the registered DB vehicle.");
+    ui.separator();
+
+    ui.label("Garages");
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut form.garage)
+                .hint_text("note")
+                .desired_width(80.0),
+        );
+        // The handler requires a name; it is only a note, so blank is fine.
+        let note = if form.garage.trim().is_empty() {
+            "overlay".to_string()
+        } else {
+            form.garage.trim().to_string()
+        };
+        send_chat(ui, form, true, "Spawn here", format!("/spawn_garage {note}"));
+        send_chat(ui, form, true, "Remove nearby", "/remove_garage".to_string());
+    });
+    ui.horizontal(|ui| {
+        send_chat(ui, form, true, "Respawn flagged", "/spawn_garages".to_string());
+        send_chat(ui, form, true, "Spawn assets", "/spawn_assets".to_string());
+    });
+    ui.weak("Spawn here builds one garage at your feet; flagged = spawn_on_restart rows only.");
+    ui.separator();
+
+    // /spawn_dealership resolves through VehicleKeyByLabel, so the panel must
+    // offer exactly VehicleKey labels — a scrollable list from the public
+    // catalog, never a free-text box the operator can get wrong.
+    ui.label("Dealerships");
+    if catalog::idle() {
+        catalog::ensure_fetched();
+    }
+    let (labels, note) = catalog::current();
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut form.dealership_filter)
+                .hint_text("filter vehicles")
+                .desired_width(150.0),
+        );
+        if ui.button("Reload").clicked() {
+            catalog::reset();
+        }
+    });
+    if let Some(note) = note {
+        ui.weak(note);
+    }
+    let needle = form.dealership_filter.to_lowercase();
+    let mut pick: Option<String> = None;
+    egui::ScrollArea::vertical()
+        .max_height(140.0)
+        .show(ui, |ui| {
+            for label in labels.iter().filter(|l| l.to_lowercase().contains(&needle)) {
+                if ui
+                    .selectable_label(form.dealership == *label, label.as_str())
+                    .clicked()
+                {
+                    pick = Some(label.clone());
+                }
+            }
+        });
+    if let Some(label) = pick {
+        form.dealership = label;
+    }
+    ui.horizontal(|ui| {
+        let ready = !form.dealership.is_empty();
+        let label = form.dealership.clone();
+        send_chat(
+            ui,
+            form,
+            ready,
+            "Spawn here",
+            format!("/spawn_dealership {label}"),
+        );
+        send_chat(ui, form, true, "Respawn flagged", "/spawn_dealerships".to_string());
+    });
+    ui.weak("Pick a label above; Spawn builds one dealership pad at your feet.");
+    ui.separator();
+
+    ui.label("Displays");
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut form.display)
+                .hint_text("id (blank = all)")
+                .desired_width(80.0),
+        );
+        let id = form.display.trim().to_string();
+        let cmd = if id.is_empty() {
+            "/spawn_displays".to_string()
+        } else {
+            format!("/spawn_displays {id}")
+        };
+        send_chat(ui, form, true, "Spawn", cmd);
+    });
+    ui.weak("Flagged display vehicles only; decals: reapply below.");
+    ui.horizontal(|ui| {
+        send_chat(
+            ui,
+            form,
+            true,
+            "Reapply decals",
+            "/apply_world_vehicles".to_string(),
+        );
+    });
+    ui.weak("Needs chat forwarded to amc-backend (prod).");
+    if !form.last.is_empty() {
+        ui.weak(format!("sent: {}", form.last));
+    }
+    ui.separator();
+
+    ui.label("Reports");
+    if ui.button("Parts / mods report").clicked() {
+        crate::set_open(&crate::REPORT_OPEN, "parts report", true);
+    }
+    ui.separator();
+    ui.weak(format!("overlay build {}", env!("MT_OVERLAY_BUILD")));
     ui.weak("Ctrl+Shift+F10 or Esc to close");
 }
 
@@ -355,4 +555,131 @@ fn teleport_contents(ui: &mut egui::Ui, filter: &mut String, connected: bool) {
     });
     ui.separator();
     ui.weak("Tab or Esc to close");
+}
+
+/// The `/check_parts` + `/check_mods` answer as a readable window.
+///
+/// Nothing here talks to the game: the player list comes from the instance's
+/// own mod API and the report from the backend, both fetched by `report`.
+#[cfg(feature = "admin")]
+fn report_contents(
+    ui: &mut egui::Ui,
+    filter: &mut String,
+    sel: &mut Option<(String, String)>,
+    state: &GameState,
+    connected: bool,
+) {
+    if !connected {
+        ui.colored_label(Color32::YELLOW, "Waiting for the Lua mod...");
+        return;
+    }
+    if report::players_idle() {
+        report::ensure_players(&state.api_url);
+    }
+    let (players, note) = report::players();
+    let self_guid = state.self_guid.clone();
+
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(210.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(filter)
+                        .hint_text("Filter players")
+                        .desired_width(140.0),
+                );
+                if ui.button("Refresh").clicked() {
+                    report::reset_players();
+                }
+            });
+            if let Some(note) = note {
+                ui.weak(note);
+            }
+            let needle = filter.to_lowercase();
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                let mut row = |ui: &mut egui::Ui, name: &str, guid: &str| {
+                    let chosen = sel.as_ref().is_some_and(|(g, _)| g == guid);
+                    let widget = egui::SelectableLabel::new(chosen, name);
+                    if ui.add_sized([ui.available_width(), 22.0], widget).clicked() {
+                        *sel = Some((guid.to_string(), name.to_string()));
+                    }
+                };
+                if !self_guid.is_empty() {
+                    let me = players
+                        .iter()
+                        .find(|p| p.guid == self_guid)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| "me".into());
+                    row(ui, &format!("{me} (me)"), &self_guid);
+                }
+                for p in players
+                    .iter()
+                    .filter(|p| p.guid != self_guid && p.name.to_lowercase().contains(&needle))
+                {
+                    row(ui, &p.name, &p.guid);
+                }
+            });
+        });
+
+        // Not ui.separator(): in a horizontal layout it takes all the
+        // available height and stretches the window to the screen.
+        ui.add_space(12.0);
+
+        ui.vertical(|ui| {
+            ui.set_width(440.0);
+            let picked = sel.clone();
+            ui.horizontal(|ui| {
+                let enabled = picked.is_some();
+                if ui.add_enabled(enabled, egui::Button::new("Parts")).clicked() {
+                    if let Some((guid, name)) = &picked {
+                        report::fetch(guid, name, "parts");
+                    }
+                }
+                if ui.add_enabled(enabled, egui::Button::new("Mods")).clicked() {
+                    if let Some((guid, name)) = &picked {
+                        report::fetch(guid, name, "mods");
+                    }
+                }
+            });
+            if picked.is_none() {
+                ui.weak("Pick a player on the left.");
+            }
+            ui.separator();
+
+            match report::current() {
+                report::Report::Idle => {
+                    ui.weak("No report yet.");
+                }
+                report::Report::Loading(who) => {
+                    ui.colored_label(Color32::YELLOW, format!("Loading {who}..."));
+                }
+                report::Report::Failed(who, why) => {
+                    ui.colored_label(Color32::from_rgb(255, 120, 120), format!("{who}: {why}"));
+                    ui.weak("Offline player, or the report endpoint is not deployed.");
+                }
+                report::Report::Loaded(who, doc) => {
+                    let title = if doc.title.is_empty() { who } else { doc.title };
+                    ui.label(RichText::new(title).strong());
+                    if !doc.subtitle.is_empty() {
+                        ui.weak(doc.subtitle.as_str());
+                    }
+                    egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
+                        for section in &doc.sections {
+                            if !section.heading.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(section.heading.as_str()).color(TITLE));
+                            }
+                            for line in &section.lines {
+                                ui.monospace(line.as_str());
+                            }
+                        }
+                        if !doc.footer.is_empty() {
+                            ui.add_space(6.0);
+                            ui.weak(doc.footer.as_str());
+                        }
+                    });
+                }
+            }
+        });
+    });
 }

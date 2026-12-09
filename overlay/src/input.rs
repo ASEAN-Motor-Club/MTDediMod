@@ -250,6 +250,8 @@ fn handle(msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
         WM_KEYDOWN if vk == VK_ESCAPE && !keyboard && crate::any_open() => {
             #[cfg(feature = "admin")]
             crate::set_open(&crate::ADMIN_OPEN, "admin panel", false);
+            #[cfg(feature = "admin")]
+            crate::set_open(&crate::REPORT_OPEN, "parts report", false);
             crate::set_open(&crate::TELEPORT_OPEN, "teleport menu", false);
             EAT_HOTKEY_UP.store(true, Ordering::Relaxed);
             return true;

@@ -126,6 +126,15 @@ pub struct GameState {
     #[cfg(feature = "admin")]
     #[serde(default)]
     pub racecam: Option<RaceCamStatus>,
+    /// The instance's own mod API base (`modApiUrl`): the report window reads
+    /// the live player list from it. Empty on an older Lua mod.
+    #[cfg(feature = "admin")]
+    #[serde(default)]
+    pub api_url: String,
+    /// The local character's guid, so the report window can default to "me".
+    #[cfg(feature = "admin")]
+    #[serde(default)]
+    pub self_guid: String,
 }
 
 /// One change for Lua to apply through the Shortcuts API.
@@ -153,6 +162,10 @@ pub enum Command {
     Teleport(String),
     /// Chat emote command, e.g. "/Wave".
     Emote(String),
+    /// Any in-game chat line — backend admin commands (`/spawn_assets`, …).
+    /// Their reply lands in game chat, which this overlay cannot render.
+    #[cfg(feature = "admin")]
+    Chat(String),
 }
 
 #[derive(Deserialize)]
@@ -248,6 +261,10 @@ pub static SHARED: Mutex<Shared> = Mutex::new(Shared {
         aimed_mass_kg: None,
         #[cfg(feature = "admin")]
         racecam: None,
+        #[cfg(feature = "admin")]
+        api_url: String::new(),
+        #[cfg(feature = "admin")]
+        self_guid: String::new(),
     },
     connected: false,
     pending: Vec::new(),
