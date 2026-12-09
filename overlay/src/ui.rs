@@ -87,7 +87,9 @@ const EMOTES: &[(&str, &str)] = &[
     ("Pointing", "/Pointing"),
 ];
 
-/// Garage props the mock offers in the World builder's object picker.
+/// Garage props the World builder offers, verbatim from the backend's
+/// `SPAWNABLE_OBJECTS` keys: `/spawn_object` rejects an unknown alias, so this
+/// list is copied, not invented.
 #[cfg(feature = "admin")]
 const OBJECTS: &[(&str, &str)] = &[
     ("engine_crane", "Engine crane (engine hoist)"),
@@ -126,10 +128,10 @@ const OBJECTS: &[(&str, &str)] = &[
     ("garage_door", "Garage door"),
     ("garage_floor", "Garage floor"),
     ("garage_wall", "Garage wall"),
-    ("shelves_tall", "Tall shelving"),
-    ("shelves_low", "Low shelving"),
-    ("shelves_corner", "Corner shelving"),
-    ("garage_sign", "Garage sign"),
+    ("shelves_tall", "Tall shelving unit"),
+    ("wall_shelves", "Wall shelves"),
+    ("fuel_pump", "Fuel pump (interactive BP)"),
+    ("ev_charger", "EV charger (interactive BP)"),
 ];
 
 // ── Chip buttons, captions, segmented controls ─────────────────────────────
@@ -1586,20 +1588,32 @@ fn moderate_pane(ui: &mut egui::Ui, f: &mut Forms, state: &GameState) {
         return;
     };
     let me = state.self_name.clone();
-    // The backend reads every name but the last argument as one word (\S+),
-    // so a spaced name must not be spliced into a multi-argument command.
+    // Two different backend rules, both read off the handlers:
+    //  - multi-argument commands split every name but the last on whitespace,
+    //    so a spaced name must not be spliced into them;
+    //  - /exit, /cargo, /mute, /unmute, /clear_forced_name and
+    //    /exclusive_unbreak match the stored PlayerName EXACTLY, so a club tag
+    //    prefix (`[P2] Bob`) reaches those handlers and finds nobody, while the
+    //    fuzzy ones (/tpto, /setwanted, /noteleport, /tp) still work.
     let spaced = who.contains(' ');
-    if spaced {
+    let tagged = who.contains('[') || who.contains(']');
+    for warning in [
+        spaced.then_some(
+            "This name has a space. Commands that take more after the name read only its first word, so those buttons are off.",
+        ),
+        tagged.then_some(
+            "This name carries a tag prefix. Force exit, check cargo, mute, unmute, name lock and re-arm match the stored name exactly, so those buttons are off.",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    {
         egui::Frame::none()
             .fill(Color32::from_rgba_premultiplied(255, 181, 71, 31))
             .rounding(t::rounding(6.0))
             .inner_margin(egui::Margin::symmetric(10.0, 8.0))
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new("This name has a space. Commands that take more after the name read only its first word, so those buttons are off.")
-                        .size(t::SMALL)
-                        .color(t::AMBER),
-                );
+                ui.label(RichText::new(warning).size(t::SMALL).color(t::AMBER));
             });
     }
 
@@ -1662,11 +1676,16 @@ fn moderate_pane(ui: &mut egui::Ui, f: &mut Forms, state: &GameState) {
     ui.separator();
     heading(ui, "Vehicle");
     ui.horizontal(|ui| {
-        if chip(ui, "Force exit", Kind::Normal, half) {
-            send_chat(format!("/exit {who}"));
-        }
-        if chip(ui, "Check cargo", Kind::Normal, half) {
-            send_chat(format!("/cargo {who}"));
+        if !tagged {
+            if chip(ui, "Force exit", Kind::Normal, half) {
+                send_chat(format!("/exit {who}"));
+            }
+            if chip(ui, "Check cargo", Kind::Normal, half) {
+                send_chat(format!("/cargo {who}"));
+            }
+        } else {
+            let _ = chip(ui, "Force exit", Kind::Normal, half);
+            let _ = chip(ui, "Check cargo", Kind::Normal, half);
         }
     });
 
@@ -1678,17 +1697,22 @@ fn moderate_pane(ui: &mut egui::Ui, f: &mut Forms, state: &GameState) {
             [w, t::CONTROL_H],
             egui::TextEdit::singleline(&mut f.mute_secs).hint_text("Seconds (blank: always)"),
         );
-        if chip(ui, "Mute", Kind::Red, 84.0) {
-            let secs = f.mute_secs.trim().to_string();
-            let line = if secs.is_empty() {
-                format!("/mute {who}")
-            } else {
-                format!("/mute {who} {secs}")
-            };
-            send_chat(line);
-        }
-        if chip(ui, "Unmute", Kind::Normal, 96.0) {
-            send_chat(format!("/unmute {who}"));
+        if !tagged {
+            if chip(ui, "Mute", Kind::Red, 84.0) {
+                let secs = f.mute_secs.trim().to_string();
+                let line = if secs.is_empty() {
+                    format!("/mute {who}")
+                } else {
+                    format!("/mute {who} {secs}")
+                };
+                send_chat(line);
+            }
+            if chip(ui, "Unmute", Kind::Normal, 96.0) {
+                send_chat(format!("/unmute {who}"));
+            }
+        } else {
+            let _ = chip(ui, "Mute", Kind::Red, 84.0);
+            let _ = chip(ui, "Unmute", Kind::Normal, 96.0);
         }
     });
 
@@ -1702,6 +1726,10 @@ fn moderate_pane(ui: &mut egui::Ui, f: &mut Forms, state: &GameState) {
             send_chat(format!("/noteleport {who}"));
         }
     });
+    // /noteleport is a toggle, not a set: pressing it on a locked player
+    // unlocks them, and the backend sends no state back to confirm either way.
+    caption(ui, "No-teleport lock toggles — it unlocks a player who is already locked.");
+    caption(ui, "Set wanted only applies to a player who is not wanted yet.");
 
     ui.separator();
     heading(ui, "Name and progression");
@@ -1711,7 +1739,7 @@ fn moderate_pane(ui: &mut egui::Ui, f: &mut Forms, state: &GameState) {
             [w, t::CONTROL_H],
             egui::TextEdit::singleline(&mut f.new_name).hint_text("New name (max 20)"),
         );
-        let ready = !spaced && !f.new_name.trim().is_empty();
+        let ready = !spaced && !tagged && !f.new_name.trim().is_empty();
         if ready {
             if chip(ui, "Force rename", Kind::Normal, 96.0) {
                 send_chat(format!("/force_rename {who} {}", f.new_name.trim()));
@@ -1721,11 +1749,16 @@ fn moderate_pane(ui: &mut egui::Ui, f: &mut Forms, state: &GameState) {
         }
     });
     ui.horizontal(|ui| {
-        if chip(ui, "Clear name lock", Kind::Normal, half) {
-            send_chat(format!("/clear_forced_name {who}"));
-        }
-        if chip(ui, "Re-arm exclusive", Kind::Normal, half) {
-            send_chat(format!("/exclusive_unbreak {who}"));
+        if !tagged {
+            if chip(ui, "Clear name lock", Kind::Normal, half) {
+                send_chat(format!("/clear_forced_name {who}"));
+            }
+            if chip(ui, "Re-arm exclusive", Kind::Normal, half) {
+                send_chat(format!("/exclusive_unbreak {who}"));
+            }
+        } else {
+            let _ = chip(ui, "Clear name lock", Kind::Normal, half);
+            let _ = chip(ui, "Re-arm exclusive", Kind::Normal, half);
         }
     });
 }
