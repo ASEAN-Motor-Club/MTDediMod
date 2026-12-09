@@ -463,11 +463,16 @@ unsafe fn draw_overlay(this: *mut c_void) -> Result<()> {
             )
         })
         .collect();
+    // While the overlay is up it owns the mouse and the keyboard outright:
+    // the scrim covers the whole screen, so a click can never reach the world,
+    // and the camera must not swing while the operator types. egui's own
+    // flags alone would leave the gaps between panels to the game.
+    let live = crate::overlay_on();
     input::set_wants_input(
         // Not wants_pointer_input(): that includes hover, which can be stale.
-        overlay.ctx.is_using_pointer(),
-        overlay.ctx.is_pointer_over_area(),
-        overlay.ctx.wants_keyboard_input(),
+        live || overlay.ctx.is_using_pointer(),
+        live || overlay.ctx.is_pointer_over_area(),
+        live || overlay.ctx.wants_keyboard_input(),
         panels_px,
         width as f32,
         height as f32,

@@ -313,6 +313,7 @@ fn log_line(cmd: &Command) -> Option<String> {
 
 /// Queue a command, mirror it into our copy of the state so the panel does not
 /// show the old value for a poll (~50 ms), and record it in the Command log.
+#[cfg(feature = "admin")]
 pub fn apply(cmd: Command) {
     {
         #[cfg(feature = "admin")]

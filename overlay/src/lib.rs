@@ -17,6 +17,7 @@ mod bridge;
 #[cfg(feature = "admin")]
 mod cmdlog;
 mod hook;
+mod icons;
 mod input;
 mod layout;
 mod log;
@@ -119,6 +120,7 @@ pub(crate) fn toggle_pinned(i: usize) {
 }
 
 /// Show a short toast for ~1.6 s, the mock's confirmation line.
+#[cfg(feature = "admin")]
 pub(crate) fn toast(msg: impl Into<String>) {
     if let Ok(mut t) = TOAST.lock() {
         *t = Some((msg.into(), Instant::now()));
@@ -145,12 +147,9 @@ extern "system" fn DllMain(module: HMODULE, reason: u32, _reserved: *mut c_void)
                 env!("CARGO_PKG_VERSION"),
                 env!("MT_OVERLAY_BUILD")
             ));
-            // The mock opens these on first run: the two the operator needs to
-            // see the game state, plus the log that records what was sent.
-            #[cfg(feature = "admin")]
-            for i in [P_IMPULSE, P_BUILD, P_VEHICLES, P_PLAYERS, P_LOG] {
-                OPEN[i].store(true, Ordering::Relaxed);
-            }
+            // The mock's `DEF` says which panels are open on first run, so
+            // that stays the single source of truth (`ui::DEFS`).
+            ui::seed_default_panels();
             bridge::start();
             if let Err(e) = unsafe { hook::install() } {
                 log::error(&format!("hook install failed: {e}"));
