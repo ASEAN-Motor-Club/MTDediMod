@@ -136,8 +136,7 @@ pub struct GameState {
     #[serde(default)]
     pub self_guid: String,
     /// Name of the local character (moderation commands need it for
-    /// `/tpto <who> <me>`).
-    #[cfg(feature = "admin")]
+    /// `/tpto <who> <me>`; the HUD shows it in both builds).
     #[serde(default)]
     pub self_name: String,
     /// Aimed actor's class name and distance, for the Impulse panel's meter.
@@ -278,7 +277,6 @@ pub static SHARED: Mutex<Shared> = Mutex::new(Shared {
         api_url: String::new(),
         #[cfg(feature = "admin")]
         self_guid: String::new(),
-        #[cfg(feature = "admin")]
         self_name: String::new(),
         #[cfg(feature = "admin")]
         aimed_class: String::new(),
@@ -288,54 +286,6 @@ pub static SHARED: Mutex<Shared> = Mutex::new(Shared {
     connected: false,
     pending: Vec::new(),
 });
-
-/// The line this command puts in the Command log, if any. Panel-only state
-/// changes (impulse mode, direction, …) are not commands an operator needs to
-/// trace back later; chat lines and teleports are.
-#[cfg(feature = "admin")]
-fn log_line(cmd: &Command) -> Option<String> {
-    match cmd {
-        #[cfg(feature = "admin")]
-        Command::Chat(line) => Some(line.clone()),
-        Command::Teleport(name) => Some(format!("/tp {name}")),
-        Command::Emote(emote) => Some(emote.clone()),
-        #[cfg(feature = "admin")]
-        Command::Trigger(action) => Some(format!("trigger {action}")),
-        #[cfg(feature = "admin")]
-        Command::SetImpulseMode(_)
-        | Command::SetImpulseStrength(_)
-        | Command::SetSpeedKmh(_)
-        | Command::SetDirection(_)
-        | Command::SetOrigin(_)
-        | Command::SetRightClick(_) => None,
-    }
-}
-
-/// Queue a command, mirror it into our copy of the state so the panel does not
-/// show the old value for a poll (~50 ms), and record it in the Command log.
-#[cfg(feature = "admin")]
-pub fn apply(cmd: Command) {
-    {
-        #[cfg(feature = "admin")]
-        if let Ok(mut s) = SHARED.lock() {
-            let st = &mut s.state;
-            match &cmd {
-                Command::SetImpulseMode(v) => st.impulse_mode = v.clone(),
-                Command::SetImpulseStrength(v) => st.impulse_strength = *v,
-                Command::SetSpeedKmh(v) => st.speed_kmh = *v,
-                Command::SetDirection(v) => st.direction = v.clone(),
-                Command::SetOrigin(v) => st.origin = v.clone(),
-                Command::SetRightClick(v) => st.right_click = v.clone(),
-                _ => {}
-            }
-        }
-    }
-    #[cfg(feature = "admin")]
-    if let Some(line) = log_line(&cmd) {
-        crate::cmdlog::push(line);
-    }
-    send(cmd);
-}
 
 /// Queue a command for the next Lua poll.
 pub fn send(cmd: Command) {
@@ -431,8 +381,10 @@ fn serve_one_client() -> std::io::Result<()> {
                     match ev {
                         Event::Named(kind) => match kind.as_str() {
                             #[cfg(feature = "admin")]
-                            "toggle" => crate::toggle_overlay(),
-                            "toggle_teleport" => crate::toggle_panel(crate::P_TELEPORT),
+                            "toggle" => crate::toggle(&crate::ADMIN_OPEN, "admin panel"),
+                            "toggle_teleport" => {
+                                crate::toggle(&crate::TELEPORT_OPEN, "teleport menu")
+                            }
                             _ => log::warn(&format!("bridge: unknown event {kind}")),
                         },
                         Event::Detail { kind, url } => {

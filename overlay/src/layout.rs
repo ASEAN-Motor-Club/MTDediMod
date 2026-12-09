@@ -27,6 +27,8 @@ pub fn get(key: &str) -> Option<egui::Pos2> {
 }
 
 /// Forget every saved position: the panels go back to their default spots.
+/// Only the admin dock has a reset tile.
+#[cfg(feature = "admin")]
 pub fn reset() {
     let json = with(|m| {
         m.clear();

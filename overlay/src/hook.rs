@@ -444,7 +444,8 @@ unsafe fn draw_overlay(this: *mut c_void) -> Result<()> {
     // Keep feeding egui while hidden so it does not see a burst of stale
     // input on open, but skip the paint entirely.
     let raw_input = input::take_raw_input(width as f32, height as f32);
-    if !crate::any_open() {
+    let open = crate::any_open();
+    if !open && !overlay.ui.draws_when_closed() {
         // Nothing on screen: nothing of ours may hold input.
         input::set_wants_input(false, false, false, Vec::new(), width as f32, height as f32);
         return Ok(());
@@ -463,17 +464,14 @@ unsafe fn draw_overlay(this: *mut c_void) -> Result<()> {
             )
         })
         .collect();
-    // While the overlay is up it owns the mouse and the keyboard outright:
-    // the scrim covers the whole screen, so a click can never reach the world,
-    // and the camera must not swing while the operator types. egui's own
-    // flags alone would leave the gaps between panels to the game.
-    let live = crate::overlay_on();
+    // Only pinned panels on screen: they are click-through, the game keeps
+    // every input.
     input::set_wants_input(
         // Not wants_pointer_input(): that includes hover, which can be stale.
-        live || overlay.ctx.is_using_pointer(),
-        live || overlay.ctx.is_pointer_over_area(),
-        live || overlay.ctx.wants_keyboard_input(),
-        panels_px,
+        open && overlay.ctx.is_using_pointer(),
+        open && overlay.ctx.is_pointer_over_area(),
+        open && overlay.ctx.wants_keyboard_input(),
+        if open { panels_px } else { Vec::new() },
         width as f32,
         height as f32,
     );
