@@ -639,6 +639,26 @@ Re-release for test container deployment (no server-side code changes since rc5)
 
 ## Client
 
+### [client/v0.9.0] - 2026-12-10
+
+#### Added
+- `MotorTownClientMods`: a client-side UE4SS C++ mod that hosts the egui overlay. It owns a command queue and drains it from an engine-tick callback, so teleport, emote and admin chat reach the game through a function call instead of a named-pipe round trip, a JSON encode/parse pair and a 50 ms Lua poll. The C++ tick does nothing until work arrives (one atomic load); the Lua pipe poll still runs for settings, identity and the aim meter until the remaining phases land.
+- Overlay ownership moves to the C++ mod, which `LoadLibraryW`s `ue4ss/Mods/MotorTownClientMod/overlay/mt_overlay.dll` and hands it a `MtHostApi` table (`enqueue` / `read_state` / `set_flags`, `mt_client_api.h`). Lua's `package.loadlib` is skipped while the host reports the overlay active, so the DLL is mapped once (one DXGI hook, one pipe pair). Removing the mod from `mods.txt` restores the previous Lua-only path unchanged.
+- Phase 1 ports teleport, emote and admin chat to the direct path (`PC:ServerSendChat` via `ProcessEvent`); every other command still goes over the pipe, which stays as the fallback until the remaining phases land.
+- Two build targets from one source (`client-src/`): `MotorTownClientMods` (admin) and `MotorTownClientModsPlayer`, which compiles `MT_CMD_CHAT` out so a player zip cannot carry admin actions. The package ships the matching one as `ue4ss/Mods/MotorTownClientMods/dlls/main.dll`. Both list *before* the Lua mod in `mods.txt` / `mods.json`, so the host is attached before `OverlayBridge` asks for it.
+- `MTClient` Lua table (`OverlayActive`, `ApiVersion`, `Enqueue`, `Stats`), registered into `MotorTownClientMod`'s Lua state on every start — including after a hot reload, which creates a fresh state.
+
+#### Changed
+- Cursor visibility has one owner: the overlay pushes `MT_WANT_VISIBLE`, the tick sets `bShowMouseCursor` on change, and Lua's poll no longer writes it while the host owns the overlay (two writers could disagree for a frame).
+- Verbose tracing is a `MT_CLIENT_VERBOSE_LOG` CMake option, OFF by default (`MT_CLIENT_VERBOSE=1` at configure time turns it on for a debug build). It never touches UE4SS's global log level, which every other mod shares.
+- The player's controller is resolved by walking `engine → GameViewport → World → OwningGameInstance → LocalPlayers[0] → PlayerController` instead of `UObjectGlobals::FindFirstOf`, which scans the whole GUObjectArray (~110 ms over 1.16M objects) on the game thread for every command and every cursor change.
+- The RaceCam inbox `read_dir` moved to its own thread with a cached, change-detected list, so building a pipe reply can no longer stall the game thread on a slow disk or a large inbox.
+- Local packages are named `MotorTownClientMod-<ver>-dev.<sha>.<YYYYMMDD-HHMM>-<variant>.zip` (`.#package-client-all-dev`), so a test build cannot be mistaken for a published release.
+
+#### Fixed
+- `nix run .#configure-client` failed with `SCCACHE_PATH: unbound variable` on any machine that does not export it: the generated `toolchain.cmake` heredoc is unquoted, so a bare `$SCCACHE_PATH` inside a comment was expanded by the generating shell under `set -u`. The dollars in that comment are escaped now.
+- Changing an impulse mode or strength in the admin panel snapped back to the previous value for one poll before settling. A reply carries state built before Lua applies the queued command, so the merge now skips any setting whose command is still pending.
+
 ### [client/v0.8.0] - 2026-12-10
 
 #### Added

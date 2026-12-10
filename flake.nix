@@ -430,6 +430,10 @@
             endif()
             add_subdirectory("''${UE4SS_SOURCE_DIR}" RE-UE4SS)
             add_subdirectory("src" ${modName})
+            # Client-only UE4SS C++ mod: the game-thread host for the egui
+            # overlay. Deliberately absent from the server wrapper — it binds no
+            # ports and registers no server gameplay hooks.
+            add_subdirectory("client-src" MotorTownClientMods)
             EOF
 
                           # Run setup script (downloads MSVC headers via xwin and runs cmake -B)
@@ -458,7 +462,7 @@
 
             # Patch PE debug directories (workaround for lld-link bug)
             if command -v python3 >/dev/null 2>&1; then
-              for dll in "${clientBuildDir}"/${buildType}/bin/*.dll "${clientBuildDir}"/${modName}/${modName}.dll; do
+              for dll in "${clientBuildDir}"/${buildType}/bin/*.dll "${clientBuildDir}"/${modName}/${modName}.dll "${clientBuildDir}"/MotorTownClientMods/MotorTownClientMods.dll "${clientBuildDir}"/MotorTownClientMods/MotorTownClientModsPlayer.dll; do
                 if [ -f "$dll" ]; then
                   python3 "${./tools/patch-pe-debug-dir.py}" "$dll" 2>/dev/null || true
                 fi
@@ -724,6 +728,26 @@
                             echo "⚠ egui overlay DLL not built - package will use the UMG widgets. Run 'nix run .#build-overlay' first."
                           fi
 
+                          # C++ host mod: owns the game-thread command queue, hands
+                          # the overlay its function table and runs each command on
+                          # the engine tick. The admin package ships the build with
+                          # MT_CLIENT_ADMIN (chat + aimed actions); the player
+                          # package ships the build with those compiled out.
+                          MTCLIENT_TARGET="MotorTownClientMods"
+                          if [ "$VARIANT" = "player" ]; then MTCLIENT_TARGET="MotorTownClientModsPlayer"; fi
+                          # Both targets are declared in client-src/CMakeLists.txt, so
+                          # they link into that directory (the add_subdirectory binary
+                          # dir) — not one dir per target name.
+                          MTCLIENT_DLL="$BUILD_DIR/MotorTownClientMods/$MTCLIENT_TARGET.dll"
+                          if [ -f "$MTCLIENT_DLL" ]; then
+                            mkdir -p "$PACKAGE_DIR/ue4ss/Mods/MotorTownClientMods/dlls"
+                            cp "$MTCLIENT_DLL" "$PACKAGE_DIR/ue4ss/Mods/MotorTownClientMods/dlls/main.dll"
+                            touch "$PACKAGE_DIR/ue4ss/Mods/MotorTownClientMods/enabled.txt"
+                            echo "✓ Copied client C++ host mod ($MTCLIENT_TARGET -> dlls/main.dll)"
+                          else
+                            echo "⚠ client C++ host mod not built ($MTCLIENT_DLL) - overlay stays Lua-driven"
+                          fi
+
                           # Copy enabled.txt
                           if [ -f "$LUA_SCRIPTS_DIR/enabled.txt" ]; then
                             cp "$LUA_SCRIPTS_DIR/enabled.txt" "$PACKAGE_DIR/ue4ss/Mods/$MOD_NAME/enabled.txt"
@@ -762,6 +786,7 @@
 
                           # Create mods.txt
                           cat > "$PACKAGE_DIR/ue4ss/Mods/mods.txt" << MODSTXT
+            MotorTownClientMods : 1
             $MOD_NAME : 1
             BPML_GenericFunctions : 1
             BPModLoaderMod : 1
@@ -789,6 +814,10 @@
                           cat > "$PACKAGE_DIR/ue4ss/Mods/mods.json" << EOF
             [
                 {
+                    "mod_name": "MotorTownClientMods",
+                    "mod_enabled": true
+                },
+                {
                     "mod_name": "$MOD_NAME",
                     "mod_enabled": true
                 },
@@ -810,7 +839,9 @@
                           for pdb_src in \
                             "$BUILD_DIR/$BUILD_TYPE/bin/UE4SS.pdb" \
                             "$BUILD_DIR/$BUILD_TYPE/bin/$PROXY_DLL.pdb" \
-                            "${clientBuildDir}/${modName}/${modName}.pdb"
+                            "${clientBuildDir}/${modName}/${modName}.pdb" \
+                            "$BUILD_DIR/MotorTownClientMods/MotorTownClientMods.pdb" \
+                            "$BUILD_DIR/MotorTownClientMods/MotorTownClientModsPlayer.pdb"
                           do
                             if [ -f "$pdb_src" ]; then
                               cp "$pdb_src" "$SYMBOLS_DIR/"
@@ -822,8 +853,15 @@
                           echo "Package structure:"
                           find "$PACKAGE_DIR" -type f | sort | sed 's/^/  /'
 
-                          # Create zip
-                          ZIP_NAME="$MOD_NAME-$VERSION-$VARIANT.zip"
+                          # Create zip. Local/dev builds carry the git short sha and
+                          # a UTC timestamp so artifacts from different trees never
+                          # collide: <name>-<ver>-dev.<sha>.<YYYYMMDD-HHMM>. CI leaves
+                          # MT_DEV_LABEL unset, so releases stay <name>-<ver>-<variant>.
+                          ZIP_LABEL="$VERSION"
+                          if [ -n "''${MT_DEV_LABEL:-}" ]; then
+                            ZIP_LABEL="$VERSION-dev.$MT_DEV_LABEL"
+                          fi
+                          ZIP_NAME="$MOD_NAME-$ZIP_LABEL-$VARIANT.zip"
                           rm -f "$ZIP_NAME"
                           (cd "$PACKAGE_DIR" && zip -r "../$ZIP_NAME" .)
 
@@ -853,8 +891,13 @@
               echo "=== packaging $variant client ==="
               CLIENT_VARIANT="$variant" ${packageClientScript}/bin/${clientModName}-package
             done
-            echo "Built: ${clientModName}-$(cat ${./VERSION})-admin.zip"
-            echo "Built: ${clientModName}-$(cat ${./VERSION})-player.zip"
+            if [ -n "''${MT_DEV_LABEL:-}" ]; then
+              echo "Built: ${clientModName}-$(cat ${./VERSION})-dev.$MT_DEV_LABEL-admin.zip"
+              echo "Built: ${clientModName}-$(cat ${./VERSION})-dev.$MT_DEV_LABEL-player.zip"
+            else
+              echo "Built: ${clientModName}-$(cat ${./VERSION})-admin.zip"
+              echo "Built: ${clientModName}-$(cat ${./VERSION})-player.zip"
+            fi
           '';
         };
       in {
@@ -930,6 +973,25 @@
         apps.package-client-all = {
           type = "app";
           program = "${packageAllClientScript}/bin/${clientModName}-package-all";
+        };
+
+        # Dev packaging: same build, but zip names carry the git short sha and a
+        # UTC timestamp so two trees never produce the same artifact name:
+        #   MotorTownClientMod-<ver>-dev.<sha>.<YYYYMMDD-HHMM>-<variant>.zip
+        # Releases go through package-client-all (CI leaves MT_DEV_LABEL unset).
+        apps.package-client-all-dev = {
+          type = "app";
+          program = "${pkgs.writeShellApplication {
+            name = "${clientModName}-package-all-dev";
+            runtimeInputs = with pkgs; [coreutils git];
+            text = ''
+              set -e
+              MT_DEV_LABEL="$(git rev-parse --short HEAD 2>/dev/null || echo nogit).$(date -u +%Y%m%d-%H%M)"
+              export MT_DEV_LABEL
+              echo "dev label: $MT_DEV_LABEL"
+              exec ${packageAllClientScript}/bin/${clientModName}-package-all
+            '';
+          }}/bin/${clientModName}-package-all-dev";
         };
 
         # pak-manager: rebuild ModManager_P.pak from freshly cooked bp_assets/

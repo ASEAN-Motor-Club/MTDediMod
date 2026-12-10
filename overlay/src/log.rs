@@ -40,6 +40,12 @@ pub fn info(msg: &str) {
     write("INFO", msg);
 }
 
+/// Step-by-step trace for the direct host path. Separate from INFO so a
+/// release log stays readable while a debug loop can see every hop.
+pub fn verbose(msg: &str) {
+    write("VERB", msg);
+}
+
 pub fn warn(msg: &str) {
     write("WARN", msg);
 }

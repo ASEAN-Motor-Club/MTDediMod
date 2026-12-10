@@ -38,9 +38,13 @@ set(CMAKE_POLICY_DEFAULT_CMP0141 NEW CACHE STRING "" FORCE)
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "Embedded" CACHE STRING "" FORCE)
 
 # sccache launcher. SCCACHE_BIN is resolved by flake.nix's sccacheEnv from
-# $SCCACHE_BIN (explicit) / $SCCACHE_PATH (mozilla-actions/sccache-action) /
+# \$SCCACHE_BIN (explicit) / \$SCCACHE_PATH (mozilla-actions/sccache-action) /
 # sccache on PATH. Empty means "no launcher". The compiler stays an absolute
 # /nix/store/.../clang-cl path; sccache hashes that path and the /Z7 objects.
+# (The \$ escapes are load-bearing: this heredoc is unquoted, so a bare
+# \$SCCACHE_PATH would be expanded by the generating shell, and configure dies
+# with "SCCACHE_PATH: unbound variable" under set -u on any machine that does
+# not export it.)
 set(CMAKE_C_COMPILER_LAUNCHER "${SCCACHE_BIN}")
 set(CMAKE_CXX_COMPILER_LAUNCHER "${SCCACHE_BIN}")
 
@@ -131,6 +135,14 @@ fi
 if [ -n "${UE4SS_SOURCE_DIR:-}" ]; then
     echo "Using UE4SS source from: $UE4SS_SOURCE_DIR"
     CMAKE_ARGS+=(-DUE4SS_SOURCE_DIR="$UE4SS_SOURCE_DIR")
+fi
+
+# Optional verbose tracing for the client C++ mod (MotorTownClientMods).
+# Off by default: the lines are per-command formatting on the game thread.
+# Enable with MT_CLIENT_VERBOSE=1 for a local debug build.
+if [ -n "${MT_CLIENT_VERBOSE:-}" ]; then
+    echo "MotorTownClientMods: verbose tracing ON"
+    CMAKE_ARGS+=(-DMT_CLIENT_VERBOSE_LOG=ON)
 fi
 
 # Set XWIN_DIR for UE4SS's internal toolchain (requires absolute path)

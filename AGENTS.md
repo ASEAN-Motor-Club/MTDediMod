@@ -133,7 +133,32 @@ nix run --no-update-lock-file .#package-client-all
 
 The client package bundles `dwmapi.dll`, `UE4SS.dll`, client Lua scripts from `ClientScripts/`, shared Lua libraries, and `UE4SS_Signatures`. UE4SS settings are patched for client use (console + hot reload enabled).
 
+`.#configure-client` also adds `client-src/` to the CMake wrapper, so `.#build-client` compiles **two** client C++ targets in the same tree:
+
+- `build-cross-client/MotorTownClientMods/MotorTownClientMods.dll` — admin build (`MT_CLIENT_ADMIN`: chat + aimed actions).
+- `build-cross-client/MotorTownClientMods/MotorTownClientModsPlayer.dll` — player build, admin commands compiled out.
+
+Both link into the *same* directory: it is the `add_subdirectory("client-src")` binary dir, and a per-target directory only appears if the target is declared in its own `CMakeLists.txt`.
+
+Verbose tracing of the client mod (`[MTClient]` lines at Verbose level) is a CMake option, OFF by default: `MT_CLIENT_VERBOSE=1` before `.#configure-client` turns it on for the two client targets only. It never changes UE4SS's global log level. In `mods.txt` / `mods.json` the C++ mod must stay listed **before** `MotorTownClientMod` so the host has attached the overlay by the time `OverlayBridge.Load()` asks `MTClient.OverlayActive()`.
+
+`.#package-client` copies the variant that matches `CLIENT_VARIANT` to `ue4ss/Mods/MotorTownClientMods/dlls/main.dll` and adds its `mods.txt`/`mods.json` entries. That mod is the game-thread host for `overlay/mt_overlay.dll`: the overlay calls `enqueue`/`read_state`/`set_flags` (`client-src/mt_client_api.h`) and an engine-tick callback runs each queued command, so the overlay path never touches Lua. Removing it from `mods.txt` falls back to the Lua pipe bridge unchanged.
+
 > **Note**: The `--no-update-lock-file` flag is crucial to prevent Nix from attempting to hit the GitHub API to update locked upstream inputs (like `nixpkgs` or `flake-parts`), which can cause unnecessary authentication errors if a restricted PAT is configured system-wide.
+
+### Client artifact naming
+
+Local zips must be distinguishable from releases:
+
+    MotorTownClientMod-<VER>-dev.<sha>.<YYYYMMDD-HHMM>-<variant>.zip
+    MotorTownClientMod-0.7.1-dev.11f25b8.20261210-0359-admin.zip
+
+`nix run .#package-client-all-dev` sets `MT_DEV_LABEL` for you. Plain
+`.#package-client-all` is the *release* naming `<VER>-<variant>` and is what CI
+runs — using it locally produces an artifact that looks like a published
+release and collides between worktrees.
+
+> **Note**: a cold `build-cross-client` compiles 622 objects (UE4SS, polyhook2/asmjit, zydis, glfw, fmt, plus the mod targets) and takes ~70 min at `-j4`. CI only looks fast because it runs sccache with the GitHub Actions cache backend. Locally, export `USE_SCCACHE=1` and an absolute `SCCACHE_BIN` **before `.#configure-client`** — `flake.nix`'s `sccacheEnv` bakes it into `toolchain.cmake` as `CMAKE_<LANG>_COMPILER_LAUNCHER`, so a tree configured without it can never use the cache, and re-configuring later rebuilds every object.
 
 ### GitHub Actions CI
 

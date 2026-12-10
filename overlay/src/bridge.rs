@@ -142,7 +142,15 @@ pub struct StatePatch {
 
 impl GameState {
     /// Fold a poll into the snapshot, keeping whatever the poll did not carry.
-    pub fn merge(&mut self, patch: StatePatch) {
+    ///
+    /// `pending` are the commands Lua has not picked up yet. A reply that
+    /// arrives in the same poll as a fresh command still carries the value
+    /// from *before* that command ran, so merging it verbatim makes the panel
+    /// snap back to the old setting for a poll (~50 ms) and then forward
+    /// again — a visible flicker on every mode/strength/direction change. A
+    /// field whose command is still queued is left alone; the next poll, after
+    /// Lua has applied it, carries the authoritative value.
+    pub fn merge(&mut self, patch: StatePatch, pending: &[Command]) {
         #[cfg(feature = "admin")]
         {
             macro_rules! take {
@@ -152,12 +160,19 @@ impl GameState {
                     }
                 };
             }
-            take!(impulse_mode);
-            take!(impulse_strength);
-            take!(speed_kmh);
-            take!(direction);
-            take!(origin);
-            take!(right_click);
+            macro_rules! take_unless_queued {
+                ($field:ident, $variant:pat) => {
+                    if !pending.iter().any(|c| matches!(c, $variant)) {
+                        take!($field);
+                    }
+                };
+            }
+            take_unless_queued!(impulse_mode, Command::SetImpulseMode(_));
+            take_unless_queued!(impulse_strength, Command::SetImpulseStrength(_));
+            take_unless_queued!(speed_kmh, Command::SetSpeedKmh(_));
+            take_unless_queued!(direction, Command::SetDirection(_));
+            take_unless_queued!(origin, Command::SetOrigin(_));
+            take_unless_queued!(right_click, Command::SetRightClick(_));
             take!(aimed_mass_kg);
             take!(racecam);
             take!(api_url);
@@ -293,7 +308,7 @@ fn valid_inbox_json_name(name: &str) -> bool {
 }
 
 #[cfg(feature = "admin")]
-fn scan_inbox_files() -> Vec<String> {
+fn inbox_dir() -> std::path::PathBuf {
     const REL: &str = "ue4ss/Mods/MotorTownClientMod/racecam/inbox";
 
     // The DLL lives next to the game .exe, so current_exe()'s directory is the
@@ -307,22 +322,98 @@ fn scan_inbox_files() -> Vec<String> {
     if !dir.is_dir() {
         dir = std::path::PathBuf::from(REL);
     }
+    dir
+}
 
-    let mut names = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let os_name = entry.file_name();
-            let name = os_name.to_string_lossy();
-            if valid_inbox_json_name(&name) {
-                names.push(name.into_owned());
+/// Inbox scan, moved off the reply path.
+///
+/// Lua's pipe read blocks on the game thread until the reply arrives, so a
+/// `read_dir` performed while building that reply stalls a frame whenever the
+/// disk is slow, antivirus is watching the folder, or the inbox is big. A
+/// background thread stats the directory every 2 s and only reads it when the
+/// mtime moved; the reply path just takes the cached list (and only when it
+/// changed since the last poll, so the poll cadence does not flood the pipe).
+#[cfg(feature = "admin")]
+mod inbox {
+    use std::sync::Mutex;
+    use std::time::SystemTime;
+
+    #[derive(Default)]
+    struct Cache {
+        files: Option<Vec<String>>,
+        fresh: bool,
+        dir_mtime: Option<SystemTime>,
+    }
+
+    static CACHE: Mutex<Cache> = Mutex::new(Cache {
+        files: None,
+        fresh: false,
+        dir_mtime: None,
+    });
+
+    /// The list to put on this reply, or `None` when nothing changed.
+    pub fn snapshot() -> Option<Vec<String>> {
+        let mut cache = match CACHE.lock() {
+            Ok(c) => c,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !cache.fresh {
+            return None;
+        }
+        cache.fresh = false;
+        cache.files.clone()
+    }
+
+    fn read_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let os_name = entry.file_name();
+                let name = os_name.to_string_lossy();
+                if super::valid_inbox_json_name(&name) {
+                    names.push(name.into_owned());
+                }
             }
         }
+        names.sort();
+        names.dedup();
+        names.truncate(100);
+        names
     }
-    names.sort();
-    names.dedup();
-    names.truncate(100);
-    names
+
+    /// One poll: a `stat` of the folder, a `read_dir` only when it changed.
+    fn tick() {
+        let dir = super::inbox_dir();
+        let mtime = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+
+        let mut cache = match CACHE.lock() {
+            Ok(c) => c,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // First tick (mtime unknown / None) always reads; a vanished folder
+        // clears the list the same way.
+        if cache.dir_mtime == mtime && cache.files.is_some() {
+            return;
+        }
+        cache.dir_mtime = mtime;
+        let names = read_names(&dir);
+        if cache.files.as_deref() != Some(names.as_slice()) {
+            cache.files = Some(names);
+            cache.fresh = true;
+        } else if cache.files.is_none() {
+            cache.files = Some(names);
+            cache.fresh = true;
+        }
+    }
+
+    pub fn start() {
+        std::thread::spawn(|| loop {
+            tick();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+    }
 }
+
 
 #[derive(Default)]
 pub struct Shared {
@@ -363,14 +454,24 @@ pub static SHARED: Mutex<Shared> = Mutex::new(Shared {
     pending: Vec::new(),
 });
 
-/// Queue a command for the next Lua poll.
+/// Queue a command for the next Lua poll, or hand it to the C++ host when the
+/// direct path is attached and the command is already ported.
+///
+/// Phase 1 ports teleport, emote and chat; everything else still goes down the
+/// pipe. `host::enqueue_command` returns false for both "not attached" and "not
+/// ported", which is exactly the fallback condition.
 pub fn send(cmd: Command) {
+    if crate::host::enqueue_command(&cmd) {
+        return;
+    }
     if let Ok(mut s) = SHARED.lock() {
         s.pending.push(cmd);
     }
 }
 
 pub fn start() {
+    #[cfg(feature = "admin")]
+    inbox::start();
     std::thread::spawn(|| loop {
         if let Err(e) = serve_one_client() {
             log::warn(&format!("bridge: {e}"));
@@ -434,15 +535,6 @@ fn serve_one_client() -> std::io::Result<()> {
         s.connected = true;
     }
 
-    // Inbox scan is throttled on this background thread: read the directory at
-    // most once every 2 s and only put the file list on the pipe when we have
-    // something new (i.e. on each scan). Initialised stale so the very first
-    // response carries the current list to a freshly connected Lua mod.
-    #[cfg(feature = "admin")]
-    let mut last_inbox_scan = std::time::Instant::now()
-        .checked_sub(std::time::Duration::from_secs(2))
-        .unwrap_or_else(std::time::Instant::now);
-
     let mut line = String::new();
     loop {
         line.clear();
@@ -479,7 +571,11 @@ fn serve_one_client() -> std::io::Result<()> {
                 let mut s = SHARED.lock().unwrap_or_else(|p| p.into_inner());
                 // Merge, never replace: see `StatePatch`.
                 if let Some(patch) = req.state {
-                    s.state.merge(patch);
+                    // `pending` is still populated here: it is drained below.
+                    // Split the guard so the borrow checker sees two disjoint
+                    // fields instead of one DerefMut.
+                    let shared = &mut *s;
+                    shared.state.merge(patch, &shared.pending);
                 }
                 std::mem::take(&mut s.pending)
             }
@@ -489,21 +585,11 @@ fn serve_one_client() -> std::io::Result<()> {
             }
         };
 
-        // Rescan at most once every ~2 s. Only a scan poll carries the list,
-        // so the 50 ms Lua poll cadence does not flood the pipe with JSON.
+        // Cache read only: the inbox scan runs on its own thread (see the
+        // `inbox` module), so a slow disk can never stall the game thread that
+        // is blocked on this reply. `None` means "unchanged since last poll".
         #[cfg(feature = "admin")]
-        let inbox_files_now = {
-            let now = std::time::Instant::now();
-            if now
-                .checked_duration_since(last_inbox_scan)
-                .map_or(false, |elapsed| elapsed >= std::time::Duration::from_secs(2))
-            {
-                last_inbox_scan = now;
-                Some(scan_inbox_files())
-            } else {
-                None
-            }
-        };
+        let inbox_files_now = inbox::snapshot();
 
         // Always reply, even to a bad request: Lua is blocked on this line.
         let resp = Response {

@@ -24,6 +24,10 @@ local down = nil  ---@type file*?
 local pollCounter = 0
 local pendingEvents = {}
 local overlayVisible = false
+-- Set when MotorTownClientMods owns the overlay: the C++ tick then applies
+-- bShowMouseCursor from the MT_WANT_VISIBLE flag, and a second writer here
+-- makes the two disagree for a frame (cursor flicker). One owner only.
+local nativeOwnsOverlay = false
 local pointsSent = false  -- teleport fallback list goes up once per connection
 
 local function Disconnect(reason)
@@ -135,7 +139,7 @@ local function Poll()
     local visible = resp.visible == true
     if visible ~= overlayVisible then
         overlayVisible = visible
-        SetCursorVisible(visible)
+        if not nativeOwnsOverlay then SetCursorVisible(visible) end
     end
     if type(resp.commands) == "table" then
         for _, cmd in ipairs(resp.commands) do ApplyCommand(cmd) end
@@ -151,6 +155,19 @@ local M = {}
 ---@return boolean
 function M.Load(dir)
     local path = dir .. "/ue4ss/Mods/MotorTownClientMod/overlay/mt_overlay.dll"
+    -- The C++ host mod (MotorTownClientMods) loads the overlay itself and hands
+    -- it the direct command table. Loading it a second time from Lua would
+    -- install a second DXGI hook and a second pair of pipe servers, so the
+    -- native host always wins when it is present and the overlay attached.
+    if type(MTClient) == "table" and type(MTClient.OverlayActive) == "function" then
+        local okActive, active = pcall(MTClient.OverlayActive)
+        if okActive and active == true then
+            LogOutput("INFO", "[OverlayBridge] overlay owned by MotorTownClientMods (direct path)")
+            return true
+        end
+        LogOutput("VERBOSE", "[OverlayBridge] native host present but overlay not attached")
+    end
+    LogOutput("VERBOSE", "[OverlayBridge] no native host, loading %s from Lua", path)
     if not package.loadlib then
         LogOutput("WARN", "[OverlayBridge] package.loadlib unavailable")
         return false
@@ -181,7 +198,18 @@ function M.Init(shortcutsApi)
         return true
     end)
 
+    local nativeActive = type(MTClient) == "table" and type(MTClient.OverlayActive) == "function"
+    if nativeActive then
+        local okActive, active = pcall(MTClient.OverlayActive)
+        nativeActive = okActive and active == true
+    end
+    nativeOwnsOverlay = nativeActive
+    if nativeOwnsOverlay then
+        LogOutput("VERBOSE", "[OverlayBridge] cursor owned by MotorTownClientMods (MT_WANT_VISIBLE)")
+    end
     LogOutput("INFO", "[OverlayBridge] ready - Tab teleport menu (player build)")
+    LogOutput("VERBOSE", "[OverlayBridge] pipe poll %d ms, native direct path %s",
+        POLL_INTERVAL_MS, nativeActive and "active (teleport/emote)" or "inactive (pipe only)")
 end
 
 return M

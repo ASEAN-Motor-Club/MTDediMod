@@ -1,0 +1,215 @@
+//! Direct host path: `mt_overlay.dll` → `MotorTownClientMods` (UE4SS C++ mod).
+//!
+//! The C++ mod loads this DLL, calls `mt_overlay_attach` with its function
+//! table, and from then on the overlay can put commands on the game thread
+//! without the Lua pipe: `enqueue` from any thread, drained by an engine-tick
+//! callback the tick the command arrives.
+//!
+//! Everything here is `#[repr(C)]` and mirrored by hand from
+//! `client-src/mt_client_api.h`. The size asserts below fail the build if the
+//! two sides drift, and `mt_overlay_attach` refuses a host whose
+//! `api_version` does not match, so a stale DLL can never read our table.
+//!
+//! Anything that is not ported yet (settings, the aim trace, RaceCam events)
+//! still goes over the pipe; see `bridge::send`.
+
+use std::sync::OnceLock;
+
+use crate::bridge::Command;
+use crate::log;
+
+pub const MT_API_VERSION: u32 = 1;
+
+// mt_cmd_kind (client-src/mt_client_api.h)
+pub const MT_CMD_TELEPORT: u32 = 1;
+pub const MT_CMD_EMOTE: u32 = 2;
+#[cfg(feature = "admin")]
+pub const MT_CMD_CHAT: u32 = 3;
+
+// set_flags bits
+pub const MT_WANT_VISIBLE: u32 = 1;
+pub const MT_WANT_AIM: u32 = 2;
+
+const MT_CMD_TEXT: usize = 256;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MtCmd {
+    pub kind: u32,
+    pub num: f64,
+    /// UTF-8, NUL-terminated, at most 255 bytes of payload.
+    pub text: [u8; MT_CMD_TEXT],
+    /// Set by the host; used only for log correlation.
+    pub seq: u32,
+}
+
+/// Mirror of `mt_state`. Field order and types must match the C header — the
+/// size assert below is the tripwire.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MtState {
+    pub seq: u32,
+    pub impulse_mode: [u8; 32],
+    pub direction: [u8; 32],
+    pub origin: [u8; 32],
+    pub right_click: [u8; 32],
+    pub impulse_strength: f64,
+    pub speed_kmh: f64,
+    pub aimed_mass_kg: f64,
+    pub has_aimed_mass: u8,
+    pub aimed_class: [u8; 128],
+    pub aimed_distance_m: f64,
+    pub has_aimed_distance: u8,
+    pub self_name: [u8; 64],
+    pub self_guid: [u8; 40],
+    pub api_url: [u8; 256],
+    pub racecam_armed: u8,
+}
+
+impl Default for MtState {
+    fn default() -> Self {
+        // Safe: all fields are integers/fixed arrays, zero is a valid value.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MtHostApi {
+    pub api_version: u32,
+    pub state_size: u32,
+    pub cmd_size: u32,
+    pub reserved: u32,
+    pub enqueue: Option<unsafe extern "C" fn(*const MtCmd) -> i32>,
+    pub read_state: Option<unsafe extern "C" fn(*mut MtState)>,
+    pub set_flags: Option<unsafe extern "C" fn(u32)>,
+}
+
+// A host whose table has a different layout would corrupt memory silently;
+// these fail the build instead. Keep the numbers in sync with the static
+// asserts in client-src/mt_client_api.h.
+const _: () = assert!(std::mem::size_of::<MtCmd>() == 280);
+const _: () = assert!(std::mem::size_of::<MtState>() == 672);
+const _: () = assert!(std::mem::size_of::<MtHostApi>() == 40);
+
+static HOST: OnceLock<MtHostApi> = OnceLock::new();
+
+fn copy_text(dst: &mut [u8; MT_CMD_TEXT], src: &str) {
+    let mut len = src.len().min(MT_CMD_TEXT - 1);
+    // Never split a UTF-8 sequence: the C++ side hands this straight to FString.
+    while len > 0 && !src.is_char_boundary(len) {
+        len -= 1;
+    }
+    dst[..len].copy_from_slice(&src.as_bytes()[..len]);
+    dst[len] = 0;
+}
+
+/// Wire form of the commands that already have a C++ implementation.
+fn to_wire(cmd: &Command) -> Option<MtCmd> {
+    let mut wire = MtCmd { kind: 0, num: 0.0, text: [0; MT_CMD_TEXT], seq: 0 };
+    match cmd {
+        Command::Teleport(point) => {
+            wire.kind = MT_CMD_TELEPORT;
+            copy_text(&mut wire.text, point);
+        }
+        Command::Emote(emote) => {
+            wire.kind = MT_CMD_EMOTE;
+            copy_text(&mut wire.text, emote);
+        }
+        #[cfg(feature = "admin")]
+        Command::Chat(line) => {
+            wire.kind = MT_CMD_CHAT;
+            copy_text(&mut wire.text, line);
+        }
+        _ => return None,
+    }
+    Some(wire)
+}
+
+/// True once the C++ mod has handed us its table.
+pub fn attached() -> bool {
+    HOST.get().is_some()
+}
+
+/// Queue a command on the game thread. Returns false when the host is absent
+/// or the command is not ported yet — the caller then falls back to the pipe.
+pub fn enqueue_command(cmd: &Command) -> bool {
+    let Some(host) = HOST.get() else { return false };
+    let Some(wire) = to_wire(cmd) else { return false };
+    let Some(enqueue) = host.enqueue else { return false };
+
+    let rc = unsafe { enqueue(&wire) };
+    if rc == 0 {
+        log::verbose(&format!("host: queued kind {} via {enqueue:p}", wire.kind));
+        true
+    } else {
+        log::warn(&format!("host: enqueue rejected (rc={rc}), falling back to the pipe"));
+        false
+    }
+}
+
+/// Push the MT_WANT_* bits the C++ tick applies (cursor now, aim trace in 2b).
+pub fn set_flags(flags: u32) {
+    let Some(host) = HOST.get() else { return };
+    let Some(set) = host.set_flags else { return };
+    unsafe { set(flags) };
+    log::verbose(&format!("host: set_flags 0x{flags:x}"));
+}
+
+/// Read the whole snapshot the C++ side last published.
+#[allow(dead_code)] // phase 2 consumes it; the attach path already proves it links
+pub fn read_state() -> Option<MtState> {
+    let host = HOST.get()?;
+    let reader = host.read_state?;
+    let mut out = MtState::default();
+    unsafe { reader(&mut out) };
+    Some(out)
+}
+
+/// Called by the C++ mod once it has loaded this DLL.
+///
+/// # Safety
+/// `host` must point to a live `MtHostApi` whose function pointers stay valid
+/// for the lifetime of the process (the C++ mod keeps them in static storage).
+#[no_mangle]
+pub extern "C" fn mt_overlay_attach(host: *const MtHostApi) -> u32 {
+    if host.is_null() {
+        log::error("host: mt_overlay_attach called with a null table");
+        return MT_API_VERSION;
+    }
+    let api = unsafe { *host };
+    log::info(&format!(
+        "host: attach request api_version={} state_size={} cmd_size={}",
+        api.api_version, api.state_size, api.cmd_size
+    ));
+
+    if api.api_version != MT_API_VERSION {
+        log::error(&format!(
+            "host: API mismatch (host {} != overlay {}), keeping the Lua pipe",
+            api.api_version, MT_API_VERSION
+        ));
+        return MT_API_VERSION;
+    }
+    if api.state_size as usize != std::mem::size_of::<MtState>()
+        || api.cmd_size as usize != std::mem::size_of::<MtCmd>()
+    {
+        log::error(&format!(
+            "host: struct size mismatch (state {} vs {}, cmd {} vs {})",
+            api.state_size,
+            std::mem::size_of::<MtState>(),
+            api.cmd_size,
+            std::mem::size_of::<MtCmd>()
+        ));
+        return MT_API_VERSION;
+    }
+
+    if HOST.set(api).is_err() {
+        log::warn("host: already attached, keeping the first table");
+        return MT_API_VERSION;
+    }
+
+    log::info("host: attached — teleport/emote/chat now go straight to the game thread");
+    // The host may have loaded us after a panel was already open.
+    crate::push_flags();
+    MT_API_VERSION
+}
