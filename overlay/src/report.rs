@@ -21,6 +21,8 @@ use crate::log;
 
 /// Same host the teleport list comes from.
 const BACKEND: &str = "https://server.aseanmotorclub.com/api/v1/characters/guid";
+/// Live player table (name + character GUID), proxied by the backend.
+const PLAYERS_BACKEND: &str = "https://server.aseanmotorclub.com/api/v1/players/";
 
 #[derive(Clone, Debug, Default)]
 pub struct Player {
@@ -92,53 +94,93 @@ struct Envelope {
     data: Vec<RawPlayer>,
 }
 
-fn get_json(url: &str) -> Result<String, String> {
-    ureq::get(url)
-        .timeout(Duration::from_secs(8))
-        .call()
-        .map_err(|e| e.to_string())?
-        .into_string()
-        .map_err(|e| e.to_string())
+/// `{"detail": "..."}` — the shape the backend answers errors with.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Detail {
+    detail: String,
 }
 
-/// Refresh the picker from the instance's own mod API. Cheap, local, and
-/// called once per window open, never per poll.
+fn get_json(url: &str) -> Result<String, String> {
+    match ureq::get(url).timeout(Duration::from_secs(8)).call() {
+        Ok(resp) => resp.into_string().map_err(|e| e.to_string()),
+        // A 404 from the parts endpoint means "no active vehicle", a 503 means
+        // the mod server is down: the body says which. "status code 404" tells
+        // the operator nothing.
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            let detail = serde_json::from_str::<Detail>(&body)
+                .ok()
+                .map(|d| d.detail)
+                .unwrap_or_default();
+            Err(if detail.is_empty() {
+                format!("HTTP {code}")
+            } else {
+                detail
+            })
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn parse_players(body: &str) -> Result<Vec<Player>, String> {
+    let env: Envelope =
+        serde_json::from_str(body).map_err(|e| format!("bad /players payload: {e}"))?;
+    let mut list: Vec<Player> = env
+        .data
+        .into_iter()
+        .filter(|p| is_guid(&p.character_guid))
+        .map(|p| Player {
+            name: if p.player_name.is_empty() {
+                p.character_guid.clone()
+            } else {
+                p.player_name
+            },
+            guid: p.character_guid,
+        })
+        .collect();
+    list.sort_by_key(|p| p.name.to_lowercase());
+    Ok(list)
+}
+
+/// Refresh the picker. Called once per window open, never per poll.
+///
+/// The list comes from the backend, not from the mod's own HTTP API: that one
+/// listens on the game server's loopback (`modApiUrl` defaults to
+/// `http://127.0.0.1:5001`), which a player's client cannot reach — asking it
+/// is what made the picker say "Connection Failed" and fall back to just "me".
+/// The backend proxies the same table. `api_url` stays as the fallback for a
+/// build running on the server itself.
 pub fn ensure_players(api_url: &str) {
-    let api_url = api_url.trim_end_matches('/');
-    if api_url.is_empty() || PLAYERS_BUSY.swap(true, Ordering::SeqCst) {
+    if PLAYERS_BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
-    let url = format!("{api_url}/players");
+    let api_url = api_url.trim_end_matches('/').to_string();
     *lock(&PLAYERS) = Players::Loading;
     std::thread::spawn(move || {
-        let state = match get_json(&url) {
-            Ok(body) => match serde_json::from_str::<Envelope>(&body) {
-                Ok(env) => {
-                    let mut list: Vec<Player> = env
-                        .data
-                        .into_iter()
-                        .filter(|p| is_guid(&p.character_guid))
-                        .map(|p| Player {
-                            name: if p.player_name.is_empty() {
-                                p.character_guid.clone()
-                            } else {
-                                p.player_name
-                            },
-                            guid: p.character_guid,
-                        })
-                        .collect();
-                    list.sort_by_key(|p| p.name.to_lowercase());
-                    log::info(&format!("report: {} players from mod API", list.len()));
-                    Players::Loaded(list)
+        let mut sources = vec![PLAYERS_BACKEND.to_string()];
+        if !api_url.is_empty() {
+            sources.push(format!("{api_url}/players"));
+        }
+        let mut why = String::from("no player source configured");
+        for url in sources {
+            match get_json(&url) {
+                Ok(body) => match parse_players(&body) {
+                    Ok(list) => {
+                        log::info(&format!("report: {} players from {url}", list.len()));
+                        *lock(&PLAYERS) = Players::Loaded(list);
+                        PLAYERS_BUSY.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                    Err(e) => why = e,
+                },
+                Err(e) => {
+                    log::warn(&format!("report: {url} failed: {e}"));
+                    why = e;
                 }
-                Err(e) => Players::Failed(format!("bad /players payload: {e}")),
-            },
-            Err(e) => {
-                log::warn(&format!("report: /players failed: {e}"));
-                Players::Failed(e)
             }
-        };
-        *lock(&PLAYERS) = state;
+        }
+        *lock(&PLAYERS) = Players::Failed(why);
         PLAYERS_BUSY.store(false, Ordering::SeqCst);
     });
 }
