@@ -102,6 +102,82 @@ fn open_url(url: &str) {
     }
 }
 
+/// One poll's worth of state from Lua.
+///
+/// Lua does not send the whole snapshot every poll: the aim trace runs every
+/// ~500 ms, the identity (`self_*`, `api_url`) every few seconds, and RaceCam
+/// only when the mod is loaded. Every field is therefore optional and a poll
+/// that leaves a key out means "unchanged" — assigning the payload wholesale
+/// would reset the rest to defaults and make the HUD, the aimed-actor meter
+/// and the player picker flicker as the slow keys come round.
+#[derive(Debug, Default, Deserialize)]
+pub struct StatePatch {
+    #[cfg(feature = "admin")]
+    pub impulse_mode: Option<String>,
+    #[cfg(feature = "admin")]
+    pub impulse_strength: Option<f64>,
+    #[cfg(feature = "admin")]
+    pub speed_kmh: Option<f64>,
+    #[cfg(feature = "admin")]
+    pub direction: Option<String>,
+    #[cfg(feature = "admin")]
+    pub origin: Option<String>,
+    #[cfg(feature = "admin")]
+    pub right_click: Option<String>,
+    /// `Some(None)` when Lua sent null, `None` when it skipped the trace.
+    #[cfg(feature = "admin")]
+    pub aimed_mass_kg: Option<Option<f64>>,
+    #[cfg(feature = "admin")]
+    pub aimed_class: Option<String>,
+    #[cfg(feature = "admin")]
+    pub aimed_distance_m: Option<Option<f64>>,
+    #[cfg(feature = "admin")]
+    pub racecam: Option<Option<RaceCamStatus>>,
+    #[cfg(feature = "admin")]
+    pub api_url: Option<String>,
+    #[cfg(feature = "admin")]
+    pub self_guid: Option<String>,
+    pub self_name: Option<String>,
+}
+
+impl GameState {
+    /// Fold a poll into the snapshot, keeping whatever the poll did not carry.
+    pub fn merge(&mut self, patch: StatePatch) {
+        #[cfg(feature = "admin")]
+        {
+            macro_rules! take {
+                ($field:ident) => {
+                    if let Some(v) = patch.$field {
+                        self.$field = v;
+                    }
+                };
+            }
+            take!(impulse_mode);
+            take!(impulse_strength);
+            take!(speed_kmh);
+            take!(direction);
+            take!(origin);
+            take!(right_click);
+            take!(aimed_mass_kg);
+            take!(racecam);
+            take!(api_url);
+            take!(self_guid);
+            take!(aimed_distance_m);
+            if let Some(class) = patch.aimed_class {
+                self.aimed_class = class.clone();
+                if class.is_empty() {
+                    // Nothing aimed: drop the stale distance with the class,
+                    // so the meter cannot show " · 18 m" on its own.
+                    self.aimed_distance_m = None;
+                }
+            }
+        }
+        if let Some(name) = patch.self_name {
+            self.self_name = name;
+        }
+    }
+}
+
 /// Snapshot of the Lua-side settings, pushed up on every poll.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -182,7 +258,7 @@ pub enum Command {
 
 #[derive(Deserialize)]
 struct Request {
-    state: Option<GameState>,
+    state: Option<StatePatch>,
     #[serde(default)]
     events: Vec<Event>,
     /// TeleportManager's point names, sent once per connection.
@@ -401,16 +477,9 @@ fn serve_one_client() -> std::io::Result<()> {
                     crate::teleports::set_fallback(points);
                 }
                 let mut s = SHARED.lock().unwrap_or_else(|p| p.into_inner());
-                #[cfg(feature = "admin")]
-                if let Some(mut state) = req.state {
-                    if state.aimed_mass_kg.is_none() {
-                        state.aimed_mass_kg = s.state.aimed_mass_kg;
-                    }
-                    s.state = state;
-                }
-                #[cfg(not(feature = "admin"))]
-                if let Some(state) = req.state {
-                    s.state = state;
+                // Merge, never replace: see `StatePatch`.
+                if let Some(patch) = req.state {
+                    s.state.merge(patch);
                 }
                 std::mem::take(&mut s.pending)
             }
