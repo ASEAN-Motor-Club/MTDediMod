@@ -655,6 +655,10 @@ Re-release for test container deployment (no server-side code changes since rc5)
 - `MTClient.SetAim(class, distance_m, mass_kg)` / `MTClient.WantsAim()`: Lua keeps the centre line trace (UEPseudo ships `FHitResult` as an empty struct, so a C++ trace would mean hand-coding the engine layout and re-deriving it on every game patch) and pushes the three sampled values into the host, which publishes them in the state snapshot the overlay reads. The meter no longer waits for a pipe reply.
 - The overlay requests the aim trace for a **pinned** Impulse panel too, not only while a menu is open, so the meter keeps updating with the overlay closed — the stale-meter bug the Lua-only path had.
 
+#### Changed
+- The local player's name and character guid are read on the game thread by the host (`PlayerState:GetPlayerName` and the guid's four `uint32` fields, formatted exactly like `GuidToString`) and published in the snapshot, so the Players report window no longer waits for the 10th poll's identity round trip. `api_url` stays Lua's, because it comes from `config.json` and the host deliberately does not parse that file.
+- The bridge poll is adaptive: with no menu open, no pinned aim meter and no queued events, the round trip (JSON encode plus a blocking write and read) happens every fifth tick — ~4/s instead of 20/s. Any of those three states restores the 50 ms cadence, so a slider drag and a pinned panel keep their latency.
+
 #### Fixed
 - Switching impulse mode or dragging the strength no longer depends on the pipe reply arriving after the change: the panel reads the value the host just accepted, so the one-poll snap-back is gone at the source rather than being suppressed in the merge.
 

@@ -215,9 +215,14 @@ local function BuildRequest()
     end
     -- The report window needs the guid and the instance's API base to fetch
     -- the player list itself; neither changes often, so poll them slowly.
+    -- The host publishes the name and guid from the game thread, so the pipe
+    -- only carries the API base (which lives in config.json) once it is up.
+    local hostIdentity = type(MTClient) == "table" and type(MTClient.WantsAim) == "function"
     if pollCounter % IDENTITY_EVERY_N_POLLS == 0 then
-        state.self_guid = SelfGuid()
-        state.self_name = SelfName()
+        if not hostIdentity then
+            state.self_guid = SelfGuid()
+            state.self_name = SelfName()
+        end
         state.api_url = config.GetModConfig("modApiUrl") or ""
     end
     local req = { state = state }
@@ -317,6 +322,22 @@ function M.Load(dir)
     return true
 end
 
+-- Idle polling: with no menu open, no pinned aim meter and no queued events
+-- there is nothing to round trip for, so the pipe is touched every
+-- (IDLE_SKIP+1) * POLL_INTERVAL_MS instead of every tick.
+local IDLE_SKIP = 4          -- 5 * 50 ms = 250 ms
+local idleSkips = IDLE_SKIP  -- start polling immediately
+
+local function FastPollWanted()
+    if overlayVisible then return true end
+    if #pendingEvents > 0 then return true end
+    if type(MTClient) == "table" and type(MTClient.WantsAim) == "function" then
+        local okWant, want = pcall(MTClient.WantsAim)
+        if okWant and want == true then return true end
+    end
+    return false
+end
+
 ---@param shortcutsApi table from Shortcuts.lua
 function M.Init(shortcutsApi)
     SHORTCUTS = shortcutsApi
@@ -330,6 +351,19 @@ function M.Init(shortcutsApi)
     end
 
     LoopInGameThreadWithDelay(POLL_INTERVAL_MS, function()
+        -- The timer keeps its 50 ms cadence (re-registering it per state change
+        -- is worse than firing an empty callback), but an idle round trip — JSON
+        -- encode plus a blocking pipe write and read — only happens every
+        -- IDLE_SKIP+1 ticks. A -dev build makes that visible in the log; a
+        -- release build pays one table lookup per skipped tick.
+        if not FastPollWanted() then
+            idleSkips = idleSkips + 1
+            if idleSkips <= IDLE_SKIP then
+                return true
+            end
+        end
+        idleSkips = 0
+
         local ok, err = pcall(Poll)
         if not ok then Disconnect("poll: " .. tostring(err)) end
         -- return true on every path: UE4SS's callback GC frees callbacks that

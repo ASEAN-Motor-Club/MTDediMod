@@ -464,6 +464,14 @@ pub fn snapshot() -> (GameState, bool) {
         }
         // Aim sample: `has_aimed_distance` is the "a sample exists" marker, and a
         // negative distance means the trace hit nothing — clear, do not freeze.
+        // Identity: the host reads it on the game thread now, so the report
+        // window no longer waits for the 10th poll's identity round trip.
+        if host.self_name[0] != 0 {
+            state.self_name = fixed_str(&host.self_name);
+        }
+        if host.self_guid[0] != 0 {
+            state.self_guid = fixed_str(&host.self_guid);
+        }
         if host.has_aimed_distance != 0 {
             if host.aimed_distance_m < 0.0 {
                 state.aimed_class.clear();

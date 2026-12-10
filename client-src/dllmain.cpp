@@ -53,7 +53,9 @@
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Mod/CppUserModBase.hpp>
 #include <UE4SSProgram.hpp>
+#include <Unreal/FField.hpp>
 #include <Unreal/FProperty.hpp>
+#include <Unreal/Property/FStructProperty.hpp>
 #include <Unreal/FString.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/UEngine.hpp>
@@ -107,6 +109,9 @@ namespace
     mt_state g_state{};
     // Set by any setter, cleared by the tick that publishes the new snapshot.
     std::atomic<bool> g_state_dirty{false};
+    // Cleared until the first successful identity read, so the snapshot carries
+    // the name and guid within a frame of the player state existing.
+    std::atomic<bool> g_identity_ready{false};
 
     std::atomic<uint32_t> g_want_flags{0};
     std::atomic<uint32_t> g_applied_flags{0};
@@ -126,6 +131,7 @@ namespace
     // tick can use them without depending on definition order.
     auto set_setting(std::string_view name, bool numeric, std::string_view string_value, double number_value) -> bool;
     auto publish_state() -> void;
+    auto refresh_identity(UEngine* engine) -> void;
 
     // ── small helpers ────────────────────────────────────────────────────────
     // fmt cannot print a void* directly and fmt::ptr drags in a header this TU
@@ -499,6 +505,13 @@ namespace
             drain_once(engine);
         }
         apply_want_flags(engine);
+        // Identity is two cheap reads; a slow cadence covers a reconnect or a
+        // map change without polling the pipe for it.
+        if (engine && (!g_identity_ready.load(std::memory_order_acquire)
+                       || (g_ticks.load(std::memory_order_relaxed) % 300) == 0))
+        {
+            refresh_identity(engine);
+        }
         // Bumps seq only when a setter ran, so the overlay can tell a fresh
         // snapshot from a repeat without diffing every field.
         publish_state();
@@ -666,6 +679,83 @@ namespace
                                 : apply_string_setting(name, string_value);
         if (ok) g_state_dirty.store(true, std::memory_order_release);
         return ok;
+    }
+
+    // ── identity (phase 2, item 3) ───────────────────────────────────────────
+    // The Players report window needs the local name and character guid for
+    // "/tpto <who> <me>"; polling them on the pipe every 10th poll was pure
+    // overhead. Read them here instead, on the game thread, and publish them in
+    // the snapshot. api_url stays Lua's: it comes from config.json, which the
+    // host deliberately does not parse.
+    constexpr uint64_t kIdentityRefreshTicks = 300;  // ~5 s at 60 fps
+
+    auto refresh_identity(UEngine* engine) -> void
+    {
+        UObject* pc = resolve_local_pc(engine);
+        if (!pc) return;
+        UObject* ps = read_object_prop(pc, STR("PlayerState"));
+        if (!ps) return;
+
+        std::string name;
+        // Reflected getter rather than a name-typed property read: the engine
+        // owns the formatting, and a renamed property cannot silently break it.
+        if (auto* fn = ps->GetFunctionByNameInChain(STR("GetPlayerName")))
+        {
+            struct NameParams
+            {
+                FString return_value;
+            } params{};
+            ps->ProcessEvent(fn, &params);
+            if (const wchar_t* raw = params.return_value.GetCharArray().GetData())
+            {
+                name = to_string(raw);
+            }
+            params.return_value.~FString();
+        }
+
+        std::string guid;
+        if (auto* prop = ps->GetClassPrivate()->FindProperty(FName(STR("CharacterGuid"))))
+        {
+            auto* struct_prop = CastField<FStructProperty>(prop);
+            if (struct_prop)
+            {
+                UScriptStruct* structure = struct_prop->GetStruct().Get();
+                auto* bytes = static_cast<uint8*>(struct_prop->ContainerPtrToValuePtr<void>(ps));
+                // FGuid is four uint32s and its members are not UPROPERTYs, so
+                // there is nothing to look up by name; GuidToString in Lua reads
+                // the same four fields, so the two paths agree byte for byte.
+                if (structure && bytes && structure->GetStructureSize() >= 16)
+                {
+                    uint32_t a = 0, b = 0, c = 0, d = 0;
+                    std::memcpy(&a, bytes + 0, sizeof(a));
+                    std::memcpy(&b, bytes + 4, sizeof(b));
+                    std::memcpy(&c, bytes + 8, sizeof(c));
+                    std::memcpy(&d, bytes + 12, sizeof(d));
+                    char buffer[40]{};
+                    std::snprintf(buffer, sizeof(buffer), "%08X%08X%08X%08X", a, b, c, d);
+                    guid = buffer;
+                }
+            }
+        }
+
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        bool changed = false;
+        if (!name.empty() && std::strncmp(g_state.self_name, name.c_str(), sizeof(g_state.self_name) - 1) != 0)
+        {
+            copy_into(g_state.self_name, sizeof(g_state.self_name), name.c_str());
+            changed = true;
+        }
+        if (!guid.empty() && std::strncmp(g_state.self_guid, guid.c_str(), sizeof(g_state.self_guid) - 1) != 0)
+        {
+            copy_into(g_state.self_guid, sizeof(g_state.self_guid), guid.c_str());
+            changed = true;
+        }
+        if (!guid.empty()) g_identity_ready.store(true, std::memory_order_release);
+        if (changed)
+        {
+            g_state_dirty.store(true, std::memory_order_release);
+            MTC_V("identity: '{}' guid {}", to_wstring(name), to_wstring(guid));
+        }
     }
 
     // ── aim sample (phase 2b) ────────────────────────────────────────────────
