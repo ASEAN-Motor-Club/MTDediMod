@@ -26,6 +26,7 @@ local modConfig = {
     impulseDirection = "angled", ---@type string "angled" | "ray" | "up"
     impulseOrigin = "impact", ---@type string "impact" | "com"
     rightClickAction = "despawn", ---@type string "despawn" | "trunk" | "engine"
+    roadworksRadius = 300.0, -- metres; search radius for /roadworks spawn (admin)
     useEguiOverlay = true, -- false = keep the UMG teleport/emote widgets
     enableRaceCam = true,  -- admin-only: start RaceCam HTTP panel in standby (127.0.0.1:8767)
     hotbarLocation = "default", ---@type HotBarLocation

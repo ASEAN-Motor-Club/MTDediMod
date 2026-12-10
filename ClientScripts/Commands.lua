@@ -2,6 +2,7 @@ local vehicleManager = require("VehicleManager")
 local teleportManager = require("TeleportManager")
 local integrityChecker = require("IntegrityChecker")
 local vehicleSaveSpawn = require("VehicleSaveSpawn")
+local roadworks = require("Roadworks")
 local UEHelpers = require("UEHelpers")
 local types = require("MTHelpers.Types")
 
@@ -42,6 +43,28 @@ Commands["/teleport"] = function(PC, args)
 end
 
 Commands["/tp"] = Commands["/teleport"]
+
+---Spawn a road event near the admin via the game's own cheat RPC.
+---`/roadworks [radius]` — spawn; `/roadworks radius <n>` — set and show radius.
+Commands["/roadworks"] = function(PC, args)
+  local sub = args[1] and string.lower(args[1]) or nil
+  if sub == "radius" then
+    local n = tonumber(args[2])
+    if not n then
+      LogOutput("INFO", "/roadworks radius = %.0f m", roadworks.GetRadius())
+      return
+    end
+    local v = roadworks.SetRadius(n)
+    if v then
+      LogOutput("INFO", "/roadworks radius set to %.0f m", v)
+    else
+      LogOutput("WARN", "/roadworks radius: bad value")
+    end
+    return
+  end
+  local ok, reason = roadworks.SpawnNear(tonumber(sub))
+  LogOutput(ok and "INFO" or "WARN", "/roadworks: %s", reason)
+end
 
 Commands["/check"] = function(PC, args)
   integrityChecker.RunCheck()
