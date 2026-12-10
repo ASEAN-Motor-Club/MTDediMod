@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
+### [server/v0.44.13] - 2026-12-10
+
+#### Added
+- `DepotSettlement`: Emits one `DepotResupply` webhook event per cargo handover into a vanilla `Depot_01`/`Depot_02` depot — building GUID, land plot GUID (`HouseGuid`, the identity that survives a rent reset), depot name, building key, pallet count, cargo keys, arrival storage level and the player's Steam ID — so the backend can pay the storage-scaled depot restock subsidy. Hooks `ServerCargoArrived` and `ServerAcceptDelivery`; attribution resolves the receiver delivery point first, then the cargo's `Net_DestinationLocation` within 25 m, and groups several pallets handed over together into a single event. AMC custom depots (`AMC_Centrifuge_01`, `AMC_MissileFactory_01`) are filtered out at the emitter because they are stocked by factory chains, not hauler handovers.
+- `main.lua`: Requires `DepotSettlement` **before** `CargoManager`, because hook order follows require order and CargoManager's own arrival hook can abort the chain.
+
 ### [server/v0.44.12] - 2026-12-08
 
 #### Added
