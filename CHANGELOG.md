@@ -639,6 +639,18 @@ Re-release for test container deployment (no server-side code changes since rc5)
 
 ## Client
 
+### [client/v0.8.0] - 2026-12-10
+
+#### Added
+- The admin panel is the redesigned overlay, drawn by the design's own `ui.rs` rather than a hand-rebuilt approximation: dock with Impulse, Vehicle Builder, Vehicles, Players, Command Log and World Builder panels. The old palette/icon-atlas modules are gone; the UI file carries its own theme and dock glyphs.
+- The Players panel reads `https://server.aseanmotorclub.com/api/v1/players/`, a backend proxy of the mod's live player table (`PlayerName` + `CharacterGuid`). The old source was `{modApiUrl}/players`, and `modApiUrl` is the mod's HTTP API on the game server's loopback — on a player's PC that addressed their own machine, giving "Player list unavailable … Connection Failed" and a one-entry list with no GUID to report on.
+- The report window renders the backend's document for every case, including "no active vehicle" and "unknown character", so the panel explains the state instead of showing a status code.
+
+#### Fixed
+- HUD self name, aimed actor and the player list no longer flash in and out. Lua polls its state keys on different cadences (aim trace ~500 ms, identity every few seconds); the DLL replaced the whole state on each poll, resetting anything not sent in that tick to its default. State is now merged field by field.
+- The parts report no longer reads as a failure for a player who is simply on foot: the endpoint answers 200 with a document naming the reason, and a 404 from it now means a wrong URL.
+- Character GUID lookup is case-insensitive, so a GUID whose casing differs from the store no longer reads as an unknown character.
+
 ### [client/v0.7.1] - 2026-12-05
 
 #### Fixed
