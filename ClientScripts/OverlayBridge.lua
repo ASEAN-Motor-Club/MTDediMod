@@ -11,6 +11,7 @@
 --- The DLL answers every line at once, so the read does not stall the frame.
 
 local json = require("JsonParser")
+local config = require("ModConfig")
 
 -- RaceCam ships only with the Admin build. A missing (or broken) module must
 -- not stop the bridge: player builds and disabled RaceCam stay camera-free.
@@ -22,6 +23,7 @@ local SHORTCUTS ---@type table filled in by Init()
 -- ── Config ────────────────────────────────────────────────────────────────
 local POLL_INTERVAL_MS = 50
 local MASS_EVERY_N_POLLS = 10   -- the aim trace is not free; ~500 ms is plenty
+local IDENTITY_EVERY_N_POLLS = 10  -- character guid + API base, same cadence
 local RECONNECT_EVERY_N_POLLS = 20
 local PIPE_UP = [[\\.\pipe\mt_overlay_up]]
 local PIPE_DOWN = [[\\.\pipe\mt_overlay_down]]
@@ -94,6 +96,30 @@ local function SendChat(text)
     PC:ServerSendChat(text, 0)
 end
 
+---The local character's guid, for the report window's default target.
+---@return string
+---The local character's display name, for `/tpto <who> <me>`.
+---@return string
+local function SelfName()
+    local PC = GetMyPlayerController()
+    if not PC or not PC:IsValid() then return "" end
+    local PS = PC.PlayerState
+    if not PS or not PS:IsValid() then return "" end
+    local ok, name = pcall(function() return PS:GetPlayerName():ToString() end)
+    if ok and type(name) == "string" then return name end
+    return ""
+end
+
+local function SelfGuid()
+    local PC = GetMyPlayerController()
+    if not PC or not PC:IsValid() then return "" end
+    local PS = PC.PlayerState
+    if not PS or not PS:IsValid() then return "" end
+    local guid = GuidToString(PS.CharacterGuid)
+    if not guid or guid == "0000" then return "" end
+    return guid
+end
+
 local COMMANDS = {
     set_impulse_mode = function(v) SHORTCUTS.SetImpulseMode(v) end,
     set_impulse_strength = function(v) SHORTCUTS.SetImpulseStrength(v) end,
@@ -107,6 +133,9 @@ local COMMANDS = {
     end,
     teleport = function(v) SendChat("/tp " .. v) end,
     emote = function(v) SendChat(v) end,
+    -- Backend admin commands (bulk respawns). Their reply is a game popup, not
+    -- something this overlay can draw — the report window covers the lookups.
+    chat = function(v) SendChat(v) end,
 }
 
 local function ApplyCommand(cmd)
@@ -150,6 +179,21 @@ local function BuildRequest()
     if overlayVisible and pollCounter % MASS_EVERY_N_POLLS == 0 then
         local okMass, mass = pcall(SHORTCUTS.GetAimedMassKg)
         state.aimed_mass_kg = okMass and mass or 0
+        local okInfo, cls, dist = pcall(SHORTCUTS.GetAimedInfo)
+        if okInfo then
+            state.aimed_class = type(cls) == "string" and cls or ""
+            -- Leave the key out rather than send -1: the DLL shows no distance.
+            if type(dist) == "number" and dist >= 0 then
+                state.aimed_distance_m = dist
+            end
+        end
+    end
+    -- The report window needs the guid and the instance's API base to fetch
+    -- the player list itself; neither changes often, so poll them slowly.
+    if pollCounter % IDENTITY_EVERY_N_POLLS == 0 then
+        state.self_guid = SelfGuid()
+        state.self_name = SelfName()
+        state.api_url = config.GetModConfig("modApiUrl") or ""
     end
     local req = { state = state }
     -- The overlay fetches the server's teleport list itself; these names

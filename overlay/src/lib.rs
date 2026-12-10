@@ -19,6 +19,10 @@ mod input;
 mod layout;
 mod log;
 mod painter;
+#[cfg(feature = "admin")]
+mod catalog;
+#[cfg(feature = "admin")]
+mod report;
 mod teleports;
 mod ui;
 
@@ -28,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{BOOL, HMODULE, TRUE};
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 
-/// Admin panel open (Ctrl+Shift+F10 / console `adminpanel`).
+/// Admin overlay open: dock and panels (Ctrl+Shift+F10 / console `adminpanel`).
 /// Compiled out of the player build by the `admin` feature.
 #[cfg(feature = "admin")]
 pub(crate) static ADMIN_OPEN: AtomicBool = AtomicBool::new(false);
@@ -65,7 +69,11 @@ extern "system" fn DllMain(module: HMODULE, reason: u32, _reserved: *mut c_void)
         // DllMain holds the loader lock: do no real work here. A thread
         // started now runs once the lock is released.
         std::thread::spawn(|| {
-            log::info(concat!("mt_overlay ", env!("CARGO_PKG_VERSION"), " loaded"));
+            log::info(&format!(
+                "mt_overlay {} (build {}) loaded",
+                env!("CARGO_PKG_VERSION"),
+                env!("MT_OVERLAY_BUILD")
+            ));
             bridge::start();
             if let Err(e) = unsafe { hook::install() } {
                 log::error(&format!("hook install failed: {e}"));
