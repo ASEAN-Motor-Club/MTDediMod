@@ -651,6 +651,10 @@ Re-release for test container deployment (no server-side code changes since rc5)
 - The settings commands (`MT_CMD_SET_*`) are now handled on the host's tick drain, so an overlay that enqueues them directly gets the same validation as the Lua path.
 - The state snapshot bumps `seq` only when a setter ran, so the overlay can tell a new snapshot from a repeat without diffing every field.
 
+#### Added
+- `MTClient.SetAim(class, distance_m, mass_kg)` / `MTClient.WantsAim()`: Lua keeps the centre line trace (UEPseudo ships `FHitResult` as an empty struct, so a C++ trace would mean hand-coding the engine layout and re-deriving it on every game patch) and pushes the three sampled values into the host, which publishes them in the state snapshot the overlay reads. The meter no longer waits for a pipe reply.
+- The overlay requests the aim trace for a **pinned** Impulse panel too, not only while a menu is open, so the meter keeps updating with the overlay closed — the stale-meter bug the Lua-only path had.
+
 #### Fixed
 - Switching impulse mode or dragging the strength no longer depends on the pipe reply arriving after the change: the panel reads the value the host just accepted, so the one-poll snap-back is gone at the source rather than being suppressed in the merge.
 

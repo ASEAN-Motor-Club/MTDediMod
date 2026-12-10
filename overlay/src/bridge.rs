@@ -462,6 +462,23 @@ pub fn snapshot() -> (GameState, bool) {
         if host.api_url[0] != 0 {
             state.api_url = fixed_str(&host.api_url);
         }
+        // Aim sample: `has_aimed_distance` is the "a sample exists" marker, and a
+        // negative distance means the trace hit nothing — clear, do not freeze.
+        if host.has_aimed_distance != 0 {
+            if host.aimed_distance_m < 0.0 {
+                state.aimed_class.clear();
+                state.aimed_distance_m = None;
+                state.aimed_mass_kg = None;
+            } else {
+                state.aimed_class = fixed_str(&host.aimed_class);
+                state.aimed_distance_m = Some(host.aimed_distance_m);
+                state.aimed_mass_kg = if host.has_aimed_mass != 0 {
+                    Some(host.aimed_mass_kg)
+                } else {
+                    None
+                };
+            }
+        }
     }
 
     (state, connected)

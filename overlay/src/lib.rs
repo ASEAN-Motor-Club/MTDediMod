@@ -49,6 +49,17 @@ pub(crate) fn any_open() -> bool {
     TELEPORT_OPEN.load(Ordering::Relaxed)
 }
 
+/// True while a pinned panel that needs the aim meter (Impulse) is on screen
+/// with the overlay closed. Set from the draw path, which is the only place
+/// that knows the pinned set.
+static PINNED_AIM: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_pinned_aim(wants: bool) {
+    if PINNED_AIM.swap(wants, Ordering::Relaxed) != wants {
+        push_flags();
+    }
+}
+
 /// Push the MT_WANT_* bits the C++ tick applies. `MT_WANT_VISIBLE` shows the
 /// cursor (the game hides it while driving); `MT_WANT_AIM` asks for the aim
 /// trace, which today only the Impulse panel and its pinned form need.
@@ -56,6 +67,10 @@ pub(crate) fn push_flags() {
     let flags = if any_open() {
         // Both bits: a menu needs the cursor and (admin) the aim meter.
         host::MT_WANT_VISIBLE | host::MT_WANT_AIM
+    } else if PINNED_AIM.load(Ordering::Relaxed) {
+        // A pinned Impulse panel draws with the overlay closed and keeps its
+        // meter live; the cursor stays out of the way.
+        host::MT_WANT_AIM
     } else {
         0
     };

@@ -180,16 +180,37 @@ local function BuildRequest()
             state.racecam = status
         end
     end
-    if overlayVisible and pollCounter % MASS_EVERY_N_POLLS == 0 then
+    -- The overlay tells us when it wants the meter: a menu is open *or* a
+    -- pinned Impulse panel is on screen while the overlay is closed. Without the
+    -- host, "a menu is open" is the best we can do.
+    local wantsAim = overlayVisible
+    local hostAim = false
+    if type(MTClient) == "table" and type(MTClient.WantsAim) == "function" then
+        local okWant, flag = pcall(MTClient.WantsAim)
+        if okWant and flag ~= nil then
+            wantsAim = flag == true
+            hostAim = type(MTClient.SetAim) == "function"
+        end
+    end
+
+    if wantsAim and pollCounter % MASS_EVERY_N_POLLS == 0 then
         local okMass, mass = pcall(SHORTCUTS.GetAimedMassKg)
-        state.aimed_mass_kg = okMass and mass or 0
         local okInfo, cls, dist = pcall(SHORTCUTS.GetAimedInfo)
-        if okInfo then
-            state.aimed_class = type(cls) == "string" and cls or ""
+        local className = (okInfo and type(cls) == "string") and cls or ""
+        -- Anything the trace cannot resolve is a miss: the host clears the meter
+        -- rather than leaving the last sample frozen.
+        local distance = (okInfo and type(dist) == "number" and dist >= 0) and dist or -1
+        local massKg = (okMass and type(mass) == "number" and mass > 0) and mass or -1
+
+        if hostAim then
+            -- The host publishes the sample in its state snapshot, which the DLL
+            -- reads every frame: the meter no longer waits for a pipe reply.
+            pcall(MTClient.SetAim, className, distance, massKg)
+        else
+            state.aimed_mass_kg = (massKg > 0) and massKg or 0
+            if className ~= "" then state.aimed_class = className end
             -- Leave the key out rather than send -1: the DLL shows no distance.
-            if type(dist) == "number" and dist >= 0 then
-                state.aimed_distance_m = dist
-            end
+            if distance >= 0 then state.aimed_distance_m = distance end
         end
     end
     -- The report window needs the guid and the instance's API base to fetch

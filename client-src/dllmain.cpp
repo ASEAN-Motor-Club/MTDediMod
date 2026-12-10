@@ -668,6 +668,46 @@ namespace
         return ok;
     }
 
+    // ── aim sample (phase 2b) ────────────────────────────────────────────────
+    // The line trace itself stays in Lua: UEPseudo ships FHitResult as an empty
+    // struct, so reading the actor out of a C++ trace would mean hand-coding
+    // the engine's FHitResult layout and re-deriving it per game patch. Lua
+    // already gets a validated table (behind pcall) and pushes the three values
+    // here, which is the part the overlay actually needs to stop reading them
+    // from a pipe reply.
+    //
+    // has_aimed_distance doubles as "a sample exists": distance < 0 means the
+    // trace hit nothing, so Rust clears the meter instead of freezing it.
+    auto set_aim_sample(std::string_view class_name, double distance_m, double mass_kg) -> void
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (class_name.empty() || !(distance_m >= 0.0))
+        {
+            g_state.aimed_class[0] = '\0';
+            g_state.aimed_distance_m = -1.0;
+            g_state.has_aimed_distance = 1;
+            g_state.aimed_mass_kg = 0.0;
+            g_state.has_aimed_mass = 0;
+        }
+        else
+        {
+            copy_into(g_state.aimed_class, sizeof(g_state.aimed_class), std::string(class_name).c_str());
+            g_state.aimed_distance_m = distance_m;
+            g_state.has_aimed_distance = 1;
+            if (std::isfinite(mass_kg) && mass_kg > 0.0)
+            {
+                g_state.aimed_mass_kg = mass_kg;
+                g_state.has_aimed_mass = 1;
+            }
+            else
+            {
+                g_state.aimed_mass_kg = 0.0;
+                g_state.has_aimed_mass = 0;
+            }
+        }
+        g_state_dirty.store(true, std::memory_order_release);
+    }
+
     // ── state snapshot ───────────────────────────────────────────────────────
     auto publish_state() -> void
     {
@@ -846,6 +886,30 @@ public:
             return 1;
         });
 
+        table.add_pair("SetAim", [](const LuaMadeSimple::Lua& state) -> int {
+            // MTClient.SetAim(className, distanceM, massKg) — massKg < 0 when the
+            // aimed actor is not a vehicle. Clears the meter when className is ""
+            // or the distance is negative (the trace hit nothing).
+            if (state.get_stack_size() < 3)
+            {
+                state.throw_error("MTClient.SetAim(className, distanceM, massKg)");
+                return 0;
+            }
+            const std::string class_name(state.get_string(1));
+            const double distance_m = state.get_number(2);
+            const double mass_kg = state.get_number(3);
+            set_aim_sample(class_name, distance_m, mass_kg);
+            MTC_V("MTClient.SetAim('{}', {:.1f} m, {:.0f} kg)",
+                  to_wstring(class_name), distance_m, mass_kg);
+            return 0;
+        });
+        table.add_pair("WantsAim", [](const LuaMadeSimple::Lua& state) -> int {
+            // The overlay sets MT_WANT_AIM when a menu is open or a pinned Impulse
+            // panel is on screen, which Lua cannot know on its own.
+            const bool want = (g_want_flags.load(std::memory_order_acquire) & MT_WANT_AIM) != 0;
+            state.set_bool(want);
+            return 1;
+        });
         table.add_pair("Enqueue", [](const LuaMadeSimple::Lua& state) -> int {
             // MTClient.Enqueue(kind, str, num) — for Lua code that wants the
             // direct path without going through the overlay.
