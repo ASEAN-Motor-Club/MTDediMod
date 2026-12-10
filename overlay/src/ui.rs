@@ -311,10 +311,7 @@ impl Panels {
             self.styled = true;
             install_style(ctx);
         }
-        let (state, connected): (GameState, bool) = match bridge::SHARED.lock() {
-            Ok(s) => (s.state.clone(), s.connected),
-            Err(_) => return,
-        };
+        let (state, connected): (GameState, bool) = bridge::snapshot();
         let screen = ctx.screen_rect();
         if !self.started {
             self.started = true;

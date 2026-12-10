@@ -140,6 +140,8 @@ The client package bundles `dwmapi.dll`, `UE4SS.dll`, client Lua scripts from `C
 
 Both link into the *same* directory: it is the `add_subdirectory("client-src")` binary dir, and a per-target directory only appears if the target is declared in its own `CMakeLists.txt`.
 
+**Settings ownership (client):** the six impulse settings are owned by `MotorTownClientMods` at runtime (`MTClient.GetSetting` / `SetSetting`, mirrored into the host state snapshot the overlay reads), while `config.json` stays the persistence layer and is written only by Lua's `ModConfig`. One owner for the value, one writer for the file — never add a second writer, and push new persisted keys into the host from `Shortcuts.SeedHostSettings` so a reload cannot leave the host on defaults.
+
 Verbose tracing of the client mod (`[MTClient]` lines at Verbose level) is a CMake option, OFF by default: `MT_CLIENT_VERBOSE=1` before `.#configure-client` turns it on for the two client targets only. It never changes UE4SS's global log level. In `mods.txt` / `mods.json` the C++ mod must stay listed **before** `MotorTownClientMod` so the host has attached the overlay by the time `OverlayBridge.Load()` asks `MTClient.OverlayActive()`.
 
 `.#package-client` copies the variant that matches `CLIENT_VARIANT` to `ue4ss/Mods/MotorTownClientMods/dlls/main.dll` and adds its `mods.txt`/`mods.json` entries. That mod is the game-thread host for `overlay/mt_overlay.dll`: the overlay calls `enqueue`/`read_state`/`set_flags` (`client-src/mt_client_api.h`) and an engine-tick callback runs each queued command, so the overlay path never touches Lua. Removing it from `mods.txt` falls back to the Lua pipe bridge unchanged.

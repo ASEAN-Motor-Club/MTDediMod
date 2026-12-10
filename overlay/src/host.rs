@@ -127,6 +127,8 @@ fn to_wire(cmd: &Command) -> Option<MtCmd> {
 }
 
 /// True once the C++ mod has handed us its table.
+/// Kept for the phase-3 send funnel, which routes per command kind.
+#[allow(dead_code)]
 pub fn attached() -> bool {
     HOST.get().is_some()
 }

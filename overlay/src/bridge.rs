@@ -422,6 +422,52 @@ pub struct Shared {
     pending: Vec<Command>,
 }
 
+
+/// Read a NUL-terminated UTF-8 field out of an `mt_state` mirror.
+#[cfg(feature = "admin")]
+fn fixed_str(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+/// One snapshot for the UI: the piped state, with the host's settings written
+/// over it when the C++ host owns them (phase 2).
+///
+/// The six impulse settings live in the host, so reading them back from a pipe
+/// reply is what used to make a mode switch snap back: a reply can predate the
+/// click that changed the value, and the stale copy then overwrote the panel's
+/// optimistic paint for one poll.
+pub fn snapshot() -> (GameState, bool) {
+    let (mut state, connected) = match SHARED.lock() {
+        Ok(shared) => (shared.state.clone(), shared.connected),
+        Err(poisoned) => {
+            let shared = poisoned.into_inner();
+            (shared.state.clone(), shared.connected)
+        }
+    };
+
+    #[cfg(feature = "admin")]
+    if let Some(host) = crate::host::read_state() {
+        // An unseeded host is all zeroes; leave the piped values alone until
+        // Lua has pushed the persisted settings, or the panel would show an
+        // empty mode and a 0 strength on the first frames.
+        if host.impulse_mode[0] != 0 {
+            state.impulse_mode = fixed_str(&host.impulse_mode);
+            state.direction = fixed_str(&host.direction);
+            state.origin = fixed_str(&host.origin);
+            state.right_click = fixed_str(&host.right_click);
+            state.impulse_strength = host.impulse_strength;
+            state.speed_kmh = host.speed_kmh;
+        }
+        if host.api_url[0] != 0 {
+            state.api_url = fixed_str(&host.api_url);
+        }
+    }
+
+    (state, connected)
+}
+
+
 pub static SHARED: Mutex<Shared> = Mutex::new(Shared {
     state: GameState {
         #[cfg(feature = "admin")]

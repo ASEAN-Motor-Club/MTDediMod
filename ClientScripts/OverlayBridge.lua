@@ -299,6 +299,14 @@ end
 ---@param shortcutsApi table from Shortcuts.lua
 function M.Init(shortcutsApi)
     SHORTCUTS = shortcutsApi
+    -- The C++ host owns the impulse settings at runtime (phase 2); push the
+    -- persisted values once so its defaults cannot shadow config.json. Also
+    -- covers a hot reload where Shortcuts loaded before MTClient existed.
+    if type(MTClient) == "table" and type(SHORTCUTS.SeedHostSettings) == "function" then
+        local okSeed, seeded = pcall(SHORTCUTS.SeedHostSettings)
+        LogOutput("INFO", "[OverlayBridge] settings seed -> %s",
+            tostring(okSeed and seeded or false))
+    end
 
     LoopInGameThreadWithDelay(POLL_INTERVAL_MS, function()
         local ok, err = pcall(Poll)

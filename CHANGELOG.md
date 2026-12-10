@@ -639,6 +639,21 @@ Re-release for test container deployment (no server-side code changes since rc5)
 
 ## Client
 
+### [client/v0.10.0] - 2026-12-10
+
+#### Added
+- `MTClient.GetSetting(name)` / `MTClient.SetSetting(name, value)` in `MotorTownClientMods`. The host validates and clamps every value with the same rules `Shortcuts.lua` uses, so a value set from the admin panel and the same value set by a keybind cannot disagree.
+- The six impulse settings are published in the host's state snapshot, and the overlay reads them from there instead of from the pipe reply.
+
+#### Changed
+- One owner for the impulse settings: the C++ host owns the runtime value, and the admin panel, the keybinds and Lua all read the same number. `config.json` remains the persistence layer and is still written only by Lua's `ModConfig` — a single writer, so a lost-update race between the two paths is impossible.
+- `Shortcuts.lua` pushes every persisted setting into the host at load and on each write, and re-seeds on `OverlayBridge.Init` because a hot reload can load `Shortcuts` before `MTClient` exists. Without the host installed it is a no-op and the Lua path is unchanged.
+- The settings commands (`MT_CMD_SET_*`) are now handled on the host's tick drain, so an overlay that enqueues them directly gets the same validation as the Lua path.
+- The state snapshot bumps `seq` only when a setter ran, so the overlay can tell a new snapshot from a repeat without diffing every field.
+
+#### Fixed
+- Switching impulse mode or dragging the strength no longer depends on the pipe reply arriving after the change: the panel reads the value the host just accepted, so the one-poll snap-back is gone at the source rather than being suppressed in the merge.
+
 ### [client/v0.9.0] - 2026-12-10
 
 #### Added

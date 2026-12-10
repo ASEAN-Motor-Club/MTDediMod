@@ -37,7 +37,11 @@
 #undef min
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cmath>
+#include <initializer_list>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -101,6 +105,8 @@ namespace
 
     std::mutex g_state_mutex;
     mt_state g_state{};
+    // Set by any setter, cleared by the tick that publishes the new snapshot.
+    std::atomic<bool> g_state_dirty{false};
 
     std::atomic<uint32_t> g_want_flags{0};
     std::atomic<uint32_t> g_applied_flags{0};
@@ -115,6 +121,11 @@ namespace
     Hook::GlobalCallbackId g_tick_callback_id = Hook::ERROR_ID;
     HMODULE g_overlay_module = nullptr;
     mt_overlay_open_url_fn g_overlay_open_url = nullptr;
+
+    // Defined next to the state snapshot, declared here so run_command and the
+    // tick can use them without depending on definition order.
+    auto set_setting(std::string_view name, bool numeric, std::string_view string_value, double number_value) -> bool;
+    auto publish_state() -> void;
 
     // ── small helpers ────────────────────────────────────────────────────────
     // fmt cannot print a void* directly and fmt::ptr drags in a header this TU
@@ -326,8 +337,26 @@ namespace
             MTC_W("cmd #{} CHAT rejected: player build", cmd.seq);
             return false;
 #endif
+        case MT_CMD_SET_IMPULSE_MODE:
+            MTC_V("cmd #{} SET_IMPULSE_MODE '{}'", cmd.seq, to_wstring(cmd.str));
+            return set_setting("impulse_mode", false, cmd.str, 0.0);
+        case MT_CMD_SET_IMPULSE_STRENGTH:
+            MTC_V("cmd #{} SET_IMPULSE_STRENGTH {}", cmd.seq, cmd.num);
+            return set_setting("impulse_strength", true, {}, cmd.num);
+        case MT_CMD_SET_SPEED_KMH:
+            MTC_V("cmd #{} SET_SPEED_KMH {}", cmd.seq, cmd.num);
+            return set_setting("speed_kmh", true, {}, cmd.num);
+        case MT_CMD_SET_DIRECTION:
+            MTC_V("cmd #{} SET_DIRECTION '{}'", cmd.seq, to_wstring(cmd.str));
+            return set_setting("direction", false, cmd.str, 0.0);
+        case MT_CMD_SET_ORIGIN:
+            MTC_V("cmd #{} SET_ORIGIN '{}'", cmd.seq, to_wstring(cmd.str));
+            return set_setting("origin", false, cmd.str, 0.0);
+        case MT_CMD_SET_RIGHT_CLICK:
+            MTC_V("cmd #{} SET_RIGHT_CLICK '{}'", cmd.seq, to_wstring(cmd.str));
+            return set_setting("right_click", false, cmd.str, 0.0);
         default:
-            // Phases 2/2b/3/4 land here one command at a time.
+            // Phases 2b/3/4 land here one command at a time.
             MTC_W("cmd #{} kind {} not implemented yet", cmd.seq, cmd.kind);
             return false;
         }
@@ -461,14 +490,18 @@ namespace
 
     auto on_engine_tick(Hook::TCallbackIterationData<void>&, UEngine* engine, float, bool) -> void
     {
-        // Idle cost: one atomic load. The pipe poll that still serves settings,
-        // identity and the aim meter lives in Lua until phases 2/2b/5 are done.
+        // Idle cost: one atomic load for the queue, one for the dirty flag.
+        // The pipe poll that still serves identity and the aim meter lives in
+        // Lua until phases 2b/5 land; the settings already live here.
         g_ticks.fetch_add(1, std::memory_order_relaxed);
         if (g_has_work.load(std::memory_order_acquire))
         {
             drain_once(engine);
         }
         apply_want_flags(engine);
+        // Bumps seq only when a setter ran, so the overlay can tell a fresh
+        // snapshot from a repeat without diffing every field.
+        publish_state();
     }
 
     auto register_tick_callback() -> void
@@ -538,15 +571,120 @@ namespace
         return true;
     }
 
+    // ── settings (phase 2) ───────────────────────────────────────────────────
+    // The six impulse settings are owned here at runtime, so the panel, the
+    // keybinds and any Lua reader see one value, and the overlay reads it from
+    // this snapshot instead of a pipe reply that predates the click (that stale
+    // reply is what made a mode change snap back for one poll).
+    //
+    // config.json stays the persistence layer and is written ONLY by Lua's
+    // ModConfig: exactly one writer of that file survives. Lua pushes every
+    // persisted value here at load and after each write, so the two cannot
+    // drift; if Lua never loads, the defaults below apply.
+    constexpr double kStrengthMin = 1000.0;
+    constexpr double kStrengthMax = 1000000000.0;
+    constexpr double kSpeedMinKmh = 1.0;
+    constexpr double kSpeedMaxKmh = 1000.0;
+
+    auto one_of(std::string_view value, std::initializer_list<std::string_view> allowed) -> bool
+    {
+        for (const auto& candidate : allowed)
+        {
+            if (value == candidate) return true;
+        }
+        return false;
+    }
+
+    // Both of these assume g_state_mutex is held.
+    auto apply_string_setting(std::string_view name, std::string_view value) -> bool
+    {
+        std::string folded(value);
+        for (auto& c : folded) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+        char* dst = nullptr;
+        size_t dst_len = 0;
+        if (name == "impulse_mode")
+        {
+            if (!one_of(folded, {"raw", "speed"})) return false;
+            dst = g_state.impulse_mode;
+            dst_len = sizeof(g_state.impulse_mode);
+        }
+        else if (name == "direction")
+        {
+            if (!one_of(folded, {"angled", "ray", "up"})) return false;
+            dst = g_state.direction;
+            dst_len = sizeof(g_state.direction);
+        }
+        else if (name == "origin")
+        {
+            if (!one_of(folded, {"impact", "com"})) return false;
+            dst = g_state.origin;
+            dst_len = sizeof(g_state.origin);
+        }
+        else if (name == "right_click")
+        {
+            if (!one_of(folded, {"despawn", "trunk", "engine"})) return false;
+            dst = g_state.right_click;
+            dst_len = sizeof(g_state.right_click);
+        }
+        else
+        {
+            return false;
+        }
+
+        copy_into(dst, dst_len, folded.c_str());
+        return true;
+    }
+
+    auto apply_number_setting(std::string_view name, double value) -> bool
+    {
+        if (!std::isfinite(value)) return false;
+
+        if (name == "impulse_strength")
+        {
+            // Same rounding and clamp as Shortcuts.ClampImpulse so a value set
+            // from the panel and the same value set by a keybind agree.
+            double v = std::floor(value + 0.5);
+            v = std::clamp(v, kStrengthMin, kStrengthMax);
+            g_state.impulse_strength = v;
+            return true;
+        }
+        if (name == "speed_kmh")
+        {
+            double v = std::floor(value * 10.0 + 0.5) / 10.0;
+            v = std::clamp(v, kSpeedMinKmh, kSpeedMaxKmh);
+            g_state.speed_kmh = v;
+            return true;
+        }
+        return false;
+    }
+
+    auto set_setting(std::string_view name, bool numeric, std::string_view string_value, double number_value) -> bool
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        const bool ok = numeric ? apply_number_setting(name, number_value)
+                                : apply_string_setting(name, string_value);
+        if (ok) g_state_dirty.store(true, std::memory_order_release);
+        return ok;
+    }
+
     // ── state snapshot ───────────────────────────────────────────────────────
     auto publish_state() -> void
     {
+        // Bumping seq is the only work when nothing changed: the overlay polls
+        // read_state, so an unchanged snapshot must stay cheap.
+        if (!g_state_dirty.exchange(false, std::memory_order_acq_rel)) return;
+
         std::lock_guard<std::mutex> lock(g_state_mutex);
-        const uint32_t seq = g_state.seq + 1;
-        g_state.seq = seq;
-        // Phase 1 publishes nothing beyond the sequence: settings, identity and
-        // the aim sample are still Lua-driven through the pipe.
-        MTC_V("publish_state: seq {}", seq);
+        g_state.seq += 1;
+        MTC_V("publish_state: seq {} settings '{}' {:.1f} {:.1f} '{}' '{}' '{}'",
+              g_state.seq,
+              to_wstring(g_state.impulse_mode),
+              g_state.impulse_strength,
+              g_state.speed_kmh,
+              to_wstring(g_state.direction),
+              to_wstring(g_state.origin),
+              to_wstring(g_state.right_click));
     }
 } // namespace
 
@@ -635,6 +773,79 @@ public:
             state.set_integer(static_cast<int64_t>(g_host_api.api_version));
             return 1;
         });
+        table.add_pair("GetSetting", [](const LuaMadeSimple::Lua& state) -> int {
+            // MTClient.GetSetting(name) -> string | number | nil
+            if (state.get_stack_size() < 1)
+            {
+                state.throw_error("MTClient.GetSetting(name)");
+                return 0;
+            }
+            const std::string name(state.get_string(1));
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            if (name == "impulse_strength")
+            {
+                state.set_number(g_state.impulse_strength);
+                return 1;
+            }
+            if (name == "speed_kmh")
+            {
+                state.set_number(g_state.speed_kmh);
+                return 1;
+            }
+            if (name == "impulse_mode")
+            {
+                state.set_string(g_state.impulse_mode);
+                return 1;
+            }
+            if (name == "direction")
+            {
+                state.set_string(g_state.direction);
+                return 1;
+            }
+            if (name == "origin")
+            {
+                state.set_string(g_state.origin);
+                return 1;
+            }
+            if (name == "right_click")
+            {
+                state.set_string(g_state.right_click);
+                return 1;
+            }
+            state.set_nil();
+            return 1;
+        });
+        table.add_pair("SetSetting", [](const LuaMadeSimple::Lua& state) -> int {
+            // MTClient.SetSetting(name, value) -> boolean
+            // Validates and clamps; it does NOT write config.json — Shortcuts
+            // owns that write so the file keeps a single writer.
+            if (state.get_stack_size() < 2)
+            {
+                state.throw_error("MTClient.SetSetting(name, value)");
+                return 0;
+            }
+            const std::string name(state.get_string(1));
+            bool ok = false;
+            if (state.is_number(2))
+            {
+                const double value = state.get_number(2);
+                ok = set_setting(name, true, {}, value);
+                MTC_V("MTClient.SetSetting('{}', {:.3f}) -> {}", to_wstring(name), value, ok);
+            }
+            else if (state.is_string(2))
+            {
+                const std::string value(state.get_string(2));
+                ok = set_setting(name, false, value, 0.0);
+                MTC_V("MTClient.SetSetting('{}', '{}') -> {}", to_wstring(name), to_wstring(value), ok);
+            }
+            else
+            {
+                MTC_W("MTClient.SetSetting('{}'): value must be a string or a number", to_wstring(name));
+            }
+            state.set_bool(ok);
+            return 1;
+        });
+
         table.add_pair("Enqueue", [](const LuaMadeSimple::Lua& state) -> int {
             // MTClient.Enqueue(kind, str, num) — for Lua code that wants the
             // direct path without going through the overlay.

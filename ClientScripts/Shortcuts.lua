@@ -94,6 +94,7 @@ local function CycleRightClickAction()
     end
     local nxt = RIGHT_CLICK_ACTIONS[(idx % #RIGHT_CLICK_ACTIONS) + 1]
     config.SetModConfig("rightClickAction", nxt)
+    PushSetting("right_click", nxt)
     return nxt
 end
 
@@ -245,12 +246,38 @@ local function GetImpulseRelativeLocation(actor, root, hitResult)
     }, "impact"
 end
 
+--- Push one setting into the C++ host (phase 2). The host owns the value the
+--- overlay panel reads, while config.json stays the persistence layer and is
+--- written only here — one writer, no lost settings. No-op without the host,
+--- so the Lua path keeps working when MotorTownClientMods is not installed.
+local function PushSetting(name, value)
+    if type(MTClient) ~= "table" or type(MTClient.SetSetting) ~= "function" then return false end
+    local ok = pcall(MTClient.SetSetting, name, value)
+    return ok == true
+end
+
+--- Seed the host with every persisted setting. Called at load and again from
+--- OverlayBridge.Init: on a hot reload this module can run before the C++ mod
+--- has registered MTClient, and a silently unseeded host would show defaults.
+---@return boolean true when the host was available
+local function SeedHostSettings()
+    if type(MTClient) ~= "table" or type(MTClient.SetSetting) ~= "function" then return false end
+    PushSetting("impulse_mode", GetImpulseMode())
+    PushSetting("impulse_strength", GetImpulseStrength())
+    PushSetting("speed_kmh", GetSpeedKmh())
+    PushSetting("direction", GetImpulseDirectionMode())
+    PushSetting("origin", GetImpulseOriginMode())
+    PushSetting("right_click", GetRightClickAction())
+    return true
+end
+
 --- Setters for the egui admin panel. Each writes config.json immediately so
 --- the next key press or bridge poll sees the new value.
 local function SetImpulseStrength(n)
     local v = ClampImpulse(n)
     if not v then return false end
     config.SetModConfig("impulseStrength", v)
+    PushSetting("impulse_strength", v)
     return true
 end
 
@@ -258,30 +285,35 @@ local function SetSpeedKmh(n)
     local v = ClampSpeed(n)
     if not v then return false end
     config.SetModConfig("impulseSpeedKmh", v)
+    PushSetting("speed_kmh", v)
     return true
 end
 
 local function SetImpulseMode(mode)
     if mode ~= "raw" and mode ~= "speed" then return false end
     config.SetModConfig("impulseMode", mode)
+    PushSetting("impulse_mode", mode)
     return true
 end
 
 local function SetImpulseDirectionMode(mode)
     if mode ~= "angled" and mode ~= "ray" and mode ~= "up" then return false end
     config.SetModConfig("impulseDirection", mode)
+    PushSetting("direction", mode)
     return true
 end
 
 local function SetImpulseOriginMode(mode)
     if mode ~= "impact" and mode ~= "com" then return false end
     config.SetModConfig("impulseOrigin", mode)
+    PushSetting("origin", mode)
     return true
 end
 
 local function SetRightClickAction(action)
     if not IsRightClickAction(action) then return false end
     config.SetModConfig("rightClickAction", action)
+    PushSetting("right_click", action)
     return true
 end
 
@@ -1076,6 +1108,7 @@ return {
     SetImpulseDirectionMode = SetImpulseDirectionMode,
     SetImpulseOriginMode = SetImpulseOriginMode,
     SetRightClickAction = SetRightClickAction,
+    SeedHostSettings = SeedHostSettings,
 
     ImpulseAimed = TriggerImpulseAimed,
     DespawnAimed = TriggerDespawnAimed,
