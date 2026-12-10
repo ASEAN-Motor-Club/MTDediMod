@@ -51,6 +51,11 @@
 #include <DynamicOutput/DynamicOutput.hpp>
 #include <Helpers/String.hpp>
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
+extern "C"
+{
+#include <lauxlib.h>
+#include <lua.h>
+}
 #include <Mod/CppUserModBase.hpp>
 #include <UE4SSProgram.hpp>
 #include <Unreal/FField.hpp>
@@ -112,6 +117,9 @@ namespace
     // Cleared until the first successful identity read, so the snapshot carries
     // the name and guid within a frame of the player state existing.
     std::atomic<bool> g_identity_ready{false};
+    // Lua state that owns __MTCommandDispatch (phase 3). Cleared in on_lua_stop
+    // so a hot reload cannot leave the tick calling into a dead state.
+    std::atomic<lua_State*> g_lua_state{nullptr};
 
     std::atomic<uint32_t> g_want_flags{0};
     std::atomic<uint32_t> g_applied_flags{0};
@@ -132,6 +140,7 @@ namespace
     auto set_setting(std::string_view name, bool numeric, std::string_view string_value, double number_value) -> bool;
     auto publish_state() -> void;
     auto refresh_identity(UEngine* engine) -> void;
+    auto dispatch_to_lua(const mt_cmd& cmd) -> bool;
 
     // ── small helpers ────────────────────────────────────────────────────────
     // fmt cannot print a void* directly and fmt::ptr drags in a header this TU
@@ -343,28 +352,39 @@ namespace
             MTC_W("cmd #{} CHAT rejected: player build", cmd.seq);
             return false;
 #endif
+        // The six settings are applied here and then handed to Lua as well:
+        // the host owns the runtime value, and only Lua writes config.json, so
+        // the same command has to reach both or the value stops persisting.
         case MT_CMD_SET_IMPULSE_MODE:
             MTC_V("cmd #{} SET_IMPULSE_MODE '{}'", cmd.seq, to_wstring(cmd.str));
-            return set_setting("impulse_mode", false, cmd.str, 0.0);
+            return set_setting("impulse_mode", false, cmd.str, 0.0) && dispatch_to_lua(cmd);
         case MT_CMD_SET_IMPULSE_STRENGTH:
             MTC_V("cmd #{} SET_IMPULSE_STRENGTH {}", cmd.seq, cmd.num);
-            return set_setting("impulse_strength", true, {}, cmd.num);
+            return set_setting("impulse_strength", true, {}, cmd.num) && dispatch_to_lua(cmd);
         case MT_CMD_SET_SPEED_KMH:
             MTC_V("cmd #{} SET_SPEED_KMH {}", cmd.seq, cmd.num);
-            return set_setting("speed_kmh", true, {}, cmd.num);
+            return set_setting("speed_kmh", true, {}, cmd.num) && dispatch_to_lua(cmd);
         case MT_CMD_SET_DIRECTION:
             MTC_V("cmd #{} SET_DIRECTION '{}'", cmd.seq, to_wstring(cmd.str));
-            return set_setting("direction", false, cmd.str, 0.0);
+            return set_setting("direction", false, cmd.str, 0.0) && dispatch_to_lua(cmd);
         case MT_CMD_SET_ORIGIN:
             MTC_V("cmd #{} SET_ORIGIN '{}'", cmd.seq, to_wstring(cmd.str));
-            return set_setting("origin", false, cmd.str, 0.0);
+            return set_setting("origin", false, cmd.str, 0.0) && dispatch_to_lua(cmd);
         case MT_CMD_SET_RIGHT_CLICK:
             MTC_V("cmd #{} SET_RIGHT_CLICK '{}'", cmd.seq, to_wstring(cmd.str));
-            return set_setting("right_click", false, cmd.str, 0.0);
+            return set_setting("right_click", false, cmd.str, 0.0) && dispatch_to_lua(cmd);
         default:
-            // Phases 2b/3/4 land here one command at a time.
-            MTC_W("cmd #{} kind {} not implemented yet", cmd.seq, cmd.kind);
+        {
+            // No C++ body: run it in Lua on this tick. Kinds that neither side
+            // implements are logged rather than silently dropped.
+            if (dispatch_to_lua(cmd))
+            {
+                MTC_V("cmd #{} kind {} dispatched to Lua", cmd.seq, cmd.kind);
+                return true;
+            }
+            MTC_W("cmd #{} kind {} has no C++ or Lua handler", cmd.seq, cmd.kind);
             return false;
+        }
         }
     }
 
@@ -758,6 +778,40 @@ namespace
         }
     }
 
+    // ── Lua command dispatch (phase 3) ───────────────────────────────────────
+    // Any command kind without a C++ body runs in Lua on this same game-thread
+    // tick, through a global the bridge installs. That keeps the proven action
+    // bodies (line trace, class checks, RPC params) where they are — and still
+    // takes the pipe round trip off the overlay's button path, which is what
+    // the phase was for. Same pattern as the server's LuaHttpServer dispatch.
+    auto dispatch_to_lua(const mt_cmd& cmd) -> bool
+    {
+        lua_State* state = g_lua_state.load(std::memory_order_acquire);
+        if (!state) return false;
+
+        lua_getglobal(state, "__MTCommandDispatch");
+        if (!lua_isfunction(state, -1))
+        {
+            lua_pop(state, 1);
+            MTC_W("dispatch: __MTCommandDispatch is not a function (kind {})", cmd.kind);
+            return false;
+        }
+
+        lua_pushinteger(state, static_cast<lua_Integer>(cmd.kind));
+        lua_pushlstring(state, cmd.str, std::strlen(cmd.str));
+        lua_pushnumber(state, static_cast<lua_Number>(cmd.num));
+
+        if (lua_pcall(state, 3, 0, 0) != LUA_OK)
+        {
+            const char* error = lua_tostring(state, -1);
+            MTC_E("dispatch: Lua error for kind {}: {}", cmd.kind,
+                  to_wstring(error ? error : "unknown"));
+            lua_pop(state, 1);
+            return false;
+        }
+        return true;
+    }
+
     // ── aim sample (phase 2b) ────────────────────────────────────────────────
     // The line trace itself stays in Lua: UEPseudo ships FHitResult as an empty
     // struct, so reading the actor out of a C++ trace would mean hand-coding
@@ -865,6 +919,24 @@ public:
         MTC_V("on_unreal_init: done (attached={})", attached);
     }
 
+    auto on_lua_stop(StringViewType mod_name,
+                     LuaMadeSimple::Lua& lua,
+                     LuaMadeSimple::Lua& main_lua,
+                     LuaMadeSimple::Lua& async_lua,
+                     LuaMadeSimple::Lua* hook_lua) -> void override
+    {
+        (void)lua;
+        (void)main_lua;
+        (void)async_lua;
+        (void)hook_lua;
+        if (mod_name != STR("MotorTownClientMod")) return;
+
+        // The state is about to be torn down: any further tick must not call
+        // into it, and a hot reload re-registers through on_lua_start.
+        g_lua_state.store(nullptr, std::memory_order_release);
+        MTC_V("on_lua_stop: Lua dispatch disconnected (hot reload or shutdown)");
+    }
+
     auto on_lua_start(StringViewType mod_name,
                       LuaMadeSimple::Lua& lua,
                       LuaMadeSimple::Lua& main_lua,
@@ -887,6 +959,7 @@ public:
         }
 
         MTC_V("on_lua_start: mod '{}', registering MTClient", mod_name);
+        g_lua_state.store(main_lua.get_lua_state(), std::memory_order_release);
 
         auto table = main_lua.prepare_new_table();
         table.add_pair("OverlayActive", [](const LuaMadeSimple::Lua& state) -> int {

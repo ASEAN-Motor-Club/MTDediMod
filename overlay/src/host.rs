@@ -25,6 +25,30 @@ pub const MT_CMD_TELEPORT: u32 = 1;
 pub const MT_CMD_EMOTE: u32 = 2;
 #[cfg(feature = "admin")]
 pub const MT_CMD_CHAT: u32 = 3;
+// Aimed actions and RaceCam triggers: executed by Lua from the host tick.
+#[cfg(feature = "admin")]
+pub const MT_CMD_IMPULSE_AIMED: u32 = 4;
+#[cfg(feature = "admin")]
+pub const MT_CMD_DESPAWN_AIMED: u32 = 5;
+#[cfg(feature = "admin")]
+pub const MT_CMD_DOOR_AIMED: u32 = 6;
+#[cfg(feature = "admin")]
+pub const MT_CMD_ENGINE_AIMED: u32 = 7;
+// Settings: handled by the C++ tick.
+#[cfg(feature = "admin")]
+pub const MT_CMD_SET_IMPULSE_MODE: u32 = 8;
+#[cfg(feature = "admin")]
+pub const MT_CMD_SET_IMPULSE_STRENGTH: u32 = 9;
+#[cfg(feature = "admin")]
+pub const MT_CMD_SET_SPEED_KMH: u32 = 10;
+#[cfg(feature = "admin")]
+pub const MT_CMD_SET_DIRECTION: u32 = 11;
+#[cfg(feature = "admin")]
+pub const MT_CMD_SET_ORIGIN: u32 = 12;
+#[cfg(feature = "admin")]
+pub const MT_CMD_SET_RIGHT_CLICK: u32 = 13;
+#[cfg(feature = "admin")]
+pub const MT_CMD_LUA_EVENT: u32 = 14;
 
 // set_flags bits
 pub const MT_WANT_VISIBLE: u32 = 1;
@@ -104,7 +128,10 @@ fn copy_text(dst: &mut [u8; MT_CMD_TEXT], src: &str) {
     dst[len] = 0;
 }
 
-/// Wire form of the commands that already have a C++ implementation.
+/// Wire form of every command. Admin builds route all of them through the
+/// host; a player build has only teleport and emote, so the catch-all arm is
+/// unreachable there rather than here.
+#[allow(unreachable_patterns)]
 fn to_wire(cmd: &Command) -> Option<MtCmd> {
     let mut wire = MtCmd { kind: 0, num: 0.0, text: [0; MT_CMD_TEXT], seq: 0 };
     match cmd {
@@ -121,6 +148,48 @@ fn to_wire(cmd: &Command) -> Option<MtCmd> {
             wire.kind = MT_CMD_CHAT;
             copy_text(&mut wire.text, line);
         }
+        #[cfg(feature = "admin")]
+        Command::SetImpulseMode(value) => {
+            wire.kind = MT_CMD_SET_IMPULSE_MODE;
+            copy_text(&mut wire.text, value);
+        }
+        #[cfg(feature = "admin")]
+        Command::SetImpulseStrength(value) => {
+            wire.kind = MT_CMD_SET_IMPULSE_STRENGTH;
+            wire.num = *value;
+        }
+        #[cfg(feature = "admin")]
+        Command::SetSpeedKmh(value) => {
+            wire.kind = MT_CMD_SET_SPEED_KMH;
+            wire.num = *value;
+        }
+        #[cfg(feature = "admin")]
+        Command::SetDirection(value) => {
+            wire.kind = MT_CMD_SET_DIRECTION;
+            copy_text(&mut wire.text, value);
+        }
+        #[cfg(feature = "admin")]
+        Command::SetOrigin(value) => {
+            wire.kind = MT_CMD_SET_ORIGIN;
+            copy_text(&mut wire.text, value);
+        }
+        #[cfg(feature = "admin")]
+        Command::SetRightClick(value) => {
+            wire.kind = MT_CMD_SET_RIGHT_CLICK;
+            copy_text(&mut wire.text, value);
+        }
+        #[cfg(feature = "admin")]
+        Command::Trigger(name) => match name.as_str() {
+            "impulse" => wire.kind = MT_CMD_IMPULSE_AIMED,
+            "despawn" => wire.kind = MT_CMD_DESPAWN_AIMED,
+            "door" => wire.kind = MT_CMD_DOOR_AIMED,
+            "engine" => wire.kind = MT_CMD_ENGINE_AIMED,
+            // RaceCam opens/closes by name and runs Lua-side.
+            other => {
+                wire.kind = MT_CMD_LUA_EVENT;
+                copy_text(&mut wire.text, other);
+            }
+        },
         _ => return None,
     }
     Some(wire)

@@ -322,6 +322,58 @@ function M.Load(dir)
     return true
 end
 
+-- Command dispatch for the C++ host (phase 3).
+--
+-- The overlay queues every command on the host; kinds without a C++ body come
+-- back here on the game thread from the tick, so the aimed actions and the
+-- RaceCam triggers no longer wait for a pipe reply. The bodies stay in Lua:
+-- they own the line trace, the class checks and the RPC parameter shapes, and
+-- a mistake there is a logged pcall failure rather than a dead game.
+local KIND_NAMES = {
+    [1] = "teleport",
+    [2] = "emote",
+    [3] = "chat",
+    [4] = "impulse",
+    [5] = "despawn",
+    [6] = "door",
+    [7] = "engine",
+    [8] = "impulse_mode",
+    [9] = "impulse_strength",
+    [10] = "speed_kmh",
+    [11] = "direction",
+    [12] = "origin",
+    [13] = "right_click",
+}
+
+local function HostCommandDispatch(kind, text, num)
+    local name = KIND_NAMES[kind]
+    if name then
+        if kind >= 4 and kind <= 7 then
+            local fn = TRIGGERS[name]
+            if fn then fn() end
+            return 0
+        end
+        local handler = COMMANDS["set_" .. name] or COMMANDS[name]
+        if handler then
+            -- 9 and 10 carry the value in `num`; the rest are enum strings.
+            if kind == 9 or kind == 10 then
+                handler(num)
+            else
+                handler(text)
+            end
+        end
+        return 0
+    end
+    -- 14: RaceCam events, addressed by name.
+    if kind == 14 then
+        local fn = TRIGGERS[text]
+        if fn then fn() end
+        return 0
+    end
+    LogOutput("WARN", "[OverlayBridge] host dispatched unknown kind %s", tostring(kind))
+    return 0
+end
+
 -- Idle polling: with no menu open, no pinned aim meter and no queued events
 -- there is nothing to round trip for, so the pipe is touched every
 -- (IDLE_SKIP+1) * POLL_INTERVAL_MS instead of every tick.
@@ -348,6 +400,15 @@ function M.Init(shortcutsApi)
         local okSeed, seeded = pcall(SHORTCUTS.SeedHostSettings)
         LogOutput("INFO", "[OverlayBridge] settings seed -> %s",
             tostring(okSeed and seeded or false))
+    end
+
+    __MTCommandDispatch = function(kind, text, num)
+        local ok, err = pcall(HostCommandDispatch, kind, text, num)
+        if not ok then
+            LogOutput("ERROR", "[OverlayBridge] dispatch: %s", tostring(err))
+            return 0
+        end
+        return 0
     end
 
     LoopInGameThreadWithDelay(POLL_INTERVAL_MS, function()

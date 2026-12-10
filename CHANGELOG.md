@@ -655,9 +655,14 @@ Re-release for test container deployment (no server-side code changes since rc5)
 - `MTClient.SetAim(class, distance_m, mass_kg)` / `MTClient.WantsAim()`: Lua keeps the centre line trace (UEPseudo ships `FHitResult` as an empty struct, so a C++ trace would mean hand-coding the engine layout and re-deriving it on every game patch) and pushes the three sampled values into the host, which publishes them in the state snapshot the overlay reads. The meter no longer waits for a pipe reply.
 - The overlay requests the aim trace for a **pinned** Impulse panel too, not only while a menu is open, so the meter keeps updating with the overlay closed — the stale-meter bug the Lua-only path had.
 
+#### Added
+- Host command dispatch: the overlay queues **every** command on the host, and kinds without a C++ body run in Lua on the same game-thread tick through `__MTCommandDispatch` (the pattern the server's `LuaHttpServer` already uses). The aimed actions (impulse, despawn, door, engine) and the three RaceCam triggers therefore no longer wait for a pipe round trip.
+- The aimed actions keep their Lua bodies on purpose: they own the centre line trace, the class checks and the RPC parameter shapes, and UEPseudo ships `FHitResult` as an empty struct — porting them would mean hand-coding the engine layout and moving `pcall`-guarded code into a path where a mistake kills the game. Dispatch gives the latency win without that risk.
+- `on_lua_stop` disconnects the dispatch pointer, so a hot reload cannot leave the tick calling into a torn-down `lua_State`.
+
 #### Changed
 - The local player's name and character guid are read on the game thread by the host (`PlayerState:GetPlayerName` and the guid's four `uint32` fields, formatted exactly like `GuidToString`) and published in the snapshot, so the Players report window no longer waits for the 10th poll's identity round trip. `api_url` stays Lua's, because it comes from `config.json` and the host deliberately does not parse that file.
-- The bridge poll is adaptive: with no menu open, no pinned aim meter and no queued events, the round trip (JSON encode plus a blocking write and read) happens every fifth tick — ~4/s instead of 20/s. Any of those three states restores the 50 ms cadence, so a slider drag and a pinned panel keep their latency.
+- The bridge poll is adaptive: with no menu open, no pinned aim meter and no queued events, the round trip (JSON encode plus a blocking write and read) happens every fifth tick — ~4/s instead of 20/s. Any of those three states restores the 50 ms cadence, so a slider drag and a pinned panel keep their latency. With every command now on the host queue, the pipe carries state only.
 
 #### Fixed
 - Switching impulse mode or dragging the strength no longer depends on the pipe reply arriving after the change: the panel reads the value the host just accepted, so the one-poll snap-back is gone at the source rather than being suppressed in the merge.
