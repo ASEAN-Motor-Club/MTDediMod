@@ -165,6 +165,15 @@ local function SetCursorVisible(visible)
 end
 
 -- ── Poll ──────────────────────────────────────────────────────────────────
+-- True when the C++ host publishes the push channels (teleport list, RaceCam
+-- status, events). Without it every one of them still rides the reply, so the
+-- Lua-only path keeps working unchanged.
+local function HostPushAvailable()
+    return type(MTClient) == "table"
+        and type(MTClient.PushEvent) == "function"
+        and type(MTClient.SetTeleportPoints) == "function"
+end
+
 local function BuildRequest()
     local state = {
         impulse_mode = SHORTCUTS.GetImpulseMode(),
@@ -177,7 +186,12 @@ local function BuildRequest()
     if RaceCam then
         local okStatus, status = pcall(RaceCam.status)
         if okStatus and type(status) == "table" then
-            state.racecam = status
+            if HostPushAvailable() then
+                local okJson, encoded = pcall(json.stringify, status)
+                if okJson then pcall(MTClient.SetRaceCamStatus, encoded) end
+            else
+                state.racecam = status
+            end
         end
     end
     -- The overlay tells us when it wants the meter: a menu is open *or* a
@@ -232,13 +246,29 @@ local function BuildRequest()
         pointsSent = true
         local okN, names = pcall(function() return require("TeleportManager").GetPointNames() end)
         if okN and type(names) == "table" and #names > 0 then
-            req.teleport_points = names
+            if HostPushAvailable() then
+                pcall(MTClient.SetTeleportPoints, names)
+            else
+                req.teleport_points = names
+            end
         end
     end
     -- JsonParser encodes an empty table as {}, which is not a list; leave the
     -- key out instead (the DLL defaults it).
     if #pendingEvents > 0 then
-        req.events = pendingEvents
+        if HostPushAvailable() then
+            -- The overlay drains these from the host snapshot; the reply no
+            -- longer has to carry them.
+            for _, ev in ipairs(pendingEvents) do
+                if type(ev) == "string" then
+                    pcall(MTClient.PushEvent, ev, "")
+                elseif type(ev) == "table" and ev.kind == "open_url" then
+                    pcall(MTClient.PushEvent, ev.kind, ev.url or "")
+                end
+            end
+        else
+            req.events = pendingEvents
+        end
         pendingEvents = {}
     end
     return req

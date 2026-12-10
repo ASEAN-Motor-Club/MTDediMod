@@ -10,10 +10,13 @@
 //! two sides drift, and `mt_overlay_attach` refuses a host whose
 //! `api_version` does not match, so a stale DLL can never read our table.
 //!
-//! Anything that is not ported yet (settings, the aim trace, RaceCam events)
-//! still goes over the pipe; see `bridge::send`.
+//! Every command goes through `enqueue`; kinds without a C++ body are dispatched
+//! back to Lua on the same tick. State (settings, identity, the aim sample, the
+//! RaceCam status, the teleport list and Lua events) comes from `read_state`,
+//! so the pipe now carries nothing but its own fallback path.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use crate::bridge::Command;
 use crate::log;
@@ -88,6 +91,10 @@ pub struct MtState {
     pub self_guid: [u8; 40],
     pub api_url: [u8; 256],
     pub racecam_armed: u8,
+    pub racecam_status: [u8; 192],
+    pub teleport_points: [u8; 1024],
+    pub events: [u8; 512],
+    pub events_seq: u32,
 }
 
 impl Default for MtState {
@@ -113,7 +120,7 @@ pub struct MtHostApi {
 // these fail the build instead. Keep the numbers in sync with the static
 // asserts in client-src/mt_client_api.h.
 const _: () = assert!(std::mem::size_of::<MtCmd>() == 280);
-const _: () = assert!(std::mem::size_of::<MtState>() == 672);
+const _: () = assert!(std::mem::size_of::<MtState>() == 2400);
 const _: () = assert!(std::mem::size_of::<MtHostApi>() == 40);
 
 static HOST: OnceLock<MtHostApi> = OnceLock::new();
@@ -193,6 +200,74 @@ fn to_wire(cmd: &Command) -> Option<MtCmd> {
         _ => return None,
     }
     Some(wire)
+}
+
+/// NUL-terminated UTF-8 out of a fixed field.
+pub fn text(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+static LAST_EVENT_SEQ: AtomicU32 = AtomicU32::new(0);
+static LAST_POINTS: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// Consume the snapshot's push channels: the teleport point list and Lua→overlay
+/// events. These are the last things the pipe reply carried, so this is what
+/// makes deleting the pipe a deletion rather than a redesign.
+///
+/// Called once per frame, before the draw decision: events have to fire while
+/// the overlay is closed (a console `toggle` is exactly that case).
+pub fn pump() {
+    let Some(state) = read_state() else { return };
+
+    if state.teleport_points[0] != 0 {
+        let joined = text(&state.teleport_points);
+        let names: Vec<String> = joined
+            .split('\n')
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let changed = {
+            let mut last = match LAST_POINTS.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if last.as_deref() == Some(names.as_slice()) {
+                false
+            } else {
+                *last = Some(names.clone());
+                true
+            }
+        };
+        if changed && !names.is_empty() {
+            log::info(&format!("host: teleport fallback list, {} names", names.len()));
+            crate::teleports::set_fallback(names);
+        }
+    }
+
+    let produced = state.events_seq;
+    let seen = LAST_EVENT_SEQ.load(Ordering::Relaxed);
+    if produced > seen {
+        let buffer = text(&state.events);
+        for line in buffer.split('\n') {
+            let mut fields = line.splitn(3, '\t');
+            let Some(seq) = fields.next().and_then(|s| s.parse::<u32>().ok()) else { continue };
+            if seq <= seen {
+                continue;
+            }
+            let kind = fields.next().unwrap_or_default();
+            let payload = fields.next().unwrap_or_default();
+            match kind {
+                #[cfg(feature = "admin")]
+                "toggle" => crate::toggle(&crate::ADMIN_OPEN, "admin panel"),
+                "toggle_teleport" => crate::toggle(&crate::TELEPORT_OPEN, "teleport menu"),
+                // The URL carries #token=: never log it.
+                "open_url" => crate::bridge::open_url(payload),
+                other => log::warn(&format!("host: unknown event {other}")),
+            }
+        }
+        LAST_EVENT_SEQ.store(produced, Ordering::Relaxed);
+    }
 }
 
 /// True once the C++ mod has handed us its table.

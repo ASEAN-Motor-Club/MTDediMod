@@ -660,6 +660,9 @@ Re-release for test container deployment (no server-side code changes since rc5)
 - The aimed actions keep their Lua bodies on purpose: they own the centre line trace, the class checks and the RPC parameter shapes, and UEPseudo ships `FHitResult` as an empty struct — porting them would mean hand-coding the engine layout and moving `pcall`-guarded code into a path where a mistake kills the game. Dispatch gives the latency win without that risk.
 - `on_lua_stop` disconnects the dispatch pointer, so a hot reload cannot leave the tick calling into a torn-down `lua_State`.
 
+#### Added
+- The three remaining reply-only values moved into the host snapshot: the RaceCam status blob (`MTClient.SetRaceCamStatus`), the teleport point list (`MTClient.SetTeleportPoints`) and Lua→overlay events (`MTClient.PushEvent`, drained by the overlay each frame with a sequence number so nothing is missed and nothing repeats). `MT_API_VERSION` is now 2; the size asserts on both sides moved to 2400 bytes.
+
 #### Changed
 - The local player's name and character guid are read on the game thread by the host (`PlayerState:GetPlayerName` and the guid's four `uint32` fields, formatted exactly like `GuidToString`) and published in the snapshot, so the Players report window no longer waits for the 10th poll's identity round trip. `api_url` stays Lua's, because it comes from `config.json` and the host deliberately does not parse that file.
 - The bridge poll is adaptive: with no menu open, no pinned aim meter and no queued events, the round trip (JSON encode plus a blocking write and read) happens every fifth tick — ~4/s instead of 20/s. Any of those three states restores the 50 ms cadence, so a slider drag and a pinned panel keep their latency. With every command now on the host queue, the pipe carries state only.

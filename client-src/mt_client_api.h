@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define MT_API_VERSION 1u
+#define MT_API_VERSION 2u
 
 typedef enum
 {
@@ -71,6 +71,14 @@ typedef struct
     char    api_url[256];
 
     uint8_t racecam_armed;
+
+    /* Phase 5 preparation: the values the pipe reply used to carry. Lua pushes
+       them; the overlay reads them from this snapshot, so removing the pipe
+       costs a deletion rather than a redesign. */
+    char     racecam_status[192];   /* JSON blob, "" when RaceCam is not loaded */
+    char     teleport_points[1024]; /* newline-separated point names, "" until pushed */
+    char     events[512];           /* newline-separated "<seq>\t<kind>\t<payload>" */
+    uint32_t events_seq;            /* count of events ever pushed */
 } mt_state;
 
 /* set_flags bits */
@@ -102,6 +110,6 @@ typedef void (*mt_overlay_open_url_fn)(const char* url);
 
 /* Layout guards: the Rust side asserts the same numbers in host.rs. */
 static_assert(sizeof(mt_cmd) == 280, "mt_cmd layout drifted");
-static_assert(sizeof(mt_state) == 672, "mt_state layout drifted");
+static_assert(sizeof(mt_state) == 2400, "mt_state layout drifted");
 static_assert(sizeof(MtHostApi) == 40, "MtHostApi layout drifted");
 #endif

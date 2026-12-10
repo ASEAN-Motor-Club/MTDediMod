@@ -852,6 +852,57 @@ namespace
         g_state_dirty.store(true, std::memory_order_release);
     }
 
+    // ── pipe-replacement state (phase 5 prep) ────────────────────────────────
+    // These three are the last things only the pipe reply carried: the RaceCam
+    // status blob, the teleport point list and Lua→overlay events. Pushing them
+    // through the snapshot means deleting the pipe becomes a deletion, not a
+    // redesign.
+    auto set_racecam_status(std::string_view json) -> void
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        copy_into(g_state.racecam_status, sizeof(g_state.racecam_status), std::string(json).c_str());
+        g_state.racecam_armed = json.empty() ? 0 : 1;
+        g_state_dirty.store(true, std::memory_order_release);
+    }
+
+    auto set_teleport_points(std::string_view joined) -> void
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        copy_into(g_state.teleport_points, sizeof(g_state.teleport_points), std::string(joined).c_str());
+        g_state_dirty.store(true, std::memory_order_release);
+    }
+
+    // One line per event, "<seq>\t<kind>\t<payload>". The overlay remembers the
+    // last seq it consumed, so a lost event is impossible inside the buffer and
+    // an overflow is loud rather than silent.
+    auto push_event(std::string_view kind, std::string_view payload) -> bool
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        const uint32_t next_seq = g_state.events_seq + 1;
+        char line[256]{};
+        std::snprintf(line, sizeof(line), "%u\t%.*s\t%.*s",
+                      next_seq,
+                      static_cast<int>(kind.size()), kind.data(),
+                      static_cast<int>(payload.size()), payload.data());
+
+        std::string buffer(line);
+        buffer.push_back('\n');
+        const size_t used = std::strlen(g_state.events);
+        const size_t capacity = sizeof(g_state.events) - 1;
+        if (used + buffer.size() > capacity)
+        {
+            // Overwrite rather than drop: the newest event is the one that
+            // matters, and the overlay only cares about what it has not seen.
+            MTC_W("push_event: buffer full at {} bytes, dropping {} unread event(s)",
+                  used, g_state.events_seq);
+            g_state.events[0] = '\0';
+        }
+        std::strncat(g_state.events, buffer.c_str(), sizeof(g_state.events) - std::strlen(g_state.events) - 1);
+        g_state.events_seq = next_seq;
+        g_state_dirty.store(true, std::memory_order_release);
+        return true;
+    }
+
     // ── state snapshot ───────────────────────────────────────────────────────
     auto publish_state() -> void
     {
@@ -1049,6 +1100,54 @@ public:
             return 1;
         });
 
+        table.add_pair("SetRaceCamStatus", [](const LuaMadeSimple::Lua& state) -> int {
+            // MTClient.SetRaceCamStatus(json) — "" clears it.
+            if (state.get_stack_size() < 1)
+            {
+                state.throw_error("MTClient.SetRaceCamStatus(json)");
+                return 0;
+            }
+            set_racecam_status(state.is_string(1) ? std::string(state.get_string(1)) : std::string());
+            return 0;
+        });
+        table.add_pair("SetTeleportPoints", [](const LuaMadeSimple::Lua& state) -> int {
+            // MTClient.SetTeleportPoints({"A","B",…}) — joined with newlines.
+            if (state.get_stack_size() < 1 || !state.is_table(1))
+            {
+                state.throw_error("MTClient.SetTeleportPoints(names)");
+                return 0;
+            }
+            // No table helpers on LuaMadeSimple: walk it with the raw API, which
+            // is what the module already includes for the dispatch calls.
+            lua_State* raw = state.get_lua_state();
+            const int count = static_cast<int>(lua_rawlen(raw, 1));
+            std::string joined;
+            for (int index = 1; index <= count; ++index)
+            {
+                lua_rawgeti(raw, 1, index);
+                if (const char* item = lua_tostring(raw, -1))
+                {
+                    if (!joined.empty()) joined.push_back('\n');
+                    joined.append(item);
+                }
+                lua_pop(raw, 1);
+            }
+            set_teleport_points(joined);
+            MTC_V("SetTeleportPoints: {} name(s)", count);
+            return 0;
+        });
+        table.add_pair("PushEvent", [](const LuaMadeSimple::Lua& state) -> int {
+            // MTClient.PushEvent(kind, payload)
+            if (state.get_stack_size() < 1)
+            {
+                state.throw_error("MTClient.PushEvent(kind, payload)");
+                return 0;
+            }
+            const std::string kind(state.is_string(1) ? std::string(state.get_string(1)) : std::string());
+            const std::string payload(state.is_string(2) ? std::string(state.get_string(2)) : std::string());
+            state.set_bool(push_event(kind, payload));
+            return 1;
+        });
         table.add_pair("SetAim", [](const LuaMadeSimple::Lua& state) -> int {
             // MTClient.SetAim(className, distanceM, massKg) — massKg < 0 when the
             // aimed actor is not a vehicle. Clears the meter when className is ""

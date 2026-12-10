@@ -79,7 +79,7 @@ extern "system" {
 /// `#token=` fragment: it must never be written to the log, and must never
 /// escape to a remote host. `ShellExecuteW` is used deliberately — no
 /// `cmd /c start`, so no shell parsing of an attacker-influenced string.
-fn open_url(url: &str) {
+pub(crate) fn open_url(url: &str) {
     if !url.starts_with("http://127.0.0.1:") || url.contains('\0') {
         log::warn("bridge: refused open_url (not a loopback URL)");
         return;
@@ -466,6 +466,13 @@ pub fn snapshot() -> (GameState, bool) {
         // negative distance means the trace hit nothing — clear, do not freeze.
         // Identity: the host reads it on the game thread now, so the report
         // window no longer waits for the 10th poll's identity round trip.
+        if host.racecam_status[0] != 0 {
+            // Same JSON Lua used to put in the reply; parsed here so the panel
+            // does not care where it came from.
+            if let Ok(status) = serde_json::from_str(&crate::host::text(&host.racecam_status)) {
+                state.racecam = Some(status);
+            }
+        }
         if host.self_name[0] != 0 {
             state.self_name = fixed_str(&host.self_name);
         }

@@ -444,6 +444,9 @@ unsafe fn draw_overlay(this: *mut c_void) -> Result<()> {
     // Keep feeding egui while hidden so it does not see a burst of stale
     // input on open, but skip the paint entirely.
     let raw_input = input::take_raw_input(width as f32, height as f32);
+    // Host push channels: teleport list and Lua events. Before the early return,
+    // because a console `toggle` must work with nothing on screen.
+    crate::host::pump();
     let open = crate::any_open();
     if !open && !overlay.ui.draws_when_closed() {
         // Nothing on screen: nothing of ours may hold input.
