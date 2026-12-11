@@ -669,7 +669,6 @@ direct-call work adds lands in this single version.
 - `Shortcuts.lua` pushes every persisted setting into the host at load and on each write, and re-seeds on `OverlayBridge.Init` because a hot reload can load `Shortcuts` before `MTClient` exists. Without the host installed it is a no-op and the Lua path is unchanged.
 - The settings commands (`MT_CMD_SET_*`) are now handled on the host's tick drain, so an overlay that enqueues them directly gets the same validation as the Lua path.
 - The state snapshot bumps `seq` only when a setter ran, so the overlay can tell a new snapshot from a repeat without diffing every field.
-- The local player's name and character guid are read on the game thread by the host (`PlayerState:GetPlayerName` and the guid's four `uint32` fields, formatted exactly like `GuidToString`) and published in the snapshot, so the Players report window no longer waits for the 10th poll's identity round trip. `api_url` stays Lua's, because it comes from `config.json` and the host deliberately does not parse that file.
 - The bridge poll is adaptive: with no menu open, no pinned aim meter and no queued events, the round trip (JSON encode plus a blocking write and read) happens every fifth tick — ~4/s instead of 20/s. Any of those three states restores the 50 ms cadence, so a slider drag and a pinned panel keep their latency. With every command now on the host queue, the pipe carries state only.
 
 #### Fixed

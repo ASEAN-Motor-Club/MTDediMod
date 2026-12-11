@@ -34,6 +34,16 @@ local down = nil  ---@type file*?
 local pollCounter = 0
 local pendingEvents = {}
 local overlayVisible = false
+
+-- The overlay raises MT_WANT_VISIBLE while a panel is open, and the C++ tick can
+-- report it, so a panel's own visibility no longer costs a pipe round trip.
+local function HostVisible()
+    if type(MTClient) == "table" and type(MTClient.WantsVisible) == "function" then
+        local ok, flag = pcall(MTClient.WantsVisible)
+        if ok and flag ~= nil then return flag == true end
+    end
+    return overlayVisible
+end
 -- Set when MotorTownClientMods owns the overlay: the C++ tick then applies
 -- bShowMouseCursor from the MT_WANT_VISIBLE flag, and a second writer here
 -- makes the two disagree for a frame (cursor flicker). One owner only.
@@ -201,7 +211,7 @@ local function BuildRequest()
     -- The overlay tells us when it wants the meter: a menu is open *or* a
     -- pinned Impulse panel is on screen while the overlay is closed. Without the
     -- host, "a menu is open" is the best we can do.
-    local wantsAim = overlayVisible
+    local wantsAim = HostVisible()
     local hostAim = false
     if type(MTClient) == "table" and type(MTClient.WantsAim) == "function" then
         local okWant, flag = pcall(MTClient.WantsAim)
@@ -211,37 +221,26 @@ local function BuildRequest()
         end
     end
 
-    if wantsAim and pollCounter % MASS_EVERY_N_POLLS == 0 then
-        local okMass, mass = pcall(SHORTCUTS.GetAimedMassKg)
-        local okInfo, cls, dist = pcall(SHORTCUTS.GetAimedInfo)
-        local className = (okInfo and type(cls) == "string") and cls or ""
-        -- Anything the trace cannot resolve is a miss: the host clears the meter
-        -- rather than leaving the last sample frozen.
-        local distance = (okInfo and type(dist) == "number" and dist >= 0) and dist or -1
-        local massKg = (okMass and type(mass) == "number" and mass > 0) and mass or -1
-
-        if hostAim then
-            -- The host publishes the sample in its state snapshot, which the DLL
-            -- reads every frame: the meter no longer waits for a pipe reply.
-            pcall(MTClient.SetAim, className, distance, massKg)
-        else
-            state.aimed_mass_kg = (massKg > 0) and massKg or 0
-            if className ~= "" then state.aimed_class = className end
-            -- Leave the key out rather than send -1: the DLL shows no distance.
-            if distance >= 0 then state.aimed_distance_m = distance end
-        end
+    -- With the host attached the trace is not run here at all: the tick asks for
+    -- a sample every ~100 ms through MT_CMD_SAMPLE_AIM (see SampleAim), so the
+    -- meter keeps working with the pipe idle. The pipe path below is the
+    -- fallback for a client without the C++ mod.
+    if (not hostAim) and wantsAim and pollCounter % MASS_EVERY_N_POLLS == 0 then
+        local className, distance, massKg = SampleAimNow()
+        state.aimed_mass_kg = (massKg > 0) and massKg or 0
+        if className ~= "" then state.aimed_class = className end
+        -- Leave the key out rather than send -1: the DLL shows no distance.
+        if distance >= 0 then state.aimed_distance_m = distance end
     end
-    -- The report window needs the guid and the instance's API base to fetch
-    -- the player list itself; neither changes often, so poll them slowly.
-    -- Identity stays Lua's. A C++ port read the name through ProcessEvent and
-    -- the guid through a struct property, and the client crashed a frame later
-    -- on the second attempt: an FString return value is not ours to destroy,
-    -- and a wrong struct read is a stack corruption rather than an error. Two
-    -- 64-byte strings every half second are not worth that risk.
-    if pollCounter % IDENTITY_EVERY_N_POLLS == 0 then
-        state.self_guid = SelfGuid()
-        state.self_name = SelfName()
-        state.api_url = config.GetModConfig("modApiUrl") or ""
+    -- Identity stays Lua's to *read* (a C++ read of it crashed), but with the
+    -- host attached it is pushed from PushIdentity on its own timer, so the
+    -- request no longer carries it and no round trip is spent on it.
+    if not HostPushAvailable() then
+        if pollCounter % IDENTITY_EVERY_N_POLLS == 0 then
+            state.self_guid = SelfGuid()
+            state.self_name = SelfName()
+            state.api_url = config.GetModConfig("modApiUrl") or ""
+        end
     end
     local req = { state = state }
     -- The overlay fetches the server's teleport list itself; these names
@@ -339,6 +338,14 @@ function M.Load(dir)
             LogOutput("INFO", "[OverlayBridge] overlay owned by MotorTownClientMods (direct path)")
             return true
         end
+        -- Attach can be refused (stale overlay DLL). The module is still mapped
+        -- and its hooks are live, so loading it again would be a no-op at best;
+        -- say so and let the pipe fallback carry this session.
+        local okLoaded, loaded = pcall(MTClient.OverlayLoaded)
+        if okLoaded and loaded == true then
+            LogOutput("WARN", "[OverlayBridge] overlay mapped but not attached; pipe fallback")
+            return true
+        end
         LogOutput("WARN", "[OverlayBridge] host present but overlay reports detached; loading from Lua")
     else
         LogOutput("WARN", "[OverlayBridge] no MTClient table; loading %s from Lua", path)
@@ -355,6 +362,38 @@ function M.Load(dir)
     end
     LogOutput("INFO", "[OverlayBridge] loaded %s", path)
     return true
+end
+
+-- The trace stays in Lua (FHitResult would have to be hand-coded in C++), but
+-- who runs it and when moves to the host: the tick requests a sample through
+-- MT_CMD_SAMPLE_AIM every ~100 ms while the overlay asks for one.
+local function SampleAimNow()
+    local okMass, mass = pcall(SHORTCUTS.GetAimedMassKg)
+    local okInfo, cls, dist = pcall(SHORTCUTS.GetAimedInfo)
+    local className = (okInfo and type(cls) == "string") and cls or ""
+    -- Anything the trace cannot resolve is a miss: the host clears the meter
+    -- rather than leaving the last sample frozen.
+    local distance = (okInfo and type(dist) == "number" and dist >= 0) and dist or -1
+    local massKg = (okMass and type(mass) == "number" and mass > 0) and mass or -1
+    return className, distance, massKg
+end
+
+local function SampleAim()
+    if not HostPushAvailable() then return end
+    local className, distance, massKg = SampleAimNow()
+    pcall(MTClient.SetAim, className, distance, massKg)
+end
+
+-- Name, guid and the API base are read here (both readers are proven Lua) and
+-- handed to the host, which publishes them in the snapshot. This runs on its
+-- own non-blocking timer instead of riding the pipe round trip.
+local function PushIdentity()
+    if type(MTClient) ~= "table" or type(MTClient.SetIdentity) ~= "function" then return false end
+    local name, guid = SelfName(), SelfGuid()
+    local ok = pcall(MTClient.SetIdentity, name or "", guid or "")
+    local url = config.GetModConfig("modApiUrl") or ""
+    if type(MTClient.SetApiUrl) == "function" then pcall(MTClient.SetApiUrl, url) end
+    return ok
 end
 
 -- Command dispatch for the C++ host (phase 3).
@@ -399,6 +438,11 @@ local function HostCommandDispatch(kind, text, num)
         end
         return 0
     end
+    -- 15: the host asks for an aim sample (sent on its own ~100 ms cadence).
+    if kind == 15 then
+        SampleAim()
+        return 0
+    end
     -- 14: RaceCam events, addressed by name.
     if kind == 14 then
         local fn = TRIGGERS[text]
@@ -412,11 +456,14 @@ end
 -- Idle polling: with no menu open, no pinned aim meter and no queued events
 -- there is nothing to round trip for, so the pipe is touched every
 -- (IDLE_SKIP+1) * POLL_INTERVAL_MS instead of every tick.
+local IDENTITY_PUSH_MS = 5000  -- name/guid/api base refresh, no pipe involved
 local IDLE_SKIP = 4          -- 5 * 50 ms = 250 ms
 local idleSkips = IDLE_SKIP  -- start polling immediately
 
 local function FastPollWanted()
-    if overlayVisible then return true end
+    -- Fast polling exists for latency the host cannot deliver: only the RaceCam
+    -- reply needs it once the host is attached, and it reads its own state.
+    if HostVisible() then return true end
     if #pendingEvents > 0 then return true end
     if type(MTClient) == "table" and type(MTClient.WantsAim) == "function" then
         local okWant, want = pcall(MTClient.WantsAim)
@@ -452,6 +499,32 @@ function M.Init(shortcutsApi)
         return 0
     end
 
+    -- Identity and the API base go over first: they are read here, published in
+    -- the snapshot, and never polled again. A non-blocking timer keeps them
+    -- fresh across a CharacterRestart or a config edit.
+    PushIdentity()
+    LoopInGameThreadWithDelay(IDENTITY_PUSH_MS, function()
+        pcall(PushIdentity)
+        return true
+    end)
+
+    -- The teleport fallback list is a one-shot push too.
+    if HostPushAvailable() then
+        local okNames, names = pcall(function() return require("TeleportManager").GetPointNames() end)
+        if okNames and type(names) == "table" and #names > 0 then
+            pcall(MTClient.SetTeleportPoints, names)
+            pointsSent = true
+        end
+    end
+
+    -- With the host attached the pipe exists only for RaceCam, so it is opened
+    -- only when RaceCam is actually loaded. A player build, or a client without
+    -- the C++ mod, keeps the poll because there the pipe is the only transport.
+    -- The rest of Init still runs: only the poll itself is gated.
+    local pipeStillNeeded = (not HostPushAvailable()) or (RaceCam ~= nil)
+    if not pipeStillNeeded then
+        LogOutput("INFO", "[OverlayBridge] pipe idle: host carries commands, identity, aim and events")
+    else
     LoopInGameThreadWithDelay(POLL_INTERVAL_MS, function()
         -- The timer keeps its 50 ms cadence (re-registering it per state change
         -- is worse than firing an empty callback), but an idle round trip — JSON
@@ -472,15 +545,26 @@ function M.Init(shortcutsApi)
         -- do not opt in, and calling a freed one is a native crash.
         return true
     end)
+    end
 
     -- The overlay handles Ctrl+Shift+F10, Tab and Esc itself. The console
     -- commands go through the bridge.
     RegisterConsoleCommandHandler("adminpanel", function()
-        table.insert(pendingEvents, "toggle")
+        -- With the host attached the event goes straight to the snapshot; only a
+        -- client without the C++ mod has to wait for the next pipe poll.
+        if HostPushAvailable() and type(MTClient.PushEvent) == "function" then
+            pcall(MTClient.PushEvent, "toggle", "")
+        else
+            table.insert(pendingEvents, "toggle")
+        end
         return true
     end)
     RegisterConsoleCommandHandler("tpmenu", function()
-        table.insert(pendingEvents, "toggle_teleport")
+        if HostPushAvailable() and type(MTClient.PushEvent) == "function" then
+            pcall(MTClient.PushEvent, "toggle_teleport", "")
+        else
+            table.insert(pendingEvents, "toggle_teleport")
+        end
         return true
     end)
 

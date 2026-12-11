@@ -28,6 +28,26 @@ local overlayVisible = false
 -- bShowMouseCursor from the MT_WANT_VISIBLE flag, and a second writer here
 -- makes the two disagree for a frame (cursor flicker). One owner only.
 local nativeOwnsOverlay = false
+
+-- True when the C++ host carries the push channels. The table existing is not
+-- enough: on a refused attach the overlay is mapped but detached, and pushing
+-- into a snapshot nobody reads would empty the teleport list.
+local function HostPushAvailable()
+    return type(MTClient) == "table"
+        and type(MTClient.SetTeleportPoints) == "function"
+        and type(MTClient.PushEvent) == "function"
+        and (type(MTClient.OverlayActive) ~= "function" or MTClient.OverlayActive() == true)
+end
+
+-- The overlay raises MT_WANT_VISIBLE while a panel is open; reading the flag
+-- saves a pipe round trip for a value the DLL already knows.
+local function HostVisible()
+    if type(MTClient) == "table" and type(MTClient.WantsVisible) == "function" then
+        local ok, flag = pcall(MTClient.WantsVisible)
+        if ok and flag ~= nil then return flag == true end
+    end
+    return overlayVisible
+end
 local pointsSent = false  -- teleport fallback list goes up once per connection
 
 local function Disconnect(reason)
@@ -103,13 +123,23 @@ local function BuildRequest()
         pointsSent = true
         local okN, names = pcall(function() return require("TeleportManager").GetPointNames() end)
         if okN and type(names) == "table" and #names > 0 then
-            req.teleport_points = names
+            if HostPushAvailable() then
+                pcall(MTClient.SetTeleportPoints, names)
+            else
+                req.teleport_points = names
+            end
         end
     end
     -- JsonParser encodes an empty table as {}, which is not a list; leave the
     -- key out instead (the DLL defaults it).
     if #pendingEvents > 0 then
-        req.events = pendingEvents
+        if HostPushAvailable() then
+            for _, ev in ipairs(pendingEvents) do
+                if type(ev) == "string" then pcall(MTClient.PushEvent, ev, "") end
+            end
+        else
+            req.events = pendingEvents
+        end
         pendingEvents = {}
     end
     return req
@@ -165,7 +195,12 @@ function M.Load(dir)
             LogOutput("INFO", "[OverlayBridge] overlay owned by MotorTownClientMods (direct path)")
             return true
         end
-        LogOutput("VERBOSE", "[OverlayBridge] native host present but overlay not attached")
+        local okLoaded, loaded = pcall(MTClient.OverlayLoaded)
+        if okLoaded and loaded == true then
+            LogOutput("WARN", "[OverlayBridge] overlay mapped but not attached; pipe fallback")
+            return true
+        end
+        LogOutput("WARN", "[OverlayBridge] host present but overlay reports detached; loading from Lua")
     end
     LogOutput("VERBOSE", "[OverlayBridge] no native host, loading %s from Lua", path)
     if not package.loadlib then
@@ -184,6 +219,23 @@ end
 
 ---@param shortcutsApi table from Shortcuts.lua (unused in the player build)
 function M.Init(shortcutsApi)
+    -- With the host attached the pipe has nothing left to carry: teleport and
+    -- emote are host commands, visibility is the MT_WANT_VISIBLE flag, the
+    -- teleport list and console toggles are pushed. A player build with the C++
+    -- mod therefore never opens the pipe at all.
+    local hostCarries = HostPushAvailable()
+
+    if hostCarries then
+        local okNames, names = pcall(function() return require("TeleportManager").GetPointNames() end)
+        if okNames and type(names) == "table" and #names > 0 then
+            pcall(MTClient.SetTeleportPoints, names)
+            pointsSent = true
+        end
+    end
+
+    if hostCarries then
+        LogOutput("INFO", "[OverlayBridge] pipe unused: the host carries every player command")
+    else
     LoopInGameThreadWithDelay(POLL_INTERVAL_MS, function()
         local ok, err = pcall(Poll)
         if not ok then Disconnect("poll: " .. tostring(err)) end
@@ -191,10 +243,15 @@ function M.Init(shortcutsApi)
         -- do not opt in, and calling a freed one is a native crash.
         return true
     end)
+    end
 
     -- The player DLL only handles Tab and Esc; there is no admin window.
     RegisterConsoleCommandHandler("tpmenu", function()
-        table.insert(pendingEvents, "toggle_teleport")
+        if HostPushAvailable() and type(MTClient.PushEvent) == "function" then
+            pcall(MTClient.PushEvent, "toggle_teleport", "")
+        else
+            table.insert(pendingEvents, "toggle_teleport")
+        end
         return true
     end)
 

@@ -321,7 +321,10 @@ pub fn read_state() -> Option<MtState> {
 pub extern "C" fn mt_overlay_attach(host: *const MtHostApi) -> u32 {
     if host.is_null() {
         log::error("host: mt_overlay_attach called with a null table");
-        return MT_API_VERSION;
+        // Refusal is 0, never a version: the caller sets its "attached" flag from
+        // this value, and a version return on failure marks a half-attached host
+        // as healthy.
+        return 0;
     }
     let api = unsafe { *host };
     log::info(&format!(
@@ -334,7 +337,7 @@ pub extern "C" fn mt_overlay_attach(host: *const MtHostApi) -> u32 {
             "host: API mismatch (host {} != overlay {}), keeping the Lua pipe",
             api.api_version, MT_API_VERSION
         ));
-        return MT_API_VERSION;
+        return 0;
     }
     if api.state_size as usize != std::mem::size_of::<MtState>()
         || api.cmd_size as usize != std::mem::size_of::<MtCmd>()
@@ -346,12 +349,12 @@ pub extern "C" fn mt_overlay_attach(host: *const MtHostApi) -> u32 {
             api.cmd_size,
             std::mem::size_of::<MtCmd>()
         ));
-        return MT_API_VERSION;
+        return 0;
     }
 
     if HOST.set(api).is_err() {
         log::warn("host: already attached, keeping the first table");
-        return MT_API_VERSION;
+        return MT_API_VERSION; // idempotent re-attach is a success
     }
 
     log::info("host: attached — teleport/emote/chat now go straight to the game thread");

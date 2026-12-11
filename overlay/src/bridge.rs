@@ -351,6 +351,20 @@ mod inbox {
         dir_mtime: None,
     });
 
+    /// Mark the cached list for re-sending on the next reply. Called when a new
+    /// Lua state connects: `fresh` is cleared once one reply carried the list, so
+    /// after a hot reload the new state would otherwise wait for a file change
+    /// before RaceCam's "Dropped Files" panel had anything to show.
+    pub fn mark_fresh() {
+        let mut cache = match CACHE.lock() {
+            Ok(c) => c,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if cache.files.is_some() {
+            cache.fresh = true;
+        }
+    }
+
     /// The list to put on this reply, or `None` when nothing changed.
     pub fn snapshot() -> Option<Vec<String>> {
         let mut cache = match CACHE.lock() {
@@ -605,6 +619,9 @@ fn serve_one_client() -> std::io::Result<()> {
     };
     connect(up)?;
     connect(down)?;
+    // A (re)connected Lua state needs the current list, not the next delta.
+    #[cfg(feature = "admin")]
+    inbox::mark_fresh();
     // From here the Files own the handles and close them on drop.
     let mut reader = BufReader::new(unsafe { File::from_raw_handle(up as _) });
     let mut writer = unsafe { File::from_raw_handle(down as _) };

@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cmath>
 #include <initializer_list>
@@ -121,6 +122,10 @@ namespace
     std::atomic<lua_State*> g_lua_state{nullptr};
 
     std::atomic<uint32_t> g_want_flags{0};
+    // Phase 5: the aim trace is driven by the tick, not by the pipe poll.
+    constexpr auto kAimSampleInterval = std::chrono::milliseconds(100);
+    std::chrono::steady_clock::time_point g_last_aim_sample{};
+    std::atomic<uint32_t> g_sample_seq{0};
     std::atomic<uint32_t> g_applied_flags{0};
 
     std::atomic<uint32_t> g_cmd_seq{0};
@@ -523,8 +528,21 @@ namespace
             drain_once(engine);
         }
         apply_want_flags(engine);
-        // Identity is two cheap reads; a slow cadence covers a reconnect or a
-        // map change without polling the pipe for it.
+        // The aim sample is no longer a side effect of a pipe poll: while the
+        // overlay asks for it (a menu is open or the meter is pinned) the Lua
+        // trace is requested here, on the tick, and nothing samples otherwise.
+        if ((g_want_flags.load(std::memory_order_acquire) & MT_WANT_AIM) != 0)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - g_last_aim_sample >= kAimSampleInterval)
+            {
+                g_last_aim_sample = now;
+                mt_cmd sample{};
+                sample.kind = MT_CMD_SAMPLE_AIM;
+                sample.seq = ++g_sample_seq;
+                dispatch_to_lua(sample);
+            }
+        }
         // Bumps seq only when a setter ran, so the overlay can tell a fresh
         // snapshot from a repeat without diffing every field.
         publish_state();
@@ -576,11 +594,12 @@ namespace
         if (!attach)
         {
             MTC_E("load_overlay: mt_overlay.dll has no mt_overlay_attach export (stale DLL?)");
-            // Unload before returning: Lua maps this same DLL next, and a module
-            // left mapped by the host plus loaded again by Lua installs two DXGI
-            // hooks and two pipe servers in one process.
-            FreeLibrary(g_overlay_module);
-            g_overlay_module = nullptr;
+            // Deliberately NOT unloaded: DllMain already ran, which starts the
+            // pipe server thread and installs the DXGI Present hook. Freeing the
+            // module now leaves that hook pointing at unmapped code, and the next
+            // Present crashes the game. Windows also hands Lua's package.loadlib
+            // the module that is already loaded without a second DllMain, so
+            // keeping it costs nothing.
             return false;
         }
         g_overlay_open_url = reinterpret_cast<mt_overlay_open_url_fn>(
@@ -594,10 +613,7 @@ namespace
         {
             MTC_E("load_overlay: API mismatch (dll {} != host {}), not using the direct path",
                   dll_version, MT_API_VERSION);
-            // Same reason as above: leave nothing mapped, or the Lua path loads
-            // a second copy of an already-initialised overlay.
-            FreeLibrary(g_overlay_module);
-            g_overlay_module = nullptr;
+            // Same reason as above: the hooks are live, so the module stays.
             return false;
         }
 
@@ -951,6 +967,41 @@ public:
             const bool active = g_overlay_attached.load();
             MTC_V("MTClient.OverlayActive() -> {}", active);
             state.set_bool(active);
+            return 1;
+        });
+        table.add_pair("OverlayLoaded", [](const LuaMadeSimple::Lua& state) -> int {
+            // The module is mapped, whether or not it accepted our table. Lua's
+            // M.Load uses this to skip a redundant package.loadlib.
+            state.set_bool(g_overlay_module != nullptr);
+            return 1;
+        });
+        table.add_pair("WantsVisible", [](const LuaMadeSimple::Lua& state) -> int {
+            // The overlay raises MT_WANT_VISIBLE while a panel is open; reading
+            // the flag here means Lua no longer needs a pipe round trip to learn
+            // its own visibility.
+            state.set_bool((g_want_flags.load(std::memory_order_acquire) & MT_WANT_VISIBLE) != 0);
+            return 1;
+        });
+        table.add_pair("SetIdentity", [](const LuaMadeSimple::Lua& state) -> int {
+            // MTClient.SetIdentity(name, guid) — name/guid stay Lua's to read
+            // (a C++ read of them crashed), but the overlay reads them here.
+            const std::string name(state.is_string(1) ? std::string(state.get_string(1)) : std::string());
+            const std::string guid(state.is_string(2) ? std::string(state.get_string(2)) : std::string());
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            bool changed = false;
+            if (!name.empty()) { copy_into(g_state.self_name, sizeof(g_state.self_name), name.c_str()); changed = true; }
+            if (!guid.empty()) { copy_into(g_state.self_guid, sizeof(g_state.self_guid), guid.c_str()); changed = true; }
+            if (changed) g_state_dirty.store(true, std::memory_order_release);
+            state.set_bool(changed);
+            return 1;
+        });
+        table.add_pair("SetApiUrl", [](const LuaMadeSimple::Lua& state) -> int {
+            // MTClient.SetApiUrl(url) — config.json stays Lua's, the value does not.
+            const std::string url(state.is_string(1) ? std::string(state.get_string(1)) : std::string());
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            copy_into(g_state.api_url, sizeof(g_state.api_url), url.c_str());
+            g_state_dirty.store(true, std::memory_order_release);
+            state.set_bool(true);
             return 1;
         });
         table.add_pair("ApiVersion", [](const LuaMadeSimple::Lua& state) -> int {
