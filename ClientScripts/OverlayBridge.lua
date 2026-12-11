@@ -233,14 +233,14 @@ local function BuildRequest()
     end
     -- The report window needs the guid and the instance's API base to fetch
     -- the player list itself; neither changes often, so poll them slowly.
-    -- The host publishes the name and guid from the game thread, so the pipe
-    -- only carries the API base (which lives in config.json) once it is up.
-    local hostIdentity = type(MTClient) == "table" and type(MTClient.WantsAim) == "function"
+    -- Identity stays Lua's. A C++ port read the name through ProcessEvent and
+    -- the guid through a struct property, and the client crashed a frame later
+    -- on the second attempt: an FString return value is not ours to destroy,
+    -- and a wrong struct read is a stack corruption rather than an error. Two
+    -- 64-byte strings every half second are not worth that risk.
     if pollCounter % IDENTITY_EVERY_N_POLLS == 0 then
-        if not hostIdentity then
-            state.self_guid = SelfGuid()
-            state.self_name = SelfName()
-        end
+        state.self_guid = SelfGuid()
+        state.self_name = SelfName()
         state.api_url = config.GetModConfig("modApiUrl") or ""
     end
     local req = { state = state }
@@ -339,9 +339,10 @@ function M.Load(dir)
             LogOutput("INFO", "[OverlayBridge] overlay owned by MotorTownClientMods (direct path)")
             return true
         end
-        LogOutput("VERBOSE", "[OverlayBridge] native host present but overlay not attached")
+        LogOutput("WARN", "[OverlayBridge] host present but overlay reports detached; loading from Lua")
+    else
+        LogOutput("WARN", "[OverlayBridge] no MTClient table; loading %s from Lua", path)
     end
-    LogOutput("VERBOSE", "[OverlayBridge] no native host, loading %s from Lua", path)
     if not package.loadlib then
         LogOutput("WARN", "[OverlayBridge] package.loadlib unavailable")
         return false
@@ -430,10 +431,16 @@ function M.Init(shortcutsApi)
     -- The C++ host owns the impulse settings at runtime (phase 2); push the
     -- persisted values once so its defaults cannot shadow config.json. Also
     -- covers a hot reload where Shortcuts loaded before MTClient existed.
+    -- `pcall` success is not seeding: log the function's own result, and say
+    -- so loudly when the table is missing, because a silent no-op here looked
+    -- exactly like a working host for a whole test round.
     if type(MTClient) == "table" and type(SHORTCUTS.SeedHostSettings) == "function" then
         local okSeed, seeded = pcall(SHORTCUTS.SeedHostSettings)
-        LogOutput("INFO", "[OverlayBridge] settings seed -> %s",
+        LogOutput(seeded and "INFO" or "WARN", "[OverlayBridge] settings seed -> %s",
             tostring(okSeed and seeded or false))
+    else
+        LogOutput("WARN", "[OverlayBridge] settings seed skipped: MTClient %s",
+            type(MTClient) == "table" and "has no SetSetting" or "is not registered")
     end
 
     __MTCommandDispatch = function(kind, text, num)
