@@ -941,6 +941,12 @@ public:
         g_lua_state.store(lua.get_lua_state(), std::memory_order_release);
 
         auto table = lua.prepare_new_table();
+        // A LuaMadeSimple table defaults to m_has_userdata = true, which pushes
+        // functions as LuaFunctionType::Local: UE4SS then requires a userdata
+        // `self` as argument #1 and raises "A function requiring userdata as
+        // param #1 was called without userdata" on every plain call. MTClient
+        // is a namespace, not an object, so opt out.
+        table.set_has_userdata(false);
         table.add_pair("OverlayActive", [](const LuaMadeSimple::Lua& state) -> int {
             const bool active = g_overlay_attached.load();
             MTC_V("MTClient.OverlayActive() -> {}", active);
