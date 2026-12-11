@@ -117,6 +117,8 @@ namespace
     // Cleared until the first successful identity read, so the snapshot carries
     // the name and guid within a frame of the player state existing.
     std::atomic<bool> g_identity_ready{false};
+    std::atomic<bool> g_identity_warned{false};
+    std::atomic<int> g_identity_attempts{0};
     // Lua state that owns __MTCommandDispatch (phase 3). Cleared in on_lua_stop
     // so a hot reload cannot leave the tick calling into a dead state.
     std::atomic<lua_State*> g_lua_state{nullptr};
@@ -527,10 +529,16 @@ namespace
         apply_want_flags(engine);
         // Identity is two cheap reads; a slow cadence covers a reconnect or a
         // map change without polling the pipe for it.
-        if (engine && (!g_identity_ready.load(std::memory_order_acquire)
-                       || (g_ticks.load(std::memory_order_relaxed) % 300) == 0))
+        if (engine)
         {
-            refresh_identity(engine);
+            const bool cold = !g_identity_ready.load(std::memory_order_acquire)
+                              && g_identity_attempts.load(std::memory_order_relaxed) < 5;
+            const bool periodic = (g_ticks.load(std::memory_order_relaxed) % 300) == 0;
+            if (cold || periodic)
+            {
+                g_identity_attempts.fetch_add(1, std::memory_order_relaxed);
+                refresh_identity(engine);
+            }
         }
         // Bumps seq only when a setter ran, so the overlay can tell a fresh
         // snapshot from a repeat without diffing every field.
@@ -583,6 +591,11 @@ namespace
         if (!attach)
         {
             MTC_E("load_overlay: mt_overlay.dll has no mt_overlay_attach export (stale DLL?)");
+            // Unload before returning: Lua maps this same DLL next, and a module
+            // left mapped by the host plus loaded again by Lua installs two DXGI
+            // hooks and two pipe servers in one process.
+            FreeLibrary(g_overlay_module);
+            g_overlay_module = nullptr;
             return false;
         }
         g_overlay_open_url = reinterpret_cast<mt_overlay_open_url_fn>(
@@ -596,6 +609,10 @@ namespace
         {
             MTC_E("load_overlay: API mismatch (dll {} != host {}), not using the direct path",
                   dll_version, MT_API_VERSION);
+            // Same reason as above: leave nothing mapped, or the Lua path loads
+            // a second copy of an already-initialised overlay.
+            FreeLibrary(g_overlay_module);
+            g_overlay_module = nullptr;
             return false;
         }
 
@@ -704,10 +721,37 @@ namespace
     // ── identity (phase 2, item 3) ───────────────────────────────────────────
     // The Players report window needs the local name and character guid for
     // "/tpto <who> <me>"; polling them on the pipe every 10th poll was pure
-    // overhead. Read them here instead, on the game thread, and publish them in
-    // the snapshot. api_url stays Lua's: it comes from config.json, which the
-    // host deliberately does not parse.
+    // overhead. Read them here, on the game thread, and publish them in the
+    // snapshot. api_url stays Lua's: it comes from config.json, which the host
+    // deliberately does not parse.
     constexpr uint64_t kIdentityRefreshTicks = 300;  // ~5 s at 60 fps
+    constexpr int kIdentityColdAttempts = 5;         // then only the slow cadence
+
+    // FGuid is four uint32s and its members are not UPROPERTYs, so there is
+    // nothing to look up by name; GuidToString in Lua reads the same four
+    // fields, so the two paths agree byte for byte.
+    auto read_guid_of(UObject* owner) -> std::string
+    {
+        if (!owner) return {};
+        auto* prop = owner->GetClassPrivate()->FindProperty(FName(STR("CharacterGuid")));
+        auto* struct_prop = prop ? CastField<FStructProperty>(prop) : nullptr;
+        if (!struct_prop) return {};
+
+        UScriptStruct* structure = struct_prop->GetStruct().Get();
+        auto* bytes = static_cast<uint8*>(struct_prop->ContainerPtrToValuePtr<void>(owner));
+        if (!structure || !bytes || structure->GetStructureSize() < 16) return {};
+
+        uint32_t a = 0, b = 0, c = 0, d = 0;
+        std::memcpy(&a, bytes + 0, sizeof(a));
+        std::memcpy(&b, bytes + 4, sizeof(b));
+        std::memcpy(&c, bytes + 8, sizeof(c));
+        std::memcpy(&d, bytes + 12, sizeof(d));
+        if (a == 0 && b == 0 && c == 0 && d == 0) return {};
+
+        char buffer[40]{};
+        std::snprintf(buffer, sizeof(buffer), "%08X%08X%08X%08X", a, b, c, d);
+        return buffer;
+    }
 
     auto refresh_identity(UEngine* engine) -> void
     {
@@ -733,30 +777,10 @@ namespace
             params.return_value.~FString();
         }
 
-        std::string guid;
-        if (auto* prop = ps->GetClassPrivate()->FindProperty(FName(STR("CharacterGuid"))))
-        {
-            auto* struct_prop = CastField<FStructProperty>(prop);
-            if (struct_prop)
-            {
-                UScriptStruct* structure = struct_prop->GetStruct().Get();
-                auto* bytes = static_cast<uint8*>(struct_prop->ContainerPtrToValuePtr<void>(ps));
-                // FGuid is four uint32s and its members are not UPROPERTYs, so
-                // there is nothing to look up by name; GuidToString in Lua reads
-                // the same four fields, so the two paths agree byte for byte.
-                if (structure && bytes && structure->GetStructureSize() >= 16)
-                {
-                    uint32_t a = 0, b = 0, c = 0, d = 0;
-                    std::memcpy(&a, bytes + 0, sizeof(a));
-                    std::memcpy(&b, bytes + 4, sizeof(b));
-                    std::memcpy(&c, bytes + 8, sizeof(c));
-                    std::memcpy(&d, bytes + 12, sizeof(d));
-                    char buffer[40]{};
-                    std::snprintf(buffer, sizeof(buffer), "%08X%08X%08X%08X", a, b, c, d);
-                    guid = buffer;
-                }
-            }
-        }
+        // PlayerState first; some Motor Town builds only carry it on the pawn.
+        std::string guid = read_guid_of(ps);
+        if (guid.empty()) guid = read_guid_of(read_object_prop(pc, STR("Character")));
+        if (guid.empty()) guid = read_guid_of(read_object_prop(pc, STR("Pawn")));
 
         std::lock_guard<std::mutex> lock(g_state_mutex);
         bool changed = false;
@@ -775,6 +799,10 @@ namespace
         {
             g_state_dirty.store(true, std::memory_order_release);
             MTC_V("identity: '{}' guid {}", to_wstring(name), to_wstring(guid));
+        }
+        else if (guid.empty() && !g_identity_warned.exchange(true))
+        {
+            MTC_W("identity: no CharacterGuid on PlayerState or pawn yet");
         }
     }
 

@@ -21,7 +21,7 @@ use std::sync::{Mutex, OnceLock};
 use crate::bridge::Command;
 use crate::log;
 
-pub const MT_API_VERSION: u32 = 1;
+pub const MT_API_VERSION: u32 = 2;
 
 // mt_cmd_kind (client-src/mt_client_api.h)
 pub const MT_CMD_TELEPORT: u32 = 1;

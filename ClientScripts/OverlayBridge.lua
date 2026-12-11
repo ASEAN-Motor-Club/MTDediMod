@@ -169,9 +169,13 @@ end
 -- status, events). Without it every one of them still rides the reply, so the
 -- Lua-only path keeps working unchanged.
 local function HostPushAvailable()
+    -- The table existing is not enough: on an API mismatch the host keeps the
+    -- pipe path while the overlay is not attached, and pushing into a host
+    -- nobody reads would empty the teleport list and the RaceCam status.
     return type(MTClient) == "table"
         and type(MTClient.PushEvent) == "function"
         and type(MTClient.SetTeleportPoints) == "function"
+        and (type(MTClient.OverlayActive) ~= "function" or MTClient.OverlayActive() == true)
 end
 
 local function BuildRequest()
