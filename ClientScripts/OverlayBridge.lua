@@ -267,6 +267,22 @@ local function BuildRequest()
         -- Leave the key out rather than send -1: the DLL shows no distance.
         if distance >= 0 then state.aimed_distance_m = distance end
     end
+    -- The Static props panel needs the points themselves, not the meter. These
+    -- are NOT host channels: the C++ tick carries only the mass sample, so they
+    -- ride the pipe on the same ~500 ms cadence whatever the host is doing.
+    -- Sending null (not omitting) is what clears them: an aim that misses must
+    -- empty the panel's spawn button, not freeze the last good point.
+    if wantsAim and pollCounter % MASS_EVERY_N_POLLS == 0 then
+        local okPts, aimPt, feetPt, hitPt = pcall(SHORTCUTS.GetAimPoints)
+        if okPts then
+            -- json.null, not nil: a nil value drops the key, and a dropped key
+            -- means "unchanged" to the DLL — the panel would keep offering a
+            -- point the crosshair no longer hits.
+            state.aim = aimPt or json.null
+            state.feet = feetPt or json.null
+            state.hit_actor = hitPt or json.null
+        end
+    end
     -- Identity stays Lua's to *read* (a C++ read of it crashed), but with the
     -- host attached it is pushed from PushIdentity on its own timer, so the
     -- request no longer carries it and no round trip is spent on it.
