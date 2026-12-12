@@ -639,10 +639,11 @@ Re-release for test container deployment (no server-side code changes since rc5)
 
 ## Client
 
-### [client/v0.9.0] - 2026-12-10
+### [client/v0.9.0] - 2026-12-12
 
-Unreleased: the previous client release is v0.8.0, so everything the
-direct-call work adds lands in this single version.
+The overlay's commands and state move to a C++ host mod, so the admin panel no
+longer waits on a named-pipe round trip. The pipe remains only for RaceCam, and
+every path falls back to it when the mod is not installed.
 
 #### Added
 - `MotorTownClientMods`: a client-side UE4SS C++ mod that hosts the egui overlay. It owns a command queue and drains it from an engine-tick callback, so teleport, emote and admin chat reach the game through a function call instead of a named-pipe round trip, a JSON encode/parse pair and a 50 ms Lua poll. The C++ tick does nothing until work arrives (one atomic load). The pipe remains only as a fallback path: every command goes through the host queue, and all state — settings, identity, the aim sample, the RaceCam status, the teleport list and Lua events — is published in the snapshot.
