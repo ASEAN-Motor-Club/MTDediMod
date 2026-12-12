@@ -1623,19 +1623,30 @@ fn players_ui(ui: &mut Ui, a: &mut Admin, state: &GameState, work: &mut Work) {
                     note(ui, who);
                 });
             });
-            // Both tabs keep the panel the same height; Moderate scrolls.
-            egui::ScrollArea::vertical()
-                .id_salt("player_tab")
-                .max_height(300.0)
-                .min_scrolled_height(300.0)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if a.tab == 0 {
-                        report_tab(ui, a, kinds);
-                    } else {
+            // One scroller per tab, never two nested: Report owns the scroll
+            // inside its card (the title stays put above it), Moderate scrolls
+            // as a block. Wrapping Report in this ScrollArea as well drew a
+            // second handle 24 px to the right of its own.
+            if a.tab == 0 {
+                let top = ui.cursor().top();
+                report_tab(ui, a, kinds);
+                // Hold the tab at the height Moderate's viewport is. A panel
+                // keeps the place it was given in its first frames, so one that
+                // grows when a report lands is drawn over the panel below it.
+                let used = ui.cursor().top() - top;
+                if used < 300.0 {
+                    ui.add_space(300.0 - used);
+                }
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("player_tab")
+                    .max_height(300.0)
+                    .min_scrolled_height(300.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         moderate_tab(ui, a, me.as_deref(), work);
-                    }
-                });
+                    });
+            }
         });
     });
 }
@@ -1654,7 +1665,9 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
         .inner_margin(Margin::symmetric(12.0, 10.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_min_height(244.0);
+            // 236 + this card's 20 px of margins + the 40 px Parts/Mods row
+            // fills the 300 the tab region is held at (see players_ui).
+            ui.set_min_height(236.0);
             ui.spacing_mut().item_spacing.y = 4.0;
             if a.sel.is_none() {
                 note(ui, "Pick a player to see the same report /check_parts sends to chat.");
@@ -1675,7 +1688,10 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
                     if !doc.subtitle.is_empty() {
                         note(ui, &doc.subtitle);
                     }
-                    egui::ScrollArea::vertical().id_salt("report").max_height(300.0).show(ui, |ui| {
+                    // The card's own scroller — the only one in this tab. The
+                    // 193 is what is left of the tab's 300 after the card, its
+                    // margins and this header.
+                    egui::ScrollArea::vertical().id_salt("report").max_height(193.0).show(ui, |ui| {
                         for section in &doc.sections {
                             if !section.heading.is_empty() {
                                 ui.add_space(6.0);
