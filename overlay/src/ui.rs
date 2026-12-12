@@ -60,6 +60,13 @@ const EMOTES: &[(&str, &str)] = &[
     ("Pointing", "/Pointing"),
 ];
 
+/// Height of the Players panel's two columns. The list caps here and the
+/// report tab is held to the same height, so a longer roster scrolls instead
+/// of making the panel taller and the details card look short beside it.
+const LIST_H: f32 = 340.0;
+/// Report tab region under the Report/Moderate row, same as the list column.
+const TAB_H: f32 = 340.0;
+
 /// Labels in VehicleKey with no asset path: `/spawn <label>` fails for them,
 /// so the Vehicles list leaves them out (Dealership still offers them).
 #[cfg(feature = "admin")]
@@ -1262,6 +1269,8 @@ struct Admin {
     sel: Option<(String, String)>,
     tab: usize,
     kind: usize,
+    /// Report page: one section of the document per page (Summary, Parts, …).
+    page: usize,
     dest: Combo,
     mute_secs: String,
     new_name: String,
@@ -1586,7 +1595,7 @@ fn players_ui(ui: &mut Ui, a: &mut Admin, state: &GameState, work: &mut Work) {
                 note(ui, n);
             }
             let needle = a.filter.to_lowercase();
-            egui::ScrollArea::vertical().id_salt("players").max_height(340.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("players").max_height(LIST_H).show(ui, |ui| {
                 ui.set_width(180.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let mut rows: Vec<(String, String)> = Vec::new();
@@ -1630,18 +1639,19 @@ fn players_ui(ui: &mut Ui, a: &mut Admin, state: &GameState, work: &mut Work) {
             if a.tab == 0 {
                 let top = ui.cursor().top();
                 report_tab(ui, a, kinds);
-                // Hold the tab at the height Moderate's viewport is. A panel
+                // Hold the tab at the height Moderate's viewport is, which is
+                // also the player list's cap. A panel
                 // keeps the place it was given in its first frames, so one that
                 // grows when a report lands is drawn over the panel below it.
                 let used = ui.cursor().top() - top;
-                if used < 300.0 {
-                    ui.add_space(300.0 - used);
+                if used < TAB_H {
+                    ui.add_space(TAB_H - used);
                 }
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("player_tab")
-                    .max_height(300.0)
-                    .min_scrolled_height(300.0)
+                    .max_height(TAB_H)
+                    .min_scrolled_height(TAB_H)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         moderate_tab(ui, a, me.as_deref(), work);
@@ -1654,7 +1664,10 @@ fn players_ui(ui: &mut Ui, a: &mut Admin, state: &GameState, work: &mut Work) {
 #[cfg(feature = "admin")]
 fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
     if let Some(k) = seg(ui, &["Parts", "Mods"], a.kind, false) {
-        a.kind = k;
+        if a.kind != k {
+            a.kind = k;
+            a.page = 0;
+        }
         if let Some((guid, name)) = &a.sel {
             report::fetch(guid, name, kinds[k]);
         }
@@ -1665,9 +1678,10 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
         .inner_margin(Margin::symmetric(12.0, 10.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // 236 + this card's 20 px of margins + the 40 px Parts/Mods row
-            // fills the 300 the tab region is held at (see players_ui).
-            ui.set_min_height(236.0);
+            // 280 + this card's 20 px of margins + the Parts/Mods row fills the
+            // TAB_H the tab region is held at (see players_ui), so a one-line
+            // state is as tall as a full page.
+            ui.set_min_height(280.0);
             ui.spacing_mut().item_spacing.y = 4.0;
             if a.sel.is_none() {
                 note(ui, "Pick a player to see the same report /check_parts sends to chat.");
@@ -1684,15 +1698,30 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
                 }
                 report::Report::Loaded(who, doc) => {
                     let title = if doc.title.is_empty() { who } else { doc.title };
-                    ui.label(RichText::new(title).size(16.0).color(INK));
+                    // One section per page: the summary is its own page instead
+                    // of scrolling away above the parts list.
+                    let pages = doc.sections.len().max(1);
+                    let page = a.page.min(pages - 1);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(title).size(16.0).color(INK));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if btn(ui, "›", Kind::Plain, page + 1 < pages, 26.0) {
+                                a.page = page + 1;
+                            }
+                            note(ui, &format!("{}/{}", page + 1, pages));
+                            if btn(ui, "‹", Kind::Plain, page > 0, 26.0) {
+                                a.page = page.saturating_sub(1);
+                            }
+                        });
+                    });
                     if !doc.subtitle.is_empty() {
                         note(ui, &doc.subtitle);
                     }
-                    // The card's own scroller — the only one in this tab. The
-                    // 193 is what is left of the tab's 300 after the card, its
-                    // margins and this header.
-                    egui::ScrollArea::vertical().id_salt("report").max_height(193.0).show(ui, |ui| {
-                        for section in &doc.sections {
+                    // The card's own scroller — the only one in this tab — and
+                    // only inside the page, so the pager stays put.
+                    egui::ScrollArea::vertical().id_salt("report").max_height(236.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if let Some(section) = doc.sections.get(page) {
                             if !section.heading.is_empty() {
                                 ui.add_space(6.0);
                                 ui.label(RichText::new(section.heading.as_str()).color(ACCENT));
@@ -1701,12 +1730,13 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
                                 ui.label(RichText::new(line.as_str()).monospace().color(INK));
                             }
                         }
-                        if !doc.footer.is_empty() {
+                        if page + 1 == pages && !doc.footer.is_empty() {
                             ui.add_space(6.0);
                             note(ui, &doc.footer);
                         }
                     });
                 }
+
             }
         });
 }
