@@ -520,6 +520,12 @@ namespace
         else
         {
             apply_cursor_visible(false, engine);
+            // The overlay just hid its windows. Lua flushes pending config.json
+            // writes on this event, so a slider change made just before closing
+            // the panel (or quitting) is not lost to the debounce.
+            mt_cmd closed{};
+            closed.kind = MT_CMD_MENU_CLOSED;
+            dispatch_to_lua(closed);
         }
 
         // MT_WANT_AIM drives the 100 ms aim trace in phase 2b.
@@ -1219,7 +1225,9 @@ public:
         table.add_pair("Enqueue", [](const LuaMadeSimple::Lua& state) -> int {
             // MTClient.Enqueue(kind, str, num) — for Lua code that wants the
             // direct path without going through the overlay.
-            if (state.get_stack_size() < 4)
+            // Three arguments, no self: this checked for four while the table
+            // still pushed userdata-bound functions, so it always threw.
+            if (state.get_stack_size() < 3)
             {
                 state.throw_error("MTClient.Enqueue(kind, str, num)");
                 return 0;

@@ -455,6 +455,7 @@ local KIND = {
     SET_RIGHT_CLICK = 13,
     LUA_EVENT = 14,
     SAMPLE_AIM = 15,
+    MENU_CLOSED = 16,
 }
 
 local KIND_NAMES = {
@@ -489,6 +490,13 @@ local function HostCommandDispatch(kind, text, num)
             else
                 handler(text)
             end
+        end
+        return 0
+    end
+    -- The panel just closed: write any debounced config change now.
+    if kind == KIND.MENU_CLOSED then
+        if SHORTCUTS and type(SHORTCUTS.FlushConfig) == "function" then
+            pcall(SHORTCUTS.FlushConfig)
         end
         return 0
     end
@@ -561,7 +569,9 @@ function M.Init(shortcutsApi)
     -- Identity and the API base go over first: they are read here, published in
     -- the snapshot, and never polled again. A non-blocking timer keeps them
     -- fresh across a CharacterRestart or a config edit.
-    PushIdentity()
+    -- pcall: SelfGuid reads PlayerState, which can be valid but not ready this
+    -- early; an error here would abort the rest of Init (pipe, console commands).
+    pcall(PushIdentity)
     LoopInGameThreadWithDelay(IDENTITY_PUSH_MS, function()
         pcall(PushIdentity)
         return true

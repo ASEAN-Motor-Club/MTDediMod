@@ -39,7 +39,8 @@ typedef enum
     MT_CMD_SET_ORIGIN,           /* str */
     MT_CMD_SET_RIGHT_CLICK,      /* str */
     MT_CMD_LUA_EVENT,            /* str = "racecam_open" | ... */
-    MT_CMD_SAMPLE_AIM            /* host -> Lua: run the centre trace now */
+    MT_CMD_SAMPLE_AIM,           /* host -> Lua: run the centre trace now */
+    MT_CMD_MENU_CLOSED           /* host -> Lua: the overlay hid its windows */
 } mt_cmd_kind;
 
 typedef struct

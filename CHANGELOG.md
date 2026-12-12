@@ -659,13 +659,26 @@ direct-call work adds lands in this single version.
 - `on_lua_stop` disconnects the dispatch pointer, so a hot reload cannot leave the tick calling into a torn-down `lua_State`.
 - The three remaining reply-only values moved into the host snapshot: the RaceCam status blob (`MTClient.SetRaceCamStatus`), the teleport point list (`MTClient.SetTeleportPoints`) and Lua→overlay events (`MTClient.PushEvent`, drained by the overlay each frame with a sequence number so nothing is missed and nothing repeats). `MT_API_VERSION` is now 2; the size asserts on both sides moved to 2400 bytes.
 
+#### Fixed (in-game and review rounds)
+- **The six settings, the guid and the aim sample never worked over the host.** `LuaMadeSimple`'s `get_string` / `get_number` / `get_integer` *remove* the stack slot they read, so `SetSetting(name, value)` consumed the name first and then looked for the value in an already-removed slot: every call failed validation, the host stayed unseeded, and the Impulse panel opened with no mode, direction, origin or right-click selection and a strength of 0. `SetAim` read the distance as the mass, `SetIdentity` always sent an empty guid, `PushEvent` and `Enqueue` were off by one. All of them read their arguments highest index first now.
+- `MTClient` was registered into UE4SS's shared `main_lua` state instead of the calling mod's state, so `OverlayBridge` never saw the table.
+- A `LuaMadeSimple` table defaults to `m_has_userdata = true`, which pushes functions as `LuaFunctionType::Local`; every `MTClient.X()` call then raised "requires userdata as param #1". `set_has_userdata(false)` makes the table a plain namespace.
+- The C++ identity read is removed: a `FString` returned through `ProcessEvent` is not ours to destroy, and the guid struct property never resolved. Identity stays Lua's and is pushed with `MTClient.SetIdentity`.
+- `load_overlay` no longer calls `FreeLibrary` on a refused attach — `DllMain` has already installed the DXGI hook and started the pipe thread. `MTClient.OverlayLoaded()` lets the bridge skip a redundant `package.loadlib`.
+- `mt_overlay_attach` returns `0` on every refusal and the version only on success, so a half-attached host cannot look healthy.
+- `SampleAimNow` was called before its declaration, which broke the no-host fallback on every tenth poll.
+- The RaceCam gate ignored `enableRaceCam`, so an admin with RaceCam disabled still opened and polled the pipe.
+- `config.json` was written once per frame while dragging a slider. Writes now use `RetriggerableExecuteInGameThreadWithDelay` (500 ms after the last change) and flush when the panel closes, and the getters read a pending value first so the impulse force, the right-click action and the cycle key use the value the slider shows.
+- The per-tick queries (`OverlayActive`, `WantsVisible`, `WantsAim`) logged every call — 1,500 lines in two minutes. They are silent, `OverlayBridge` memoises the probes, and `publish_state` / `SetAim` log only on change.
+- RaceCam's "Dropped Files" list is re-sent to a freshly connected Lua state, so a hot reload no longer leaves the panel empty.
+
 #### Changed
 - Cursor visibility has one owner: the overlay pushes `MT_WANT_VISIBLE`, the tick sets `bShowMouseCursor` on change, and Lua's poll no longer writes it while the host owns the overlay (two writers could disagree for a frame).
 - Verbose tracing is a `MT_CLIENT_VERBOSE_LOG` CMake option, OFF by default (`MT_CLIENT_VERBOSE=1` at configure time turns it on for a debug build). It never touches UE4SS's global log level, which every other mod shares.
 - The player's controller is resolved by walking `engine → GameViewport → World → OwningGameInstance → LocalPlayers[0] → PlayerController` instead of `UObjectGlobals::FindFirstOf`, which scans the whole GUObjectArray (~110 ms over 1.16M objects) on the game thread for every command and every cursor change.
 - The RaceCam inbox `read_dir` moved to its own thread with a cached, change-detected list, so building a pipe reply can no longer stall the game thread on a slow disk or a large inbox.
 - Local packages are named `MotorTownClientMod-<ver>-dev.<sha>.<YYYYMMDD-HHMM>-<variant>.zip` (`.#package-client-all-dev`), so a test build cannot be mistaken for a published release.
-- One owner for the impulse settings: the C++ host owns the runtime value, and the admin panel, the keybinds and Lua all read the same number. `config.json` remains the persistence layer and is still written only by Lua's `ModConfig` — a single writer, so a lost-update race between the two paths is impossible.
+- One value for the impulse settings: the C++ host owns the runtime value, and the admin panel, the keybinds and Lua all read the same number (Lua's getters see a pending change immediately). `config.json` remains the persistence layer and is still written only by Lua's `ModConfig` — a single writer, so a lost-update race between the two paths is impossible.
 - `Shortcuts.lua` pushes every persisted setting into the host at load and on each write, and re-seeds on `OverlayBridge.Init` because a hot reload can load `Shortcuts` before `MTClient` exists. Without the host installed it is a no-op and the Lua path is unchanged.
 - The settings commands (`MT_CMD_SET_*`) are now handled on the host's tick drain, so an overlay that enqueues them directly gets the same validation as the Lua path.
 - The state snapshot bumps `seq` only when a setter ran, so the overlay can tell a new snapshot from a repeat without diffing every field.
