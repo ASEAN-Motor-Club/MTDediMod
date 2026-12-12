@@ -311,10 +311,9 @@ impl Panels {
             self.styled = true;
             install_style(ctx);
         }
-        let (state, connected): (GameState, bool) = match bridge::SHARED.lock() {
-            Ok(s) => (s.state.clone(), s.connected),
-            Err(_) => return,
-        };
+        let (state, connected): (GameState, bool) = bridge::snapshot();
+        // Keep the host's aim trace alive while a pinned Impulse panel is up.
+        crate::set_pinned_aim(self.pinned_aim_visible());
         let screen = ctx.screen_rect();
         if !self.started {
             self.started = true;
@@ -383,6 +382,22 @@ impl Panels {
     /// the frame must still be drawn, but none of it takes input.
     pub fn draws_when_closed(&self) -> bool {
         !admin_on() && self.pinned.iter().any(|p| self.is_open(*p))
+    }
+
+    /// True when the Impulse panel is pinned and still drawing with the overlay
+    /// closed. Only that combination needs the aim trace while closed, and only
+    /// the draw path knows it, so it is reported up to `lib::set_pinned_aim`.
+    pub fn pinned_aim_visible(&self) -> bool {
+        #[cfg(feature = "admin")]
+        {
+            !admin_on()
+                && self.pinned.iter().any(|p| *p == P::Impulse)
+                && self.is_open(P::Impulse)
+        }
+        #[cfg(not(feature = "admin"))]
+        {
+            false
+        }
     }
 
     fn is_open(&self, p: P) -> bool {

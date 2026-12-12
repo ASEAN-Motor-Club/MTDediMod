@@ -36,3 +36,7 @@ symbols/
 symbols-client/
 symbols-archive/
 overlay/target-player/
+
+# Local packaging output (dev artifacts, never committed)
+MotorTownClientMod-*.zip
+package-client-*/

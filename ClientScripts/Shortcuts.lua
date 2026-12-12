@@ -2,6 +2,63 @@
 ---Reads shortcut config from ModConfig and registers keyboard/gamepad binds
 
 local config = require("ModConfig")
+
+-- config.json writes are debounced. Dragging an impulse slider used to produce
+-- one file write per frame; the runtime value is already live (the host owns it),
+-- so only the flush waits. 500 ms after the last change, one write per key.
+local PERSIST_FLUSH_MS = 500
+-- UE4SS allocates delayed-action handles from ONE counter shared by every mod,
+-- and RetriggerableExecuteInGameThreadWithDelay matches on the handle alone
+-- without checking the owner. A hard-coded number would eventually collide with
+-- another mod's timer and either steal its period or lose our save.
+local PERSIST_HANDLE = nil
+do
+    local okHandle, handle = pcall(MakeActionHandle)
+    if okHandle and type(handle) == "number" then PERSIST_HANDLE = handle end
+end
+local pendingPersist = {}
+local persistDirty = false
+
+local function FlushPersist()
+    persistDirty = false
+    local pending = pendingPersist
+    pendingPersist = {}
+    for key, value in pairs(pending) do
+        pcall(config.SetModConfig, key, value)
+    end
+end
+
+local persistRetriggerWarned = false
+
+local function PersistSoon(key, value)
+    pendingPersist[key] = value
+    persistDirty = true
+    -- Retriggerable: each change pushes the flush 500 ms out again, so a slider
+    -- drag writes once, at the end. No polling loop.
+    if PERSIST_HANDLE ~= nil then
+        local ok, err = pcall(RetriggerableExecuteInGameThreadWithDelay, PERSIST_HANDLE,
+                              PERSIST_FLUSH_MS, FlushPersist)
+        if ok then return end
+        if not persistRetriggerWarned then
+            persistRetriggerWarned = true
+            -- Say it once: without the retrigger a change is saved only by the
+            -- menu-close flush, which a keybind change never triggers.
+            LogOutput("WARN", "[Shortcuts] debounced save unavailable (%s); writing config.json immediately",
+                      tostring(err))
+        end
+    end
+    -- Fallback: write now rather than risk losing the change.
+    FlushPersist()
+end
+
+--- Read a setting, preferring a not-yet-flushed value. The getters below feed the
+--- actions (impulse force, right-click action, cycle key), so reading only the
+--- config would use the pre-drag value for up to a flush interval.
+local function Cfg(key)
+    local pending = pendingPersist[key]
+    if pending ~= nil then return pending end
+    return config.GetModConfig(key)
+end
 local UEHelpers = require("UEHelpers")
 local teleportManager = require("TeleportManager")
 local vehicleManager = require("VehicleManager")
@@ -39,7 +96,7 @@ local KMH_TO_CMS = 100000.0 / 3600.0
 ---Current impulse mode: "raw" (send the number as-is) or "speed" (mass-scaled)
 ---@return string
 local function GetImpulseMode()
-    local m = config.GetModConfig("impulseMode")
+    local m = Cfg("impulseMode")
     if m == "speed" then return "speed" end
     return "raw"
 end
@@ -47,7 +104,7 @@ end
 ---Current target speed change in km/h (speed mode only)
 ---@return number
 local function GetSpeedKmh()
-    local v = config.GetModConfig("impulseSpeedKmh")
+    local v = Cfg("impulseSpeedKmh")
     if type(v) ~= "number" then return DEFAULT_SPEED_KMH end
     if v < SPEED_MIN_KMH then return SPEED_MIN_KMH end
     if v > SPEED_MAX_KMH then return SPEED_MAX_KMH end
@@ -57,7 +114,7 @@ end
 ---Current impulse strength from config, clamped to a sane range
 ---@return number
 local function GetImpulseStrength()
-    local v = config.GetModConfig("impulseStrength")
+    local v = Cfg("impulseStrength")
     if type(v) ~= "number" then return DEFAULT_IMPULSE_STRENGTH end
     if v < IMPULSE_MIN then return IMPULSE_MIN end
     if v > IMPULSE_MAX then return IMPULSE_MAX end
@@ -77,7 +134,7 @@ local function IsRightClickAction(a)
 end
 
 local function GetRightClickAction()
-    local a = config.GetModConfig("rightClickAction")
+    local a = Cfg("rightClickAction")
     if type(a) ~= "string" then return "despawn" end
     a = string.lower(a)
     if IsRightClickAction(a) then return a end
@@ -93,7 +150,8 @@ local function CycleRightClickAction()
         if v == cur then idx = i end
     end
     local nxt = RIGHT_CLICK_ACTIONS[(idx % #RIGHT_CLICK_ACTIONS) + 1]
-    config.SetModConfig("rightClickAction", nxt)
+    PersistSoon("rightClickAction", nxt)
+    PushSetting("right_click", nxt)
     return nxt
 end
 
@@ -101,7 +159,7 @@ end
 ---the aim ray) or "up" (straight up)
 ---@return string
 local function GetImpulseDirectionMode()
-    local m = config.GetModConfig("impulseDirection")
+    local m = Cfg("impulseDirection")
     if m == "ray" or m == "up" then return m end
     return "angled"
 end
@@ -109,7 +167,7 @@ end
 ---Where the impulse is applied: "impact" (raycast hit point) or "com" (center of mass)
 ---@return string
 local function GetImpulseOriginMode()
-    local m = config.GetModConfig("impulseOrigin")
+    local m = Cfg("impulseOrigin")
     if m == "com" then return m end
     return "impact"
 end
@@ -245,43 +303,74 @@ local function GetImpulseRelativeLocation(actor, root, hitResult)
     }, "impact"
 end
 
+--- Push one setting into the C++ host (phase 2). The host owns the value the
+--- overlay panel reads, while config.json stays the persistence layer and is
+--- written only here — one writer, no lost settings. No-op without the host,
+--- so the Lua path keeps working when MotorTownClientMods is not installed.
+local function PushSetting(name, value)
+    if type(MTClient) ~= "table" or type(MTClient.SetSetting) ~= "function" then return false end
+    local ok = pcall(MTClient.SetSetting, name, value)
+    return ok == true
+end
+
+--- Seed the host with every persisted setting. Called at load and again from
+--- OverlayBridge.Init: on a hot reload this module can run before the C++ mod
+--- has registered MTClient, and a silently unseeded host would show defaults.
+---@return boolean true when the host was available
+local function SeedHostSettings()
+    if type(MTClient) ~= "table" or type(MTClient.SetSetting) ~= "function" then return false end
+    PushSetting("impulse_mode", GetImpulseMode())
+    PushSetting("impulse_strength", GetImpulseStrength())
+    PushSetting("speed_kmh", GetSpeedKmh())
+    PushSetting("direction", GetImpulseDirectionMode())
+    PushSetting("origin", GetImpulseOriginMode())
+    PushSetting("right_click", GetRightClickAction())
+    return true
+end
+
 --- Setters for the egui admin panel. Each writes config.json immediately so
 --- the next key press or bridge poll sees the new value.
 local function SetImpulseStrength(n)
     local v = ClampImpulse(n)
     if not v then return false end
-    config.SetModConfig("impulseStrength", v)
+    PersistSoon("impulseStrength", v)
+    PushSetting("impulse_strength", v)
     return true
 end
 
 local function SetSpeedKmh(n)
     local v = ClampSpeed(n)
     if not v then return false end
-    config.SetModConfig("impulseSpeedKmh", v)
+    PersistSoon("impulseSpeedKmh", v)
+    PushSetting("speed_kmh", v)
     return true
 end
 
 local function SetImpulseMode(mode)
     if mode ~= "raw" and mode ~= "speed" then return false end
-    config.SetModConfig("impulseMode", mode)
+    PersistSoon("impulseMode", mode)
+    PushSetting("impulse_mode", mode)
     return true
 end
 
 local function SetImpulseDirectionMode(mode)
     if mode ~= "angled" and mode ~= "ray" and mode ~= "up" then return false end
-    config.SetModConfig("impulseDirection", mode)
+    PersistSoon("impulseDirection", mode)
+    PushSetting("direction", mode)
     return true
 end
 
 local function SetImpulseOriginMode(mode)
     if mode ~= "impact" and mode ~= "com" then return false end
-    config.SetModConfig("impulseOrigin", mode)
+    PersistSoon("impulseOrigin", mode)
+    PushSetting("origin", mode)
     return true
 end
 
 local function SetRightClickAction(action)
     if not IsRightClickAction(action) then return false end
-    config.SetModConfig("rightClickAction", action)
+    PersistSoon("rightClickAction", action)
+    PushSetting("right_click", action)
     return true
 end
 
@@ -1076,6 +1165,11 @@ return {
     SetImpulseDirectionMode = SetImpulseDirectionMode,
     SetImpulseOriginMode = SetImpulseOriginMode,
     SetRightClickAction = SetRightClickAction,
+    SeedHostSettings = SeedHostSettings,
+    -- Flush pending config writes now: called when the admin panel closes and on
+    -- a menu-close event from the host, so a change made just before quitting is
+    -- not lost.
+    FlushConfig = FlushPersist,
 
     ImpulseAimed = TriggerImpulseAimed,
     DespawnAimed = TriggerDespawnAimed,
