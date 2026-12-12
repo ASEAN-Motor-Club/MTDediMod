@@ -180,6 +180,7 @@ local function LoadWebserver()
     -- Asset management
     server.registerHandler("/assets/spawn", "POST", assetManager.HandleSpawnActor)
     server.registerHandler("/assets/despawn", "POST", assetManager.HandleDespawnActor)
+    server.registerHandler("/assets/transform", "POST", assetManager.HandleTransformActor)
 
     -- UI management
     server.registerHandler("/messages/popup", "POST", widgetManager.HandleShowPopupMessage)

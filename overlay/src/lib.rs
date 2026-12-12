@@ -23,6 +23,10 @@ mod painter;
 #[cfg(feature = "admin")]
 mod catalog;
 #[cfg(feature = "admin")]
+mod objects;
+#[cfg(feature = "admin")]
+mod props;
+#[cfg(feature = "admin")]
 mod report;
 mod teleports;
 mod ui;

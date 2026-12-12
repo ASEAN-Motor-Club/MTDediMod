@@ -27,6 +27,10 @@ use crate::bridge::{self, Command, GameState};
 #[cfg(feature = "admin")]
 use crate::catalog;
 #[cfg(feature = "admin")]
+use crate::objects;
+#[cfg(feature = "admin")]
+use crate::props;
+#[cfg(feature = "admin")]
 use crate::report;
 use crate::{layout, teleports};
 
@@ -65,51 +69,6 @@ const EMOTES: &[(&str, &str)] = &[
 #[cfg(feature = "admin")]
 const NO_ASSET: &[&str] = &["Brutus Fire Engine", "Conter Lead", "Conter Rear", "Crany"];
 
-/// `/spawn_object <alias>` (amc-backend spawnable_objects.py): alias, label, category.
-#[cfg(feature = "admin")]
-const OBJECTS: &[(&str, &str, &str)] = &[
-    ("engine_crane", "Engine crane (engine hoist)", "Garage equipment"),
-    ("engine_stand", "Engine stand", "Garage equipment"),
-    ("mechanic_lift", "Mechanic vehicle lift", "Garage equipment"),
-    ("tire_changer", "Tire changer", "Garage equipment"),
-    ("wheel_balancer", "Wheel balancer", "Garage equipment"),
-    ("tool_cart", "Tool cart", "Garage equipment"),
-    ("tool_cabinet", "Tool cabinet", "Garage equipment"),
-    ("work_bench", "Work bench", "Garage equipment"),
-    ("air_compressor", "Air compressor", "Garage equipment"),
-    ("lift_tool", "Lift tool", "Garage equipment"),
-    ("oil_drum", "Oil drum", "Garage props"),
-    ("tire_stack", "Tire stack", "Garage props"),
-    ("tire_rack", "Tire rack", "Garage props"),
-    ("parts_shelf", "Parts shelf", "Garage props"),
-    ("toolbox", "Toolbox", "Garage props"),
-    ("jerry_can", "Jerry can", "Garage props"),
-    ("traffic_cone", "Traffic cone", "Road and site"),
-    ("barrier", "Barrier", "Road and site"),
-    ("water_barrier", "Water-filled barrier", "Road and site"),
-    ("road_sign", "Road sign", "Road and site"),
-    ("pallet", "Pallet", "Road and site"),
-    ("container", "Shipping container", "Road and site"),
-    ("floodlight", "Floodlight", "Road and site"),
-    ("portable_toilet", "Portable toilet", "Road and site"),
-    ("fence", "Fence panel", "Road and site"),
-    ("sofa", "Sofa", "Furniture"),
-    ("office_chair", "Office chair", "Furniture"),
-    ("desk", "Desk", "Furniture"),
-    ("locker", "Locker", "Furniture"),
-    ("vending_machine", "Vending machine", "Furniture"),
-    ("water_cooler", "Water cooler", "Furniture"),
-    ("tv_stand", "TV stand", "Furniture"),
-    ("plant_pot", "Plant pot", "Furniture"),
-    ("garage_door", "Garage door", "Building parts"),
-    ("roller_shutter", "Roller shutter", "Building parts"),
-    ("wall_panel", "Wall panel", "Building parts"),
-    ("ramp", "Ramp", "Building parts"),
-    ("stairs", "Stairs", "Building parts"),
-    ("light_post", "Light post", "Building parts"),
-    ("neon_sign", "Neon sign", "Building parts"),
-];
-
 // ---------------------------------------------------------------- panels
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -120,6 +79,10 @@ enum P {
     RaceCam,
     #[cfg(feature = "admin")]
     Build,
+    /// `/spawn_object`: pick a prop, see it, spawn it, then move/scale/delete
+    /// the one under the crosshair.
+    #[cfg(feature = "admin")]
+    Props,
     #[cfg(feature = "admin")]
     Vehicles,
     #[cfg(feature = "admin")]
@@ -170,6 +133,19 @@ fn def(p: P) -> Def {
         P::RaceCam => d("racecam", "RaceCam", "🎥", 290.0, 230.0, Col::Left, Some(P::Impulse), false),
         #[cfg(feature = "admin")]
         P::Build => d("build", "World builder", "🏠", 360.0, 830.0, Col::Right, None, true),
+        // Wide, so it takes the centre column and is opened from the dock
+        // rather than fighting the panels that are already there.
+        #[cfg(feature = "admin")]
+        P::Props => d(
+            "props",
+            "Static props",
+            "🧰",
+            props::BODY_WIDTH + 28.0,
+            760.0,
+            Col::Centre,
+            None,
+            false,
+        ),
         #[cfg(feature = "admin")]
         P::Vehicles => d("vehicles", "Vehicles", "🚗", 320.0, 330.0, Col::Centre, Some(P::Players), true),
         #[cfg(feature = "admin")]
@@ -193,6 +169,7 @@ const DOCK: &[P] = &[
     P::Impulse,
     P::RaceCam,
     P::Build,
+    P::Props,
     P::Vehicles,
     P::Players,
     P::Teleport,
@@ -205,6 +182,7 @@ const ORDER: &[P] = &[
     P::Impulse,
     P::Build,
     P::Players,
+    P::Props,
     P::RaceCam,
     P::Vehicles,
     P::Log,
@@ -576,6 +554,8 @@ impl Panels {
                                 P::RaceCam => racecam_ui(ui, state, work),
                                 #[cfg(feature = "admin")]
                                 P::Build => build_ui(ui, &mut admin, work),
+                                #[cfg(feature = "admin")]
+                                P::Props => props_ui(ui, state, &mut admin, work),
                                 #[cfg(feature = "admin")]
                                 P::Vehicles => vehicles_ui(ui, &mut admin, work),
                                 #[cfg(feature = "admin")]
@@ -1251,8 +1231,9 @@ struct Admin {
     pump: String,
     asset: String,
     dealer: Combo,
-    object: Combo,
     display: String,
+    // Static props
+    props: props::PropsPanel,
     // Vehicles
     model: Combo,
     vehicle_id: String,
@@ -1403,9 +1384,31 @@ fn labels() -> (Vec<String>, Option<String>) {
 }
 
 #[cfg(feature = "admin")]
+fn props_ui(ui: &mut Ui, state: &GameState, a: &mut Admin, work: &mut Work) {
+    // The panel works in game cm throughout.
+    let cm = |p: Option<bridge::Point>| p.map(bridge::Point::cm);
+    // The object under the crosshair comes from the backend's list of spawns:
+    // its id, and the transform as the backend has it.
+    let target = objects::target(
+        state.hit_actor.map(|p| [p.x, p.y, p.z]),
+        state.feet.map(|p| [p.x, p.y, p.z]),
+    );
+    let mut lines: Vec<String> = Vec::new();
+    a.props
+        .ui(ui, cm(state.aim), cm(state.feet), target.as_ref(), &mut lines);
+    for line in lines {
+        work.out.push(Command::Chat(line));
+    }
+}
+
+#[cfg(feature = "admin")]
 fn build_ui(ui: &mut Ui, a: &mut Admin, work: &mut Work) {
     heading(ui, "Place at my position");
-    if let Some(i) = seg(ui, &["Garage", "Dealership", "Fuel pump", "Object"], a.place, true) {
+    // Objects moved to their own panel (Static props), which also previews them
+    // and can move/scale/delete what is already placed. Keep `place` inside the
+    // three that remain: it is persisted per session and 3 used to be Object.
+    a.place = a.place.min(2);
+    if let Some(i) = seg(ui, &["Garage", "Dealership", "Fuel pump"], a.place, true) {
         a.place = i;
     }
     let (labels, label_note) = labels();
@@ -1431,27 +1434,11 @@ fn build_ui(ui: &mut Ui, a: &mut Admin, work: &mut Work) {
             let cmd = a.dealer.picked.and_then(|i| labels.get(i)).map(|l| format!("/spawn_dealership {l}"));
             ("Place dealership here", cmd)
         }
-        2 => {
+        _ => {
             note(ui, "Fuel pump name");
             field(ui, &mut a.pump, "e.g. harbor_pump", f32::INFINITY);
             let name = a.pump.trim();
             ("Place fuel pump here", (!name.is_empty()).then(|| format!("/spawn_fuel_pump {name}")))
-        }
-        _ => {
-            note(ui, "Object (40 garage props and fittings)");
-            let items: Vec<Item> = OBJECTS.iter().map(|(alias, label, group)| Item { label, hint: alias, group }).collect();
-            combo(ui, "object", &mut a.object, &items, "Search objects", f32::INFINITY, work);
-            egui::CollapsingHeader::new(RichText::new("Raw asset path instead").size(13.0).color(DIM))
-                .id_salt("raw_asset")
-                .show(ui, |ui| {
-                    field(ui, &mut a.asset, "/Game/…/BP_Thing.BP_Thing_C", f32::INFINITY);
-                });
-            let path = a.asset.trim();
-            if !path.is_empty() {
-                ("Spawn asset here", Some(format!("/spawn_asset {path}")))
-            } else {
-                ("Place object here", a.object.picked.map(|i| format!("/spawn_object {}", OBJECTS[i].0)))
-            }
         }
     };
     if btn(ui, button, Kind::Go, cmd.is_some(), f32::INFINITY) {
@@ -1459,8 +1446,24 @@ fn build_ui(ui: &mut Ui, a: &mut Admin, work: &mut Work) {
             work.out.push(Command::Chat(cmd.clone()));
         }
     }
-    let placeholder = ["", "/spawn_dealership <pick a vehicle>", "/spawn_fuel_pump <name>", "/spawn_object <pick an object>"];
-    sends(ui, cmd.as_deref().unwrap_or(placeholder[a.place.min(3)]));
+    let placeholder = ["", "/spawn_dealership <pick a vehicle>", "/spawn_fuel_pump <name>"];
+    sends(ui, cmd.as_deref().unwrap_or(placeholder[a.place.min(2)]));
+
+    // A raw blueprint path is not one of the object aliases, so it stays here
+    // rather than moving with them: `/spawn_asset` spawns any world asset.
+    egui::CollapsingHeader::new(RichText::new("Spawn a raw asset path instead").size(13.0).color(DIM))
+        .id_salt("raw_asset")
+        .show(ui, |ui| {
+            field(ui, &mut a.asset, "/Game/…/BP_Thing.BP_Thing_C", f32::INFINITY);
+            let path = a.asset.trim();
+            let cmd = (!path.is_empty()).then(|| format!("/spawn_asset {path}"));
+            if btn(ui, "Spawn asset here", Kind::Go, cmd.is_some(), f32::INFINITY) {
+                if let Some(cmd) = cmd.clone() {
+                    work.out.push(Command::Chat(cmd));
+                }
+            }
+            sends(ui, cmd.as_deref().unwrap_or("/spawn_asset <path>"));
+        });
     ui.separator();
 
     heading(ui, "Remove near me (within 10 m)");
