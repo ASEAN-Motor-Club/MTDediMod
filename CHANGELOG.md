@@ -645,6 +645,30 @@ Re-release for test container deployment (no server-side code changes since rc5)
 
 ## Client
 
+### [client/v0.9.1] - 2026-12-12
+
+Players panel fixes: the report no longer draws two scrollbars, its sections are
+tabs instead of one long scroll, and both columns are the same height.
+
+#### Fixed
+- `players_ui`/`report_tab`: the Report tab wrapped its body in a `ScrollArea`
+  and the report card put the document in a second one, so the panel drew two
+  vertical handles 24 px apart (one reporting an almost-full thumb). The report
+  now renders straight into the column and the card owns the only scroller.
+- The Players panel kept the position it was given in its first frames, so a
+  report landing after the panel opened grew the window over the Vehicles panel
+  below it. The card now fills a fixed `TAB_H` region, and the panel height no
+  longer depends on how long the report or the roster is.
+
+#### Changed
+- Report sections are tabs: **Summary | Parts | Mods** replaces the single
+  scrolling document. Summary is the document's first section in either mode, so
+  it needs no fetch; Parts and Mods are the backend's `mode=parts|mods` and
+  refetch on switch. Title and subtitle stay pinned above the tab's scroller.
+- The player list caps at `LIST_H` (340) and the report region is held to the
+  same height, so a long roster scrolls inside its cap and the details card is
+  as tall as the list beside it.
+
 ### [client/v0.9.0] - 2026-12-12
 
 The overlay's commands and state move to a C++ host mod, so the admin panel no
