@@ -49,12 +49,22 @@ local overlayVisible = false
 
 -- The overlay raises MT_WANT_VISIBLE while a panel is open, and the C++ tick can
 -- report it, so a panel's own visibility no longer costs a pipe round trip.
+local visibleCache, visibleCacheAge = nil, 100
 local function HostVisible()
+    if visibleCache ~= nil and visibleCacheAge < 5 then
+        visibleCacheAge = visibleCacheAge + 1
+        return visibleCache
+    end
+    visibleCacheAge = 0
     if type(MTClient) == "table" and type(MTClient.WantsVisible) == "function" then
         local ok, flag = pcall(MTClient.WantsVisible)
-        if ok and flag ~= nil then return flag == true end
+        if ok and flag ~= nil then
+            visibleCache = flag == true
+            return visibleCache
+        end
     end
-    return overlayVisible
+    visibleCache = overlayVisible
+    return visibleCache
 end
 -- Set when MotorTownClientMods owns the overlay: the C++ tick then applies
 -- bShowMouseCursor from the MT_WANT_VISIBLE flag, and a second writer here

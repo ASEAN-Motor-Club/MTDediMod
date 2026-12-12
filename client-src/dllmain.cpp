@@ -126,6 +126,14 @@ namespace
     constexpr auto kAimSampleInterval = std::chrono::milliseconds(100);
     std::chrono::steady_clock::time_point g_last_aim_sample{};
     std::atomic<uint32_t> g_sample_seq{0};
+    // Last settings values that were logged, so publish_state does not repeat
+    // itself for every aim sample.
+    char g_logged_settings[32]{};
+    double g_logged_strength{-1.0};
+    double g_logged_speed{-1.0};
+    std::string g_logged_aim_class;
+    double g_logged_aim_distance{1e9};
+    double g_logged_aim_mass{1e9};
     std::atomic<uint32_t> g_applied_flags{0};
 
     std::atomic<uint32_t> g_cmd_seq{0};
@@ -864,14 +872,25 @@ namespace
 
         std::lock_guard<std::mutex> lock(g_state_mutex);
         g_state.seq += 1;
-        MTC_V("publish_state: seq {} settings '{}' {:.1f} {:.1f} '{}' '{}' '{}'",
-              g_state.seq,
-              to_wstring(g_state.impulse_mode),
-              g_state.impulse_strength,
-              g_state.speed_kmh,
-              to_wstring(g_state.direction),
-              to_wstring(g_state.origin),
-              to_wstring(g_state.right_click));
+        // Only a settings change is worth a line: the aim sample marks the state
+        // dirty ten times a second, and logging those buried the log in
+        // "publish_state: seq N" with nothing in it.
+        if (std::strncmp(g_logged_settings, g_state.impulse_mode, sizeof(g_logged_settings)) != 0
+            || g_logged_strength != g_state.impulse_strength
+            || g_logged_speed != g_state.speed_kmh)
+        {
+            copy_into(g_logged_settings, sizeof(g_logged_settings), g_state.impulse_mode);
+            g_logged_strength = g_state.impulse_strength;
+            g_logged_speed = g_state.speed_kmh;
+            MTC_V("publish_state: seq {} settings '{}' {:.1f} {:.1f} '{}' '{}' '{}'",
+                  g_state.seq,
+                  to_wstring(g_state.impulse_mode),
+                  g_state.impulse_strength,
+                  g_state.speed_kmh,
+                  to_wstring(g_state.direction),
+                  to_wstring(g_state.origin),
+                  to_wstring(g_state.right_click));
+        }
     }
 } // namespace
 
@@ -976,7 +995,6 @@ public:
         table.set_has_userdata(false);
         table.add_pair("OverlayActive", [](const LuaMadeSimple::Lua& state) -> int {
             const bool active = g_overlay_attached.load();
-            MTC_V("MTClient.OverlayActive() -> {}", active);
             state.set_bool(active);
             return 1;
         });
@@ -996,8 +1014,9 @@ public:
         table.add_pair("SetIdentity", [](const LuaMadeSimple::Lua& state) -> int {
             // MTClient.SetIdentity(name, guid) — name/guid stay Lua's to read
             // (a C++ read of them crashed), but the overlay reads them here.
-            const std::string name(state.is_string(1) ? std::string(state.get_string(1)) : std::string());
+            // Both are read in reverse: get_string removes what it reads.
             const std::string guid(state.is_string(2) ? std::string(state.get_string(2)) : std::string());
+            const std::string name(state.is_string(1) ? std::string(state.get_string(1)) : std::string());
             std::lock_guard<std::mutex> lock(g_state_mutex);
             bool changed = false;
             // Compare before writing: this is called every 5 s, and bumping seq
@@ -1082,22 +1101,31 @@ public:
                 state.throw_error("MTClient.SetSetting(name, value)");
                 return 0;
             }
-            const std::string name(state.get_string(1));
+            // LuaMadeSimple's get_string/get_number REMOVE the stack slot they
+            // read, so arguments are read highest index first. Reading the name
+            // first shifted the value down and every call looked like it had no
+            // value at all, which left the host unseeded and the panel blank.
+            const bool is_num = state.is_number(2);
+            const bool is_str = state.is_string(2);
+            std::string name;
             bool ok = false;
-            if (state.is_number(2))
+            if (is_num)
             {
                 const double value = state.get_number(2);
+                name = state.get_string(1);
                 ok = set_setting(name, true, {}, value);
                 MTC_V("MTClient.SetSetting('{}', {:.3f}) -> {}", to_wstring(name), value, ok);
             }
-            else if (state.is_string(2))
+            else if (is_str)
             {
                 const std::string value(state.get_string(2));
+                name = state.get_string(1);
                 ok = set_setting(name, false, value, 0.0);
                 MTC_V("MTClient.SetSetting('{}', '{}') -> {}", to_wstring(name), to_wstring(value), ok);
             }
             else
             {
+                name = state.get_string(1);
                 MTC_W("MTClient.SetSetting('{}'): value must be a string or a number", to_wstring(name));
             }
             state.set_bool(ok);
@@ -1147,8 +1175,9 @@ public:
                 state.throw_error("MTClient.PushEvent(kind, payload)");
                 return 0;
             }
-            const std::string kind(state.is_string(1) ? std::string(state.get_string(1)) : std::string());
+            // Reverse order for the same reason as everywhere else here.
             const std::string payload(state.is_string(2) ? std::string(state.get_string(2)) : std::string());
+            const std::string kind(state.is_string(1) ? std::string(state.get_string(1)) : std::string());
             state.set_bool(push_event(kind, payload));
             return 1;
         });
@@ -1161,12 +1190,23 @@ public:
                 state.throw_error("MTClient.SetAim(className, distanceM, massKg)");
                 return 0;
             }
-            const std::string class_name(state.get_string(1));
-            const double distance_m = state.get_number(2);
+            // Highest index first: each get_* removes its slot.
             const double mass_kg = state.get_number(3);
+            const double distance_m = state.get_number(2);
+            const std::string class_name(state.get_string(1));
             set_aim_sample(class_name, distance_m, mass_kg);
-            MTC_V("MTClient.SetAim('{}', {:.1f} m, {:.0f} kg)",
-                  to_wstring(class_name), distance_m, mass_kg);
+            // Ten samples a second of the same empty trace is noise; log only
+            // when the sample actually changes.
+            if (class_name != g_logged_aim_class
+                || std::abs(distance_m - g_logged_aim_distance) > 0.05
+                || std::abs(mass_kg - g_logged_aim_mass) > 0.5)
+            {
+                g_logged_aim_class = class_name;
+                g_logged_aim_distance = distance_m;
+                g_logged_aim_mass = mass_kg;
+                MTC_V("MTClient.SetAim('{}', {:.1f} m, {:.0f} kg)",
+                      to_wstring(class_name), distance_m, mass_kg);
+            }
             return 0;
         });
         table.add_pair("WantsAim", [](const LuaMadeSimple::Lua& state) -> int {
@@ -1185,9 +1225,9 @@ public:
                 return 0;
             }
             mt_cmd cmd{};
-            cmd.kind = static_cast<uint32_t>(state.get_integer(1));
-            copy_into(cmd.str, sizeof(cmd.str), std::string(state.get_string(2)).c_str());
             cmd.num = state.get_number(3);
+            copy_into(cmd.str, sizeof(cmd.str), std::string(state.get_string(2)).c_str());
+            cmd.kind = static_cast<uint32_t>(state.get_integer(1));
             const int rc = host_enqueue(&cmd);
             MTC_V("MTClient.Enqueue(kind={}) -> {}", cmd.kind, rc);
             state.set_bool(rc == 0);
