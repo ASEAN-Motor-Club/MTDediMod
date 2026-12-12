@@ -669,6 +669,8 @@ direct-call work adds lands in this single version.
 - `SampleAimNow` was called before its declaration, which broke the no-host fallback on every tenth poll.
 - The RaceCam gate ignored `enableRaceCam`, so an admin with RaceCam disabled still opened and polled the pipe.
 - `config.json` was written once per frame while dragging a slider. Writes now use `RetriggerableExecuteInGameThreadWithDelay` (500 ms after the last change) and flush when the panel closes, and the getters read a pending value first so the impulse force, the right-click action and the cycle key use the value the slider shows.
+- The debounce takes its handle from `MakeActionHandle()` rather than a fixed number: UE4SS allocates delayed-action handles from one counter shared by every mod and the retrigger lookup matches on the handle alone, so a hard-coded value could reset another mod's timer. If the retrigger call fails (no engine-tick hook) the change is written immediately and the reason is logged once.
+- The menu-close flush fires only on the falling edge of `MT_WANT_VISIBLE`, not on any flag change, and the player build defines the dispatch stub so a menu close no longer logs a warning there.
 - The per-tick queries (`OverlayActive`, `WantsVisible`, `WantsAim`) logged every call — 1,500 lines in two minutes. They are silent, `OverlayBridge` memoises the probes, and `publish_state` / `SetAim` log only on change.
 - RaceCam's "Dropped Files" list is re-sent to a freshly connected Lua state, so a hot reload no longer leaves the panel empty.
 

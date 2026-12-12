@@ -115,7 +115,7 @@ namespace
     mt_state g_state{};
     // Set by any setter, cleared by the tick that publishes the new snapshot.
     std::atomic<bool> g_state_dirty{false};
-    // Cleared until the first successful identity read, so the snapshot carries
+    // Cleared until Lua pushes the identity (MTClient.SetIdentity owns it), so the snapshot carries
     // the name and guid within a frame of the player state existing.
     // Lua state that owns __MTCommandDispatch (phase 3). Cleared in on_lua_stop
     // so a hot reload cannot leave the tick calling into a dead state.
@@ -506,7 +506,8 @@ namespace
     auto apply_want_flags(UEngine* engine) -> void
     {
         const uint32_t want = g_want_flags.load(std::memory_order_acquire);
-        if (want == g_applied_flags.load(std::memory_order_relaxed)) return;
+        const uint32_t prev = g_applied_flags.load(std::memory_order_relaxed);
+        if (want == prev) return;
 
         g_applied_flags.store(want, std::memory_order_relaxed);
         MTC_V("apply_want_flags: 0x{:x} (visible={} aim={})", want, (want & MT_WANT_VISIBLE) != 0, (want & MT_WANT_AIM) != 0);
@@ -520,12 +521,16 @@ namespace
         else
         {
             apply_cursor_visible(false, engine);
-            // The overlay just hid its windows. Lua flushes pending config.json
-            // writes on this event, so a slider change made just before closing
-            // the panel (or quitting) is not lost to the debounce.
-            mt_cmd closed{};
-            closed.kind = MT_CMD_MENU_CLOSED;
-            dispatch_to_lua(closed);
+            // Falling edge of the visible bit only: this function also runs when
+            // the aim bit changes with the overlay hidden, and that is not a
+            // "menu closed" event. Lua flushes pending config.json writes here so
+            // a slider change made just before closing (or quitting) survives.
+            if ((prev & MT_WANT_VISIBLE) != 0)
+            {
+                mt_cmd closed{};
+                closed.kind = MT_CMD_MENU_CLOSED;
+                dispatch_to_lua(closed);
+            }
         }
 
         // MT_WANT_AIM drives the 100 ms aim trace in phase 2b.

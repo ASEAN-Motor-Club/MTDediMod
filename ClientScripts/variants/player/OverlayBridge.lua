@@ -187,6 +187,13 @@ local M = {}
 ---so main.lua can fall back to the UMG teleport/emote widgets.
 ---@param dir string game root from ModPath
 ---@return boolean
+-- The host dispatches host-to-Lua kinds (aim sample, menu closed) through this
+-- global. The player build has no handlers for them; without the stub every
+-- menu close logged "dispatch: __MTCommandDispatch is not a function".
+__MTCommandDispatch = function(kind, text, num)
+    return 0
+end
+
 function M.Load(dir)
     local path = dir .. "/ue4ss/Mods/MotorTownClientMod/overlay/mt_overlay.dll"
     -- The C++ host mod (MotorTownClientMods) loads the overlay itself and hands

@@ -7,7 +7,15 @@ local config = require("ModConfig")
 -- one file write per frame; the runtime value is already live (the host owns it),
 -- so only the flush waits. 500 ms after the last change, one write per key.
 local PERSIST_FLUSH_MS = 500
-local PERSIST_HANDLE = 7717 -- any integer; the flush is retriggered by handle
+-- UE4SS allocates delayed-action handles from ONE counter shared by every mod,
+-- and RetriggerableExecuteInGameThreadWithDelay matches on the handle alone
+-- without checking the owner. A hard-coded number would eventually collide with
+-- another mod's timer and either steal its period or lose our save.
+local PERSIST_HANDLE = nil
+do
+    local okHandle, handle = pcall(MakeActionHandle)
+    if okHandle and type(handle) == "number" then PERSIST_HANDLE = handle end
+end
 local pendingPersist = {}
 local persistDirty = false
 
@@ -20,12 +28,27 @@ local function FlushPersist()
     end
 end
 
+local persistRetriggerWarned = false
+
 local function PersistSoon(key, value)
     pendingPersist[key] = value
     persistDirty = true
     -- Retriggerable: each change pushes the flush 500 ms out again, so a slider
     -- drag writes once, at the end. No polling loop.
-    pcall(RetriggerableExecuteInGameThreadWithDelay, PERSIST_HANDLE, PERSIST_FLUSH_MS, FlushPersist)
+    if PERSIST_HANDLE ~= nil then
+        local ok, err = pcall(RetriggerableExecuteInGameThreadWithDelay, PERSIST_HANDLE,
+                              PERSIST_FLUSH_MS, FlushPersist)
+        if ok then return end
+        if not persistRetriggerWarned then
+            persistRetriggerWarned = true
+            -- Say it once: without the retrigger a change is saved only by the
+            -- menu-close flush, which a keybind change never triggers.
+            LogOutput("WARN", "[Shortcuts] debounced save unavailable (%s); writing config.json immediately",
+                      tostring(err))
+        end
+    end
+    -- Fallback: write now rather than risk losing the change.
+    FlushPersist()
 end
 
 --- Read a setting, preferring a not-yet-flushed value. The getters below feed the
