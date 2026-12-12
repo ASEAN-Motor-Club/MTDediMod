@@ -1269,8 +1269,8 @@ struct Admin {
     sel: Option<(String, String)>,
     tab: usize,
     kind: usize,
-    /// Report page: one section of the document per page (Summary, Parts, …).
-    page: usize,
+    /// Report view: 0 Summary, 1 Parts, 2 Mods (the parts modes).
+    view: usize,
     dest: Combo,
     mute_secs: String,
     new_name: String,
@@ -1663,13 +1663,21 @@ fn players_ui(ui: &mut Ui, a: &mut Admin, state: &GameState, work: &mut Work) {
 
 #[cfg(feature = "admin")]
 fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
-    if let Some(k) = seg(ui, &["Parts", "Mods"], a.kind, false) {
-        if a.kind != k {
-            a.kind = k;
-            a.page = 0;
-        }
+    // Summary | Parts | Mods, one row. The document's first section is the
+    // Summary whatever the mode is (amc/parts_report.py builds it before the
+    // mode branch), so Summary needs no fetch; Parts and Mods are the two
+    // backend modes and each swap refetches.
+    if let Some(v) = seg(ui, &["Summary", "Parts", "Mods"], a.view, false) {
+        a.view = v;
+    }
+    let want_kind = match a.view {
+        0 => a.kind,
+        v => v - 1,
+    };
+    if want_kind != a.kind {
+        a.kind = want_kind;
         if let Some((guid, name)) = &a.sel {
-            report::fetch(guid, name, kinds[k]);
+            report::fetch(guid, name, kinds[a.kind]);
         }
     }
     egui::Frame::none()
@@ -1678,9 +1686,9 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
         .inner_margin(Margin::symmetric(12.0, 10.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // 280 + this card's 20 px of margins + the Parts/Mods row fills the
-            // TAB_H the tab region is held at (see players_ui), so a one-line
-            // state is as tall as a full page.
+            // 280 + this card's 20 px of margins + the Summary/Parts/Mods row
+            // fills the TAB_H the tab region is held at (see players_ui), so a
+            // one-line state is as tall as a full page.
             ui.set_min_height(280.0);
             ui.spacing_mut().item_spacing.y = 4.0;
             if a.sel.is_none() {
@@ -1698,30 +1706,24 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
                 }
                 report::Report::Loaded(who, doc) => {
                     let title = if doc.title.is_empty() { who } else { doc.title };
-                    // One section per page: the summary is its own page instead
-                    // of scrolling away above the parts list.
-                    let pages = doc.sections.len().max(1);
-                    let page = a.page.min(pages - 1);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(title).size(16.0).color(INK));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if btn(ui, "›", Kind::Plain, page + 1 < pages, 26.0) {
-                                a.page = page + 1;
-                            }
-                            note(ui, &format!("{}/{}", page + 1, pages));
-                            if btn(ui, "‹", Kind::Plain, page > 0, 26.0) {
-                                a.page = page.saturating_sub(1);
-                            }
-                        });
-                    });
+                    ui.label(RichText::new(title).size(16.0).color(INK));
                     if !doc.subtitle.is_empty() {
                         note(ui, &doc.subtitle);
                     }
-                    // The card's own scroller — the only one in this tab — and
-                    // only inside the page, so the pager stays put.
+                    let secs = &doc.sections;
+                    // Summary = section 0; the part views = the sections after
+                    // it. A document with nothing but a summary still shows it.
+                    let shown = if a.view == 0 {
+                        &secs[..secs.len().min(1)]
+                    } else if secs.len() > 1 {
+                        &secs[1..]
+                    } else {
+                        &secs[..]
+                    };
+                    // The card's own scroller — the only one in this tab.
                     egui::ScrollArea::vertical().id_salt("report").max_height(236.0).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        if let Some(section) = doc.sections.get(page) {
+                        for section in shown {
                             if !section.heading.is_empty() {
                                 ui.add_space(6.0);
                                 ui.label(RichText::new(section.heading.as_str()).color(ACCENT));
@@ -1730,13 +1732,12 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
                                 ui.label(RichText::new(line.as_str()).monospace().color(INK));
                             }
                         }
-                        if page + 1 == pages && !doc.footer.is_empty() {
+                        if !doc.footer.is_empty() {
                             ui.add_space(6.0);
                             note(ui, &doc.footer);
                         }
                     });
                 }
-
             }
         });
 }
