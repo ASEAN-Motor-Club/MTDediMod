@@ -12,13 +12,25 @@
 
 local json = require("JsonParser")
 local config = require("ModConfig")
+local build = require("BuildConfig")
 
--- RaceCam ships only with the Admin build. A missing (or broken) module must
--- not stop the bridge: player builds and disabled RaceCam stay camera-free.
-local ok_rc, RaceCam = pcall(require, "RaceCam/init")
-if not ok_rc or type(RaceCam) ~= "table" then RaceCam = nil end
+-- RaceCam ships only with the Admin build, and only runs when the config says
+-- so (main.lua applies the same gate). The pipe is opened for RaceCam and for
+-- nothing else once the host is attached, so this must match main.lua exactly:
+-- an admin who disabled RaceCam should not pay for a poll of a camera that was
+-- never started.
+local RaceCam = nil
+if build.admin and config.GetModConfig("enableRaceCam") ~= false then
+    local ok_rc, rc = pcall(require, "RaceCam/init")
+    if ok_rc and type(rc) == "table" then RaceCam = rc end
+end
 
 local SHORTCUTS ---@type table filled in by Init()
+
+-- Declared here because BuildRequest calls it and a `local function` further
+-- down would resolve to the (nil) global there: the pipe fallback would throw
+-- "attempt to call a nil value" every tenth poll while a menu is open.
+local SampleAimNow
 
 -- ── Config ────────────────────────────────────────────────────────────────
 local POLL_INTERVAL_MS = 50
@@ -182,21 +194,31 @@ local function HostPushAvailable()
     -- The table existing is not enough: on an API mismatch the host keeps the
     -- pipe path while the overlay is not attached, and pushing into a host
     -- nobody reads would empty the teleport list and the RaceCam status.
-    return type(MTClient) == "table"
-        and type(MTClient.PushEvent) == "function"
-        and type(MTClient.SetTeleportPoints) == "function"
-        and (type(MTClient.OverlayActive) ~= "function" or MTClient.OverlayActive() == true)
+    if type(MTClient) ~= "table"
+        or type(MTClient.PushEvent) ~= "function"
+        or type(MTClient.SetTeleportPoints) ~= "function" then
+        return false
+    end
+    if type(MTClient.OverlayActive) ~= "function" then return true end
+    local ok, active = pcall(MTClient.OverlayActive)
+    return ok and active == true
 end
 
 local function BuildRequest()
-    local state = {
-        impulse_mode = SHORTCUTS.GetImpulseMode(),
-        impulse_strength = SHORTCUTS.GetImpulseStrength(),
-        speed_kmh = SHORTCUTS.GetSpeedKmh(),
-        direction = SHORTCUTS.GetImpulseDirectionMode(),
-        origin = SHORTCUTS.GetImpulseOriginMode(),
-        right_click = SHORTCUTS.GetRightClickAction(),
-    }
+    -- With the host attached every one of these already reaches mt_state through
+    -- MTClient.SetSetting, so sending them again on the pipe is dead weight; the
+    -- copy stays for the fallback, where the pipe is the only writer.
+    local state = {}
+    if not HostPushAvailable() then
+        state = {
+            impulse_mode = SHORTCUTS.GetImpulseMode(),
+            impulse_strength = SHORTCUTS.GetImpulseStrength(),
+            speed_kmh = SHORTCUTS.GetSpeedKmh(),
+            direction = SHORTCUTS.GetImpulseDirectionMode(),
+            origin = SHORTCUTS.GetImpulseOriginMode(),
+            right_click = SHORTCUTS.GetRightClickAction(),
+        }
+    end
     if RaceCam then
         local okStatus, status = pcall(RaceCam.status)
         if okStatus and type(status) == "table" then
@@ -217,7 +239,10 @@ local function BuildRequest()
         local okWant, flag = pcall(MTClient.WantsAim)
         if okWant and flag ~= nil then
             wantsAim = flag == true
-            hostAim = type(MTClient.SetAim) == "function"
+            -- Only an *attached* overlay publishes the snapshot the sample goes
+            -- into, and only the attached host tick asks for one. A mapped but
+            -- detached DLL would leave the meter permanently empty.
+            hostAim = HostPushAvailable()
         end
     end
 
@@ -367,7 +392,7 @@ end
 -- The trace stays in Lua (FHitResult would have to be hand-coded in C++), but
 -- who runs it and when moves to the host: the tick requests a sample through
 -- MT_CMD_SAMPLE_AIM every ~100 ms while the overlay asks for one.
-local function SampleAimNow()
+SampleAimNow = function()
     local okMass, mass = pcall(SHORTCUTS.GetAimedMassKg)
     local okInfo, cls, dist = pcall(SHORTCUTS.GetAimedInfo)
     local className = (okInfo and type(cls) == "string") and cls or ""
@@ -403,20 +428,39 @@ end
 -- RaceCam triggers no longer wait for a pipe reply. The bodies stay in Lua:
 -- they own the line trace, the class checks and the RPC parameter shapes, and
 -- a mistake there is a logged pcall failure rather than a dead game.
+-- Mirrors mt_cmd_kind in client-src/mt_client_api.h. Keep the two in step.
+local KIND = {
+    TELEPORT = 1,
+    EMOTE = 2,
+    CHAT = 3,
+    IMPULSE_AIMED = 4,
+    DESPAWN_AIMED = 5,
+    DOOR_AIMED = 6,
+    ENGINE_AIMED = 7,
+    SET_IMPULSE_MODE = 8,
+    SET_IMPULSE_STRENGTH = 9,
+    SET_SPEED_KMH = 10,
+    SET_DIRECTION = 11,
+    SET_ORIGIN = 12,
+    SET_RIGHT_CLICK = 13,
+    LUA_EVENT = 14,
+    SAMPLE_AIM = 15,
+}
+
 local KIND_NAMES = {
-    [1] = "teleport",
-    [2] = "emote",
-    [3] = "chat",
-    [4] = "impulse",
-    [5] = "despawn",
-    [6] = "door",
-    [7] = "engine",
-    [8] = "impulse_mode",
-    [9] = "impulse_strength",
-    [10] = "speed_kmh",
-    [11] = "direction",
-    [12] = "origin",
-    [13] = "right_click",
+    [KIND.TELEPORT] = "teleport",
+    [KIND.EMOTE] = "emote",
+    [KIND.CHAT] = "chat",
+    [KIND.IMPULSE_AIMED] = "impulse",
+    [KIND.DESPAWN_AIMED] = "despawn",
+    [KIND.DOOR_AIMED] = "door",
+    [KIND.ENGINE_AIMED] = "engine",
+    [KIND.SET_IMPULSE_MODE] = "impulse_mode",
+    [KIND.SET_IMPULSE_STRENGTH] = "impulse_strength",
+    [KIND.SET_SPEED_KMH] = "speed_kmh",
+    [KIND.SET_DIRECTION] = "direction",
+    [KIND.SET_ORIGIN] = "origin",
+    [KIND.SET_RIGHT_CLICK] = "right_click",
 }
 
 local function HostCommandDispatch(kind, text, num)
@@ -430,7 +474,7 @@ local function HostCommandDispatch(kind, text, num)
         local handler = COMMANDS["set_" .. name] or COMMANDS[name]
         if handler then
             -- 9 and 10 carry the value in `num`; the rest are enum strings.
-            if kind == 9 or kind == 10 then
+            if kind == KIND.SET_IMPULSE_STRENGTH or kind == KIND.SET_SPEED_KMH then
                 handler(num)
             else
                 handler(text)
@@ -438,13 +482,13 @@ local function HostCommandDispatch(kind, text, num)
         end
         return 0
     end
-    -- 15: the host asks for an aim sample (sent on its own ~100 ms cadence).
-    if kind == 15 then
+    -- The host asks for an aim sample on its own ~100 ms cadence.
+    if kind == KIND.SAMPLE_AIM then
         SampleAim()
         return 0
     end
-    -- 14: RaceCam events, addressed by name.
-    if kind == 14 then
+    -- RaceCam events, addressed by name.
+    if kind == KIND.LUA_EVENT then
         local fn = TRIGGERS[text]
         if fn then fn() end
         return 0
@@ -461,8 +505,13 @@ local IDLE_SKIP = 4          -- 5 * 50 ms = 250 ms
 local idleSkips = IDLE_SKIP  -- start polling immediately
 
 local function FastPollWanted()
-    -- Fast polling exists for latency the host cannot deliver: only the RaceCam
-    -- reply needs it once the host is attached, and it reads its own state.
+    -- Fast polling exists only for latency the host cannot deliver. With the
+    -- host attached, visibility and the aim sample reach the overlay through the
+    -- snapshot, so a visible menu or a pinned meter must not raise the pipe rate
+    -- to 20/s: only an event waiting for delivery needs that.
+    if HostPushAvailable() then
+        return #pendingEvents > 0
+    end
     if HostVisible() then return true end
     if #pendingEvents > 0 then return true end
     if type(MTClient) == "table" and type(MTClient.WantsAim) == "function" then

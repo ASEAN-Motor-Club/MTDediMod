@@ -2,6 +2,27 @@
 ---Reads shortcut config from ModConfig and registers keyboard/gamepad binds
 
 local config = require("ModConfig")
+
+-- config.json writes are debounced. Dragging an impulse slider used to produce
+-- one file write per frame; the runtime value is already live (the host owns it),
+-- so only the flush waits. 500 ms after the last change, one write per key.
+local PERSIST_FLUSH_MS = 500
+local pendingPersist = {}
+local persistDirty = false
+
+local function FlushPersist()
+    persistDirty = false
+    local pending = pendingPersist
+    pendingPersist = {}
+    for key, value in pairs(pending) do
+        pcall(config.SetModConfig, key, value)
+    end
+end
+
+local function PersistSoon(key, value)
+    pendingPersist[key] = value
+    persistDirty = true
+end
 local UEHelpers = require("UEHelpers")
 local teleportManager = require("TeleportManager")
 local vehicleManager = require("VehicleManager")
@@ -93,7 +114,7 @@ local function CycleRightClickAction()
         if v == cur then idx = i end
     end
     local nxt = RIGHT_CLICK_ACTIONS[(idx % #RIGHT_CLICK_ACTIONS) + 1]
-    config.SetModConfig("rightClickAction", nxt)
+    PersistSoon("rightClickAction", nxt)
     PushSetting("right_click", nxt)
     return nxt
 end
@@ -276,7 +297,7 @@ end
 local function SetImpulseStrength(n)
     local v = ClampImpulse(n)
     if not v then return false end
-    config.SetModConfig("impulseStrength", v)
+    PersistSoon("impulseStrength", v)
     PushSetting("impulse_strength", v)
     return true
 end
@@ -284,35 +305,35 @@ end
 local function SetSpeedKmh(n)
     local v = ClampSpeed(n)
     if not v then return false end
-    config.SetModConfig("impulseSpeedKmh", v)
+    PersistSoon("impulseSpeedKmh", v)
     PushSetting("speed_kmh", v)
     return true
 end
 
 local function SetImpulseMode(mode)
     if mode ~= "raw" and mode ~= "speed" then return false end
-    config.SetModConfig("impulseMode", mode)
+    PersistSoon("impulseMode", mode)
     PushSetting("impulse_mode", mode)
     return true
 end
 
 local function SetImpulseDirectionMode(mode)
     if mode ~= "angled" and mode ~= "ray" and mode ~= "up" then return false end
-    config.SetModConfig("impulseDirection", mode)
+    PersistSoon("impulseDirection", mode)
     PushSetting("direction", mode)
     return true
 end
 
 local function SetImpulseOriginMode(mode)
     if mode ~= "impact" and mode ~= "com" then return false end
-    config.SetModConfig("impulseOrigin", mode)
+    PersistSoon("impulseOrigin", mode)
     PushSetting("origin", mode)
     return true
 end
 
 local function SetRightClickAction(action)
     if not IsRightClickAction(action) then return false end
-    config.SetModConfig("rightClickAction", action)
+    PersistSoon("rightClickAction", action)
     PushSetting("right_click", action)
     return true
 end
@@ -1071,6 +1092,13 @@ end)
 ExecuteWithDelay(2000, function() AssertLocalAdmin("boot") end)
 
 -- Public API driven by OverlayBridge.lua (egui overlay) and by the keybinds.
+-- One timer for the debounce. Registered here rather than per write: a slider
+-- drag would otherwise re-register a callback on every frame.
+LoopInGameThreadWithDelay(PERSIST_FLUSH_MS, function()
+    if persistDirty then FlushPersist() end
+    return true -- opt in, or UE4SS's callback GC frees the timer
+end)
+
 return {
     GetImpulseMode = GetImpulseMode,
     GetImpulseStrength = GetImpulseStrength,

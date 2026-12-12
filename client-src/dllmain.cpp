@@ -519,9 +519,9 @@ namespace
 
     auto on_engine_tick(Hook::TCallbackIterationData<void>&, UEngine* engine, float, bool) -> void
     {
-        // Idle cost: one atomic load for the queue, one for the dirty flag.
-        // The pipe poll that still serves identity and the aim meter lives in
-        // Lua until phases 2b/5 land; the settings already live here.
+        // Idle cost: one atomic load for the queue, one for the dirty flag. The
+        // pipe is only used by RaceCam now; identity, the aim sample and the
+        // settings all arrive through the Lua side of this table.
         g_ticks.fetch_add(1, std::memory_order_relaxed);
         if (g_has_work.load(std::memory_order_acquire))
         {
@@ -608,6 +608,14 @@ namespace
               g_overlay_open_url ? STR("yes") : STR("no"));
 
         const uint32_t dll_version = attach(&g_host_api);
+        if (dll_version == 0)
+        {
+            // 0 is the overlay's refusal, whatever the reason (null table, API
+            // version, struct size). Printing a version comparison here said
+            // "dll 0 != host 2", which reads like a mismatch of two versions.
+            MTC_E("load_overlay: overlay refused the host table, staying on the pipe path");
+            return false;
+        }
         MTC_V("load_overlay: mt_overlay_attach returned api_version {}", dll_version);
         if (dll_version != MT_API_VERSION)
         {
@@ -832,8 +840,11 @@ namespace
         const size_t capacity = sizeof(g_state.events) - 1;
         if (used + buffer.size() > capacity)
         {
-            // Overwrite rather than drop: the newest event is the one that
-            // matters, and the overlay only cares about what it has not seen.
+            // Clear and keep the new event: the alternative is dropping from the
+            // front, which would need a memmove per event. Losing unread events at
+            // 512 bytes means the overlay is not draining at all, which is a bug
+            // worth the warning either way (this comment used to claim the oldest
+            // were dropped, which was not what the code did).
             MTC_W("push_event: buffer full at {} bytes, dropping {} unread event(s)",
                   used, g_state.events_seq);
             g_state.events[0] = '\0';
@@ -989,8 +1000,12 @@ public:
             const std::string guid(state.is_string(2) ? std::string(state.get_string(2)) : std::string());
             std::lock_guard<std::mutex> lock(g_state_mutex);
             bool changed = false;
-            if (!name.empty()) { copy_into(g_state.self_name, sizeof(g_state.self_name), name.c_str()); changed = true; }
-            if (!guid.empty()) { copy_into(g_state.self_guid, sizeof(g_state.self_guid), guid.c_str()); changed = true; }
+            // Compare before writing: this is called every 5 s, and bumping seq
+            // unconditionally makes the overlay re-read an identical snapshot.
+            if (!name.empty() && std::strncmp(g_state.self_name, name.c_str(), sizeof(g_state.self_name) - 1) != 0)
+            { copy_into(g_state.self_name, sizeof(g_state.self_name), name.c_str()); changed = true; }
+            if (!guid.empty() && std::strncmp(g_state.self_guid, guid.c_str(), sizeof(g_state.self_guid) - 1) != 0)
+            { copy_into(g_state.self_guid, sizeof(g_state.self_guid), guid.c_str()); changed = true; }
             if (changed) g_state_dirty.store(true, std::memory_order_release);
             state.set_bool(changed);
             return 1;
@@ -999,9 +1014,13 @@ public:
             // MTClient.SetApiUrl(url) — config.json stays Lua's, the value does not.
             const std::string url(state.is_string(1) ? std::string(state.get_string(1)) : std::string());
             std::lock_guard<std::mutex> lock(g_state_mutex);
-            copy_into(g_state.api_url, sizeof(g_state.api_url), url.c_str());
-            g_state_dirty.store(true, std::memory_order_release);
-            state.set_bool(true);
+            const bool changed = std::strncmp(g_state.api_url, url.c_str(), sizeof(g_state.api_url) - 1) != 0;
+            if (changed)
+            {
+                copy_into(g_state.api_url, sizeof(g_state.api_url), url.c_str());
+                g_state_dirty.store(true, std::memory_order_release);
+            }
+            state.set_bool(changed);
             return 1;
         });
         table.add_pair("ApiVersion", [](const LuaMadeSimple::Lua& state) -> int {

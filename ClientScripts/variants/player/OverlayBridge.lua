@@ -33,10 +33,14 @@ local nativeOwnsOverlay = false
 -- enough: on a refused attach the overlay is mapped but detached, and pushing
 -- into a snapshot nobody reads would empty the teleport list.
 local function HostPushAvailable()
-    return type(MTClient) == "table"
-        and type(MTClient.SetTeleportPoints) == "function"
-        and type(MTClient.PushEvent) == "function"
-        and (type(MTClient.OverlayActive) ~= "function" or MTClient.OverlayActive() == true)
+    if type(MTClient) ~= "table"
+        or type(MTClient.SetTeleportPoints) ~= "function"
+        or type(MTClient.PushEvent) ~= "function" then
+        return false
+    end
+    if type(MTClient.OverlayActive) ~= "function" then return true end
+    local ok, active = pcall(MTClient.OverlayActive)
+    return ok and active == true
 end
 
 -- The overlay raises MT_WANT_VISIBLE while a panel is open; reading the flag
