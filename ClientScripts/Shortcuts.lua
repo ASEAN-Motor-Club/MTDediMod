@@ -219,6 +219,11 @@ local function GetActorMassKg(actor)
     return mass
 end
 
+---How far a prop has to drop from the pawn's own position to sit on the
+---ground: the pawn origin is the capsule's centre, not the soles of its feet.
+---Same at-grade value amc-backend's /spawn_fuel_pump subtracts.
+local PAWN_GROUND_OFFSET_UNITS = 90.0
+
 ---Actor currently under the crosshair (client-side trace), or nil
 ---@return AActor?
 local function GetAimedActorNow()
@@ -1157,6 +1162,45 @@ return {
             end
         end
         return class, dist
+    end,
+
+    --- The three points the Static props panel needs, in game world cm:
+    --- where the crosshair's trace hit (`aim`), where the player stands
+    --- (`feet`, already at ground level) and where the actor the trace hit
+    --- stands (`hit`). Any of them may be nil: the panel disables the action
+    --- that needs it rather than guessing a point.
+    ---
+    --- `hit` is how the panel learns which spawned object it is looking at —
+    --- a spawned prop is a plain StaticMeshActor and actor tags do not
+    --- replicate, so the client cannot read the object's id off it. The
+    --- backend matches this point against the objects it spawned.
+    GetAimPoints = function()
+        local aim, hit
+        local ok, wasHit, hitResult = pcall(GetHitResultFromCenterLineTrace)
+        if ok and wasHit then
+            local point = HitResultLocation(hitResult)
+            if point then aim = { X = point.X, Y = point.Y, Z = point.Z } end
+            local okActor, actor = pcall(GetActorFromHitResult, hitResult)
+            if okActor and actor and actor:IsValid() then
+                local okLoc, loc = pcall(function() return actor:K2_GetActorLocation() end)
+                if okLoc and loc then hit = { X = loc.X, Y = loc.Y, Z = loc.Z } end
+            end
+        end
+        -- The pawn's own position sits at the capsule's centre, ~90 cm above
+        -- the surface under it; a prop dropped there floats. Same constant
+        -- /spawn_fuel_pump uses for an at-grade placement.
+        local feet
+        local okPC, PC = pcall(GetMyPlayerController)
+        if okPC and PC and PC:IsValid() then
+            local okPawn, pawn = pcall(function() return PC:K2_GetPawn() end)
+            if okPawn and pawn and pawn:IsValid() then
+                local okLoc, loc = pcall(function() return pawn:K2_GetActorLocation() end)
+                if okLoc and loc then
+                    feet = { X = loc.X, Y = loc.Y, Z = loc.Z - PAWN_GROUND_OFFSET_UNITS }
+                end
+            end
+        end
+        return aim, feet, hit
     end,
 
     SetImpulseStrength = SetImpulseStrength,

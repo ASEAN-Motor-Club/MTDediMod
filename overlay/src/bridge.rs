@@ -102,6 +102,26 @@ pub(crate) fn open_url(url: &str) {
     }
 }
 
+/// A point in game world coordinates (cm), as Lua sends one: `{X, Y, Z}`.
+#[cfg(feature = "admin")]
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct Point {
+    #[serde(rename = "X")]
+    pub x: f64,
+    #[serde(rename = "Y")]
+    pub y: f64,
+    #[serde(rename = "Z")]
+    pub z: f64,
+}
+
+#[cfg(feature = "admin")]
+impl Point {
+    /// The same point as the panel's three numbers.
+    pub fn cm(self) -> [f32; 3] {
+        [self.x as f32, self.y as f32, self.z as f32]
+    }
+}
+
 /// One poll's worth of state from Lua.
 ///
 /// Lua does not send the whole snapshot every poll: the aim trace runs every
@@ -131,6 +151,13 @@ pub struct StatePatch {
     pub aimed_class: Option<String>,
     #[cfg(feature = "admin")]
     pub aimed_distance_m: Option<Option<f64>>,
+    /// `Some(None)` when Lua traced and found nothing; `None` when it skipped.
+    #[cfg(feature = "admin")]
+    pub aim: Option<Option<Point>>,
+    #[cfg(feature = "admin")]
+    pub feet: Option<Option<Point>>,
+    #[cfg(feature = "admin")]
+    pub hit_actor: Option<Option<Point>>,
     #[cfg(feature = "admin")]
     pub racecam: Option<Option<RaceCamStatus>>,
     #[cfg(feature = "admin")]
@@ -178,6 +205,9 @@ impl GameState {
             take!(api_url);
             take!(self_guid);
             take!(aimed_distance_m);
+            take!(aim);
+            take!(feet);
+            take!(hit_actor);
             if let Some(class) = patch.aimed_class {
                 self.aimed_class = class.clone();
                 if class.is_empty() {
@@ -238,6 +268,21 @@ pub struct GameState {
     #[cfg(feature = "admin")]
     #[serde(default)]
     pub aimed_distance_m: Option<f64>,
+    /// Where the crosshair's line trace hit, in game world cm. `None` when the
+    /// trace found nothing or Lua skipped this poll (it traces every ~500 ms).
+    #[cfg(feature = "admin")]
+    #[serde(default)]
+    pub aim: Option<Point>,
+    /// Where the player stands, in game world cm, already dropped to ground
+    /// level — "spawn at my feet" sends this point unchanged.
+    #[cfg(feature = "admin")]
+    #[serde(default)]
+    pub feet: Option<Point>,
+    /// Where the actor under the crosshair stands, in game world cm. The props
+    /// panel matches it against the backend's spawned-object list for the id.
+    #[cfg(feature = "admin")]
+    #[serde(default)]
+    pub hit_actor: Option<Point>,
 }
 
 /// One change for Lua to apply through the Shortcuts API.
@@ -541,6 +586,12 @@ pub static SHARED: Mutex<Shared> = Mutex::new(Shared {
         aimed_class: String::new(),
         #[cfg(feature = "admin")]
         aimed_distance_m: None,
+        #[cfg(feature = "admin")]
+        aim: None,
+        #[cfg(feature = "admin")]
+        feet: None,
+        #[cfg(feature = "admin")]
+        hit_actor: None,
     },
     connected: false,
     pending: Vec::new(),

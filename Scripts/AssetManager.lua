@@ -240,6 +240,91 @@ local function HandleDespawnActor(session)
   return nil, nil, 400
 end
 
+---First actor carrying `tag`, or nil.
+---@param tag string
+---@return AActor?
+local function FindActorByTag(tag)
+  local world = GetCachedWorld()
+  if not world or not world:IsValid() then return nil end
+  local actors = {}
+  UEHelpers.GetGameplayStatics():GetAllActorsWithTag(world, FName(tag), actors)
+  if #actors == 0 then return nil end
+  local actor = actors[1]:get()
+  if not actor or not actor:IsValid() then return nil end
+  return actor
+end
+
+---Move / rotate / scale a spawned actor, found by its tag.
+---
+---Every field given is the WHOLE new value, never a delta: a lost or retried
+---request then cannot leave an object half-moved, and the caller's stored row
+---is always one request away from the truth.
+---
+---Only the parts present in the body are touched, so `/transform_object <id>
+---pos …` does not reset a rotation or a scale the operator set earlier.
+---@type RequestPathHandler
+local function HandleTransformActor(session)
+  local content = json.parse(session.content)
+  if type(content) ~= "table" or type(content.Tag) ~= "string" then
+    return nil, nil, 400
+  end
+
+  local actor = FindActorByTag(content.Tag)
+  if not actor then
+    -- Spawned before a restart, or already despawned: the backend keeps the
+    -- row either way and says so in its reply.
+    LogOutput("WARN", "transform: no actor tagged %s", content.Tag)
+    return nil, nil, 404
+  end
+
+  local currentRotation = actor:K2_GetActorRotation()
+  local location = content.Location or actor:K2_GetActorLocation()
+  local rotation = content.Rotation
+  local moved = actor:K2_TeleportTo(
+    { X = location.X, Y = location.Y, Z = location.Z },
+    {
+      Roll = rotation and rotation.Roll or currentRotation.Roll,
+      Pitch = rotation and rotation.Pitch or currentRotation.Pitch,
+      Yaw = rotation and rotation.Yaw or currentRotation.Yaw,
+    }
+  )
+  if not moved then
+    LogOutput("WARN", "transform: teleport failed for %s", content.Tag)
+    return nil, nil, 500
+  end
+
+  if content.Scale then
+    local scale = {
+      X = content.Scale.X or 1,
+      Y = content.Scale.Y or 1,
+      Z = content.Scale.Z or 1,
+    }
+    -- SetActorScale3D moves the root component, which is the mesh on a plain
+    -- StaticMeshActor and the actor's own root on a blueprint prop. Fall back
+    -- to the mesh component for a prop whose root is not the mesh.
+    local scaled = pcall(function() actor:SetActorScale3D(scale) end)
+    if not scaled and actor.StaticMeshComponent then
+      local ok, err = pcall(function()
+        actor.StaticMeshComponent:SetWorldScale3D(scale)
+      end)
+      if not ok then
+        LogOutput("WARN", "transform: scale failed for %s: %s", content.Tag, tostring(err))
+        return nil, nil, 500
+      end
+    end
+  end
+
+  LogOutput(
+    "INFO",
+    "transform: %s to %.0f,%.0f,%.0f",
+    content.Tag,
+    location.X,
+    location.Y,
+    location.Z
+  )
+  return nil, nil, 204
+end
+
 -- Register console commands
 
 -- Spawn actor based on given location and/or rotation
@@ -373,5 +458,6 @@ end)
 return {
   SpawnActor = SpawnActor,
   HandleSpawnActor = HandleSpawnActor,
-  HandleDespawnActor = HandleDespawnActor
+  HandleDespawnActor = HandleDespawnActor,
+  HandleTransformActor = HandleTransformActor
 }

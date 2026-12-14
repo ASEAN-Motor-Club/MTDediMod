@@ -92,6 +92,22 @@ function GetActorFromHitResult(HitResult)
   end
 end
 
+---Where the centre trace hit the world, or nil.
+---FHitResult carries the point twice: ``Location`` is the impact point and
+---``ImpactPoint`` the same value; older/newer struct bindings may expose only
+---one, so both are tried. A miss (nil result) is nil, never a zero vector.
+---@param HitResult FHitResult
+---@return FVector?
+function HitResultLocation(HitResult)
+  if HitResult == nil then return nil end
+  local function point(field)
+    local ok, v = pcall(function() return HitResult[field] end)
+    if ok and type(v) == "table" and v.X ~= nil then return v end
+    return nil
+  end
+  return point("Location") or point("ImpactPoint")
+end
+
 local selectedActor = CreateInvalidObject()
 ---@cast selectedActor AActor
 
