@@ -1788,8 +1788,9 @@ fn power_view(ui: &mut Ui, curve: Option<&report::Curve>) {
     }
 }
 
-/// Two stacked plots sharing the RPM axis: torque (Nm) and power (hp), each
-/// with its peak marked and annotated.
+/// One plot, two curves: torque (Nm, left axis) and power (hp, right axis)
+/// against RPM — the dual-axis layout the in-game dyno screen uses. Each
+/// curve peaks at its own annotation.
 #[cfg(feature = "admin")]
 fn curve_chart(ui: &mut Ui, curve: &report::Curve, width: f32, height: f32) {
     let torque_col = Color32::from_rgb(88, 101, 242);
@@ -1802,43 +1803,51 @@ fn curve_chart(ui: &mut Ui, curve: &report::Curve, width: f32, height: f32) {
     let max_hp = pts.iter().map(|p| p.power_hp).fold(0.0_f64, f64::max).max(1.0);
 
     let axis_h = 16.0_f32;
-    let gap = 8.0_f32;
-    let panel_h = ((height - axis_h - gap) / 2.0).max(24.0);
-    let left = rect.left() + 40.0;
-    let right = rect.right() - 4.0;
+    let top = rect.top() + 2.0;
+    let bottom = rect.bottom() - axis_h;
+    let panel_h = (bottom - top).max(24.0);
+    let left = rect.left() + 44.0;
+    let right = rect.right() - 44.0;
     let plot_w = (right - left).max(10.0);
+    let font = FontId::proportional(10.0);
 
-    let draw = |top: f32, values: &dyn Fn(&report::CurvePoint) -> f64, max_v: f64,
-                color: Color32, unit: &str, peak_v: f64, peak_rpm: f64| {
-        let bottom = top + panel_h;
-        for i in 0..=2 {
-            let y = bottom - (i as f32 / 2.0) * panel_h;
-            painter.line_segment(
-                [pos2(left, y), pos2(right, y)],
-                Stroke::new(1.0_f32, LINE),
-            );
-        }
-        painter.text(
-            pos2(rect.left(), top),
-            Align2::LEFT_TOP,
-            unit,
-            FontId::proportional(10.0),
-            color,
+    for i in 0..=2 {
+        let y = bottom - (i as f32 / 2.0) * panel_h;
+        painter.line_segment(
+            [pos2(left, y), pos2(right, y)],
+            Stroke::new(1.0_f32, LINE),
         );
-        painter.text(
-            pos2(left - 4.0, top + 12.0),
-            Align2::RIGHT_TOP,
-            format!("{:.0}", max_v),
-            FontId::proportional(10.0),
-            color,
-        );
-        painter.text(
-            pos2(left - 4.0, bottom),
-            Align2::RIGHT_BOTTOM,
-            "0",
-            FontId::proportional(10.0),
-            DIM,
-        );
+    }
+    painter.text(
+        pos2(left - 6.0, top),
+        Align2::RIGHT_TOP,
+        format!("{:.0} Nm", max_tq),
+        font.clone(),
+        torque_col,
+    );
+    painter.text(
+        pos2(left - 6.0, bottom),
+        Align2::RIGHT_BOTTOM,
+        "0",
+        font.clone(),
+        DIM,
+    );
+    painter.text(
+        pos2(right + 6.0, top),
+        Align2::LEFT_TOP,
+        format!("{:.0} hp", max_hp),
+        font.clone(),
+        power_col,
+    );
+    painter.text(
+        pos2(right + 6.0, bottom),
+        Align2::LEFT_BOTTOM,
+        "0",
+        font.clone(),
+        DIM,
+    );
+
+    let series = |values: &dyn Fn(&report::CurvePoint) -> f64, max_v: f64, color: Color32| {
         let path: Vec<Pos2> = pts
             .iter()
             .map(|p| {
@@ -1848,44 +1857,47 @@ fn curve_chart(ui: &mut Ui, curve: &report::Curve, width: f32, height: f32) {
             })
             .collect();
         painter.add(egui::Shape::line(path, Stroke::new(1.6_f32, color)));
+    };
+    series(&|p| p.torque_nm, max_tq, torque_col);
+    series(&|p| p.power_hp, max_hp, power_col);
+
+    let place = |peak_v: f64, peak_rpm: f64, max_v: f64, unit: &str, color: Color32| {
         let px = left + (peak_rpm / max_rpm).clamp(0.0, 1.0) as f32 * plot_w;
         let py = bottom - (peak_v / max_v).clamp(0.0, 1.0) as f32 * panel_h;
-        painter.circle_filled(pos2(px, py), 2.5, color);
         let label = format!("{:.0} {} @ {:.0} rpm", peak_v, unit, peak_rpm);
-        let font = FontId::proportional(10.0);
         let text_w = ui
             .fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), color).size().x);
-        let lx = if px + 6.0 + text_w > right {
+        // Labels of peaks in the right third sit left of the dot so they do not
+        // run off the plot; everything else sits to the right.
+        let lx = if peak_rpm > max_rpm * 0.6 {
+            (px - 6.0 - text_w).max(left)
+        } else if px + 6.0 + text_w > right {
             (right - text_w).max(left)
         } else {
             px + 6.0
         };
-        let ly = (py - 12.0).max(top + 12.0);
-        painter.text(pos2(lx, ly), Align2::LEFT_TOP, label, font, color);
-        bottom
+        let ly = (py - 12.0).max(top + 10.0);
+        (pos2(px, py), lx, ly, text_w, label, color)
     };
+    let (t_dot, t_lx, t_ly, t_w, t_label, t_col) =
+        place(curve.peak_torque_nm, curve.peak_torque_rpm, max_tq, "Nm", torque_col);
+    let (p_dot, p_lx, p_ly, p_w, p_label, p_col) =
+        place(curve.peak_power_hp, curve.peak_power_rpm, max_hp, "hp", power_col);
+    // Both peaks near the top line up on the same row; drop the power label a
+    // line when their boxes would overlap so neither text is unreadable.
+    let mut p_ly = p_ly;
+    if (p_ly - t_ly).abs() < 12.0 && p_lx < t_lx + t_w && p_lx + p_w > t_lx {
+        p_ly = (p_ly + 14.0).min(bottom - 14.0);
+    }
+    for (dot, lx, ly, label, col) in [
+        (t_dot, t_lx, t_ly, t_label, t_col),
+        (p_dot, p_lx, p_ly, p_label, p_col),
+    ] {
+        painter.circle_filled(dot, 2.5, col);
+        painter.text(pos2(lx, ly), Align2::LEFT_TOP, label, font.clone(), col);
+    }
 
-    let bottom = draw(
-        rect.top(),
-        &|p| p.torque_nm,
-        max_tq,
-        torque_col,
-        "Nm",
-        curve.peak_torque_nm,
-        curve.peak_torque_rpm,
-    );
-    draw(
-        bottom + gap,
-        &|p| p.power_hp,
-        max_hp,
-        power_col,
-        "hp",
-        curve.peak_power_hp,
-        curve.peak_power_rpm,
-    );
-
-    let axis_y = rect.top() + 2.0 * panel_h + gap + 4.0;
-    let font = FontId::proportional(10.0);
+    let axis_y = bottom + 4.0;
     painter.text(
         pos2(left, axis_y),
         Align2::LEFT_TOP,
