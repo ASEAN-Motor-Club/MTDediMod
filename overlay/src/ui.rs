@@ -1784,7 +1784,7 @@ fn power_view(ui: &mut Ui, curve: Option<&report::Curve>, bottom: f32) {
         curve.turbo_part.as_deref().unwrap_or("none")
     );
     ui.label(RichText::new(meta).monospace().size(12.0).color(DIM));
-    ui.add_space(8.0);
+    ui.add_space(16.0);
     let note_h = if curve.note.is_empty() { 0.0 } else { 20.0 };
     let used = ui.cursor().top() - top;
     let chart_h = (bottom - top - used - note_h).max(60.0);
