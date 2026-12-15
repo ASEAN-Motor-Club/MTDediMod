@@ -1781,6 +1781,7 @@ fn power_view(ui: &mut Ui, curve: Option<&report::Curve>) {
         curve.turbo_part.as_deref().unwrap_or("none")
     );
     ui.label(RichText::new(meta).monospace().size(12.0).color(DIM));
+    ui.add_space(8.0);
     let w = ui.available_width();
     curve_chart(ui, curve, w, 168.0);
     if !curve.note.is_empty() {
@@ -1788,9 +1789,9 @@ fn power_view(ui: &mut Ui, curve: Option<&report::Curve>) {
     }
 }
 
-/// One plot, two curves: torque (Nm, left axis) and power (hp, right axis)
-/// against RPM — the dual-axis layout the in-game dyno screen uses. Each
-/// curve peaks at its own annotation.
+/// One plot, both curves on a SHARED numeric y-axis (like the in-game dyno
+/// screen: torque in Nm and power in hp plotted against the same scale), so
+/// the taller curve sets the ceiling. Each curve peaks at its own annotation.
 #[cfg(feature = "admin")]
 fn curve_chart(ui: &mut Ui, curve: &report::Curve, width: f32, height: f32) {
     let torque_col = Color32::from_rgb(88, 101, 242);
@@ -1801,13 +1802,15 @@ fn curve_chart(ui: &mut Ui, curve: &report::Curve, width: f32, height: f32) {
     let max_rpm = curve.max_rpm.max(1.0);
     let max_tq = pts.iter().map(|p| p.torque_nm).fold(0.0_f64, f64::max).max(1.0);
     let max_hp = pts.iter().map(|p| p.power_hp).fold(0.0_f64, f64::max).max(1.0);
+    // Shared y ceiling for both series (Nm and hp share one numeric scale).
+    let y_max = max_tq.max(max_hp);
 
     let axis_h = 16.0_f32;
     let top = rect.top() + 2.0;
     let bottom = rect.bottom() - axis_h;
     let panel_h = (bottom - top).max(24.0);
     let left = rect.left() + 44.0;
-    let right = rect.right() - 44.0;
+    let right = rect.right() - 8.0;
     let plot_w = (right - left).max(10.0);
     let font = FontId::proportional(10.0);
 
@@ -1821,27 +1824,20 @@ fn curve_chart(ui: &mut Ui, curve: &report::Curve, width: f32, height: f32) {
     painter.text(
         pos2(left - 6.0, top),
         Align2::RIGHT_TOP,
-        format!("{:.0} Nm", max_tq),
-        font.clone(),
-        torque_col,
-    );
-    painter.text(
-        pos2(left - 6.0, bottom),
-        Align2::RIGHT_BOTTOM,
-        "0",
+        format!("{:.0}", y_max),
         font.clone(),
         DIM,
     );
     painter.text(
-        pos2(right + 6.0, top),
-        Align2::LEFT_TOP,
-        format!("{:.0} hp", max_hp),
+        pos2(left - 6.0, top + 12.0),
+        Align2::RIGHT_TOP,
+        "Nm / hp",
         font.clone(),
-        power_col,
+        DIM,
     );
     painter.text(
-        pos2(right + 6.0, bottom),
-        Align2::LEFT_BOTTOM,
+        pos2(left - 6.0, bottom),
+        Align2::RIGHT_BOTTOM,
         "0",
         font.clone(),
         DIM,
@@ -1858,16 +1854,16 @@ fn curve_chart(ui: &mut Ui, curve: &report::Curve, width: f32, height: f32) {
             .collect();
         painter.add(egui::Shape::line(path, Stroke::new(1.6_f32, color)));
     };
-    series(&|p| p.torque_nm, max_tq, torque_col);
-    series(&|p| p.power_hp, max_hp, power_col);
+    series(&|p| p.torque_nm, y_max, torque_col);
+    series(&|p| p.power_hp, y_max, power_col);
 
-    let place = |peak_v: f64, peak_rpm: f64, max_v: f64, unit: &str, color: Color32| {
+    let place = |peak_v: f64, peak_rpm: f64, unit: &str, color: Color32| {
         let px = left + (peak_rpm / max_rpm).clamp(0.0, 1.0) as f32 * plot_w;
-        let py = bottom - (peak_v / max_v).clamp(0.0, 1.0) as f32 * panel_h;
+        let py = bottom - (peak_v / y_max).clamp(0.0, 1.0) as f32 * panel_h;
         let label = format!("{:.0} {} @ {:.0} rpm", peak_v, unit, peak_rpm);
         let text_w = ui
             .fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), color).size().x);
-        // Labels of peaks in the right third sit left of the dot so they do not
+        // Labels of peaks in the right half sit left of the dot so they do not
         // run off the plot; everything else sits to the right.
         let lx = if peak_rpm > max_rpm * 0.6 {
             (px - 6.0 - text_w).max(left)
@@ -1880,9 +1876,9 @@ fn curve_chart(ui: &mut Ui, curve: &report::Curve, width: f32, height: f32) {
         (pos2(px, py), lx, ly, text_w, label, color)
     };
     let (t_dot, t_lx, t_ly, t_w, t_label, t_col) =
-        place(curve.peak_torque_nm, curve.peak_torque_rpm, max_tq, "Nm", torque_col);
+        place(curve.peak_torque_nm, curve.peak_torque_rpm, "Nm", torque_col);
     let (p_dot, p_lx, p_ly, p_w, p_label, p_col) =
-        place(curve.peak_power_hp, curve.peak_power_rpm, max_hp, "hp", power_col);
+        place(curve.peak_power_hp, curve.peak_power_rpm, "hp", power_col);
     // Both peaks near the top line up on the same row; drop the power label a
     // line when their boxes would overlap so neither text is unreadable.
     let mut p_ly = p_ly;
