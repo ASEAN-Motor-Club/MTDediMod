@@ -1697,6 +1697,7 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
             // fills the TAB_H the tab region is held at (see players_ui), so a
             // one-line state is as tall as a full page.
             ui.set_min_height(280.0);
+            let card_top = ui.cursor().top();
             ui.spacing_mut().item_spacing.y = 4.0;
             if a.sel.is_none() {
                 note(ui, "Pick a player to see the same report /check_parts sends to chat.");
@@ -1718,7 +1719,7 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
                         note(ui, &doc.subtitle);
                     }
                     if a.view == 3 {
-                        power_view(ui, doc.curve.as_ref());
+                        power_view(ui, doc.curve.as_ref(), card_top + 280.0);
                     } else {
                         let secs = &doc.sections;
                         // Summary = section 0; the part views = the sections after
@@ -1754,11 +1755,12 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
 }
 
 /// The Power view: the report document's torque/power sweep, drawn the way
-/// the Discord `/power setup show_curve` chart does (torque Nm above, power
-/// hp below, shared RPM scale, peaks annotated). The numbers come from the
-/// backend's powercalc resolution — nothing is recomputed here.
+/// the Discord `/power setup show_curve` chart does. The numbers come from the
+/// backend's powercalc resolution — nothing is recomputed here. `bottom` is
+/// the card's content bottom, so the plot is anchored to it instead of leaving
+/// dead space under the axis.
 #[cfg(feature = "admin")]
-fn power_view(ui: &mut Ui, curve: Option<&report::Curve>) {
+fn power_view(ui: &mut Ui, curve: Option<&report::Curve>, bottom: f32) {
     let Some(curve) = curve else {
         note(ui, "No power curve in this report — the backend did not send one.");
         return;
@@ -1774,6 +1776,7 @@ fn power_view(ui: &mut Ui, curve: Option<&report::Curve>) {
         );
         return;
     }
+    let top = ui.cursor().top();
     let mut meta = curve.engine_part.clone();
     meta += &format!(
         " · intake {} · turbo {}",
@@ -1782,8 +1785,11 @@ fn power_view(ui: &mut Ui, curve: Option<&report::Curve>) {
     );
     ui.label(RichText::new(meta).monospace().size(12.0).color(DIM));
     ui.add_space(8.0);
+    let note_h = if curve.note.is_empty() { 0.0 } else { 20.0 };
+    let used = ui.cursor().top() - top;
+    let chart_h = (bottom - top - used - note_h).max(60.0);
     let w = ui.available_width();
-    curve_chart(ui, curve, w, 168.0);
+    curve_chart(ui, curve, w, chart_h);
     if !curve.note.is_empty() {
         note(ui, &curve.note);
     }
