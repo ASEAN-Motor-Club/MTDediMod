@@ -37,6 +37,39 @@ pub struct Section {
     pub lines: Vec<String>,
 }
 
+/// One sample of the torque/power sweep (rpm, Nm, hp).
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CurvePoint {
+    pub rpm: f64,
+    pub torque_nm: f64,
+    pub power_hp: f64,
+}
+
+/// The backend's powercalc sweep for the vehicle's installed setup — the same
+/// calculation the Discord `/power setup show_curve` chart plots
+/// (`powercalc.vehicle_setup.compute_curve`). `available` is false, with a
+/// readable `reason`, for an EV, an unknown engine, or no engine slot; a
+/// backend that predates the field sends no `curve` at all (`None`).
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Curve {
+    pub available: bool,
+    pub is_ev: bool,
+    pub reason: String,
+    pub engine_part: String,
+    pub engine_asset: String,
+    pub intake_part: Option<String>,
+    pub turbo_part: Option<String>,
+    pub max_rpm: f64,
+    pub peak_power_hp: f64,
+    pub peak_power_rpm: f64,
+    pub peak_torque_nm: f64,
+    pub peak_torque_rpm: f64,
+    pub points: Vec<CurvePoint>,
+    pub note: String,
+}
+
 /// One report as the backend chose to render it. Presentation belongs there:
 /// a `sections` array means a new check needs no overlay release.
 #[derive(Clone, Default, Deserialize)]
@@ -46,6 +79,7 @@ pub struct Doc {
     pub subtitle: String,
     pub sections: Vec<Section>,
     pub footer: String,
+    pub curve: Option<Curve>,
 }
 
 pub enum Players {

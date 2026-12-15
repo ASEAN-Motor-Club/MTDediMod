@@ -22,6 +22,8 @@ use egui::{
     vec2, Align, Align2, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense,
     Stroke, Ui,
 };
+#[cfg(feature = "admin")]
+use egui::pos2;
 
 use crate::bridge::{self, Command, GameState};
 #[cfg(feature = "admin")]
@@ -1250,7 +1252,7 @@ struct Admin {
     sel: Option<(String, String)>,
     tab: usize,
     kind: usize,
-    /// Report view: 0 Summary, 1 Parts, 2 Mods (the parts modes).
+    /// Report view: 0 Summary, 1 Parts, 2 Mods (the parts modes), 3 Power.
     view: usize,
     dest: Combo,
     mute_secs: String,
@@ -1666,15 +1668,17 @@ fn players_ui(ui: &mut Ui, a: &mut Admin, state: &GameState, work: &mut Work) {
 
 #[cfg(feature = "admin")]
 fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
-    // Summary | Parts | Mods, one row. The document's first section is the
-    // Summary whatever the mode is (amc/parts_report.py builds it before the
-    // mode branch), so Summary needs no fetch; Parts and Mods are the two
-    // backend modes and each swap refetches.
-    if let Some(v) = seg(ui, &["Summary", "Parts", "Mods"], a.view, false) {
+    // Summary | Parts | Mods | Power, one row. The document's first section is
+    // the Summary whatever the mode is (amc/parts_report.py builds it before
+    // the mode branch), so Summary needs no fetch; Parts and Mods are the two
+    // backend modes and each swap refetches. Power plots the document's
+    // `curve` (powercalc sweep, same as Discord /power setup show_curve),
+    // which every document carries, so it needs no fetch either.
+    if let Some(v) = seg(ui, &["Summary", "Parts", "Mods", "Power"], a.view, false) {
         a.view = v;
     }
     let want_kind = match a.view {
-        0 => a.kind,
+        0 | 3 => a.kind,
         v => v - 1,
     };
     if want_kind != a.kind {
@@ -1693,6 +1697,7 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
             // fills the TAB_H the tab region is held at (see players_ui), so a
             // one-line state is as tall as a full page.
             ui.set_min_height(280.0);
+            let card_top = ui.cursor().top();
             ui.spacing_mut().item_spacing.y = 4.0;
             if a.sel.is_none() {
                 note(ui, "Pick a player to see the same report /check_parts sends to chat.");
@@ -1713,36 +1718,209 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
                     if !doc.subtitle.is_empty() {
                         note(ui, &doc.subtitle);
                     }
-                    let secs = &doc.sections;
-                    // Summary = section 0; the part views = the sections after
-                    // it. A document with nothing but a summary still shows it.
-                    let shown = if a.view == 0 {
-                        &secs[..secs.len().min(1)]
-                    } else if secs.len() > 1 {
-                        &secs[1..]
+                    if a.view == 3 {
+                        power_view(ui, doc.curve.as_ref(), card_top + 280.0);
                     } else {
-                        &secs[..]
-                    };
-                    // The card's own scroller — the only one in this tab.
-                    egui::ScrollArea::vertical().id_salt("report").max_height(236.0).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        for section in shown {
-                            if !section.heading.is_empty() {
+                        let secs = &doc.sections;
+                        // Summary = section 0; the part views = the sections after
+                        // it. A document with nothing but a summary still shows it.
+                        let shown = if a.view == 0 {
+                            &secs[..secs.len().min(1)]
+                        } else if secs.len() > 1 {
+                            &secs[1..]
+                        } else {
+                            &secs[..]
+                        };
+                        // The card's own scroller — the only one in this tab.
+                        egui::ScrollArea::vertical().id_salt("report").max_height(236.0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for section in shown {
+                                if !section.heading.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new(section.heading.as_str()).color(ACCENT));
+                                }
+                                for line in &section.lines {
+                                    ui.label(RichText::new(line.as_str()).monospace().color(INK));
+                                }
+                            }
+                            if !doc.footer.is_empty() {
                                 ui.add_space(6.0);
-                                ui.label(RichText::new(section.heading.as_str()).color(ACCENT));
+                                note(ui, &doc.footer);
                             }
-                            for line in &section.lines {
-                                ui.label(RichText::new(line.as_str()).monospace().color(INK));
-                            }
-                        }
-                        if !doc.footer.is_empty() {
-                            ui.add_space(6.0);
-                            note(ui, &doc.footer);
-                        }
-                    });
+                        });
+                    }
                 }
             }
         });
+}
+
+/// The Power view: the report document's torque/power sweep, drawn the way
+/// the Discord `/power setup show_curve` chart does. The numbers come from the
+/// backend's powercalc resolution — nothing is recomputed here. `bottom` is
+/// the card's content bottom, so the plot is anchored to it instead of leaving
+/// dead space under the axis.
+#[cfg(feature = "admin")]
+fn power_view(ui: &mut Ui, curve: Option<&report::Curve>, bottom: f32) {
+    let Some(curve) = curve else {
+        note(ui, "No power curve in this report — the backend did not send one.");
+        return;
+    };
+    if !curve.available || curve.points.len() < 2 {
+        note(
+            ui,
+            if curve.reason.is_empty() {
+                "No power curve for this vehicle."
+            } else {
+                curve.reason.as_str()
+            },
+        );
+        return;
+    }
+    let top = ui.cursor().top();
+    let mut meta = curve.engine_part.clone();
+    meta += &format!(
+        " · intake {} · turbo {}",
+        curve.intake_part.as_deref().unwrap_or("stock"),
+        curve.turbo_part.as_deref().unwrap_or("none")
+    );
+    ui.label(RichText::new(meta).monospace().size(12.0).color(DIM));
+    ui.add_space(16.0);
+    let note_h = if curve.note.is_empty() { 0.0 } else { 20.0 };
+    let used = ui.cursor().top() - top;
+    let chart_h = (bottom - top - used - note_h).max(60.0);
+    let w = ui.available_width();
+    curve_chart(ui, curve, w, chart_h);
+    if !curve.note.is_empty() {
+        note(ui, &curve.note);
+    }
+}
+
+/// One plot, both curves on a SHARED numeric y-axis (like the in-game dyno
+/// screen: torque in Nm and power in hp plotted against the same scale), so
+/// the taller curve sets the ceiling. Each curve peaks at its own annotation.
+#[cfg(feature = "admin")]
+fn curve_chart(ui: &mut Ui, curve: &report::Curve, width: f32, height: f32) {
+    let torque_col = Color32::from_rgb(88, 101, 242);
+    let power_col = Color32::from_rgb(240, 178, 50);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let pts = &curve.points;
+    let max_rpm = curve.max_rpm.max(1.0);
+    let max_tq = pts.iter().map(|p| p.torque_nm).fold(0.0_f64, f64::max).max(1.0);
+    let max_hp = pts.iter().map(|p| p.power_hp).fold(0.0_f64, f64::max).max(1.0);
+    // Shared y ceiling for both series (Nm and hp share one numeric scale).
+    let y_max = max_tq.max(max_hp);
+
+    let axis_h = 16.0_f32;
+    let top = rect.top() + 2.0;
+    let bottom = rect.bottom() - axis_h;
+    let panel_h = (bottom - top).max(24.0);
+    let left = rect.left() + 44.0;
+    let right = rect.right() - 8.0;
+    let plot_w = (right - left).max(10.0);
+    let font = FontId::proportional(10.0);
+
+    for i in 0..=2 {
+        let y = bottom - (i as f32 / 2.0) * panel_h;
+        painter.line_segment(
+            [pos2(left, y), pos2(right, y)],
+            Stroke::new(1.0_f32, LINE),
+        );
+    }
+    painter.text(
+        pos2(left - 6.0, top),
+        Align2::RIGHT_TOP,
+        format!("{:.0}", y_max),
+        font.clone(),
+        DIM,
+    );
+    painter.text(
+        pos2(left - 6.0, top + 12.0),
+        Align2::RIGHT_TOP,
+        "Nm / hp",
+        font.clone(),
+        DIM,
+    );
+    painter.text(
+        pos2(left - 6.0, bottom),
+        Align2::RIGHT_BOTTOM,
+        "0",
+        font.clone(),
+        DIM,
+    );
+
+    let series = |values: &dyn Fn(&report::CurvePoint) -> f64, max_v: f64, color: Color32| {
+        let path: Vec<Pos2> = pts
+            .iter()
+            .map(|p| {
+                let fx = (p.rpm / max_rpm).clamp(0.0, 1.0) as f32;
+                let fy = (values(p) / max_v).clamp(0.0, 1.0) as f32;
+                pos2(left + fx * plot_w, bottom - fy * panel_h)
+            })
+            .collect();
+        painter.add(egui::Shape::line(path, Stroke::new(1.6_f32, color)));
+    };
+    series(&|p| p.torque_nm, y_max, torque_col);
+    series(&|p| p.power_hp, y_max, power_col);
+
+    let place = |peak_v: f64, peak_rpm: f64, unit: &str, color: Color32| {
+        let px = left + (peak_rpm / max_rpm).clamp(0.0, 1.0) as f32 * plot_w;
+        let py = bottom - (peak_v / y_max).clamp(0.0, 1.0) as f32 * panel_h;
+        let label = format!("{:.0} {} @ {:.0} rpm", peak_v, unit, peak_rpm);
+        let text_w = ui
+            .fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), color).size().x);
+        // Labels of peaks in the right half sit left of the dot so they do not
+        // run off the plot; everything else sits to the right.
+        let lx = if peak_rpm > max_rpm * 0.6 {
+            (px - 6.0 - text_w).max(left)
+        } else if px + 6.0 + text_w > right {
+            (right - text_w).max(left)
+        } else {
+            px + 6.0
+        };
+        let ly = (py - 12.0).max(top + 10.0);
+        (pos2(px, py), lx, ly, text_w, label, color)
+    };
+    let (t_dot, t_lx, t_ly, t_w, t_label, t_col) =
+        place(curve.peak_torque_nm, curve.peak_torque_rpm, "Nm", torque_col);
+    let (p_dot, p_lx, p_ly, p_w, p_label, p_col) =
+        place(curve.peak_power_hp, curve.peak_power_rpm, "hp", power_col);
+    // Both peaks near the top line up on the same row; drop the power label a
+    // line when their boxes would overlap so neither text is unreadable.
+    let mut p_ly = p_ly;
+    if (p_ly - t_ly).abs() < 12.0 && p_lx < t_lx + t_w && p_lx + p_w > t_lx {
+        p_ly = (p_ly + 14.0).min(bottom - 14.0);
+    }
+    for (dot, lx, ly, label, col) in [
+        (t_dot, t_lx, t_ly, t_label, t_col),
+        (p_dot, p_lx, p_ly, p_label, p_col),
+    ] {
+        painter.circle_filled(dot, 2.5, col);
+        painter.text(pos2(lx, ly), Align2::LEFT_TOP, label, font.clone(), col);
+    }
+
+    let axis_y = bottom + 4.0;
+    painter.text(
+        pos2(left, axis_y),
+        Align2::LEFT_TOP,
+        "0",
+        font.clone(),
+        DIM,
+    );
+    painter.text(
+        pos2(left + plot_w / 2.0, axis_y),
+        Align2::CENTER_TOP,
+        format!("{:.0}", max_rpm / 2.0),
+        font.clone(),
+        DIM,
+    );
+    painter.text(
+        pos2(right, axis_y),
+        Align2::RIGHT_TOP,
+        format!("{:.0} rpm", max_rpm),
+        font,
+        DIM,
+    );
 }
 
 #[cfg(feature = "admin")]
