@@ -29,6 +29,8 @@ use crate::bridge::{self, Command, GameState};
 #[cfg(feature = "admin")]
 use crate::catalog;
 #[cfg(feature = "admin")]
+use crate::chatfeed;
+#[cfg(feature = "admin")]
 use crate::objects;
 #[cfg(feature = "admin")]
 use crate::props;
@@ -100,6 +102,9 @@ enum P {
     Emotes,
     #[cfg(feature = "admin")]
     Log,
+    /// Live in-game chat with the backend's translations (one-way SSE).
+    #[cfg(feature = "admin")]
+    Chat,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -169,6 +174,8 @@ fn def(p: P) -> Def {
         P::Emotes => d("emotes", "Emotes", "😃", 200.0, 260.0, Col::Right, None, false),
         #[cfg(feature = "admin")]
         P::Log => d("log", "Command log", "📋", 340.0, 150.0, Col::Left, Some(P::Impulse), true),
+        #[cfg(feature = "admin")]
+        P::Chat => d("chat", "Live chat", "💬", 420.0, 340.0, Col::Left, None, false),
     }
 }
 
@@ -184,6 +191,7 @@ const DOCK: &[P] = &[
     P::Teleport,
     P::Emotes,
     P::Log,
+    P::Chat,
 ];
 /// Order panels are placed (and drawn) in; a panel's `under` comes first.
 #[cfg(feature = "admin")]
@@ -195,6 +203,7 @@ const ORDER: &[P] = &[
     P::RaceCam,
     P::Vehicles,
     P::Log,
+    P::Chat,
     P::Teleport,
     P::Emotes,
 ];
@@ -544,7 +553,7 @@ impl Panels {
                     ui.set_width(def.width - 28.0);
                     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                     #[cfg(feature = "admin")]
-                    let needs_game = p != P::Log;
+                    let needs_game = !matches!(p, P::Log | P::Chat);
                     #[cfg(not(feature = "admin"))]
                     let needs_game = true;
                     if needs_game && !connected {
@@ -573,6 +582,8 @@ impl Panels {
                                 P::Emotes => emotes_ui(ui, work),
                                 #[cfg(feature = "admin")]
                                 P::Log => log_ui(ui, log),
+                                #[cfg(feature = "admin")]
+                                P::Chat => chat_ui(ui),
                             }
                         });
                 });
@@ -696,13 +707,32 @@ fn column_pos(p: P, screen: Rect, placed: &HashMap<P, Rect>) -> Pos2 {
 /// Dark overlay theme; the system UI font (Segoe UI) when it can be read.
 fn install_style(ctx: &egui::Context) {
     #[cfg(windows)]
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+    {
+        // Segoe UI for Latin, then the standard Windows CJK/Thai faces as
+        // fallbacks — without them Chinese/Japanese/Korean/Thai chat is tofu.
+        let faces = [
+            ("system", "segoeui.ttf"),
+            ("zh", "msyh.ttc"),
+            ("ja", "YuGothM.ttc"),
+            ("ko", "malgun.ttf"),
+            ("th", "leelawui.ttf"),
+        ];
         let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert("system".into(), egui::FontData::from_owned(bytes));
-        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            list.insert(0, "system".into());
+        let mut loaded = Vec::new();
+        for (name, file) in faces {
+            if let Ok(bytes) = std::fs::read(format!(r"C:\Windows\Fonts\{file}")) {
+                fonts.font_data.insert(name.into(), egui::FontData::from_owned(bytes));
+                loaded.push(name);
+            }
         }
-        ctx.set_fonts(fonts);
+        if !loaded.is_empty() {
+            if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                for name in loaded.into_iter().rev() {
+                    list.insert(0, name.into());
+                }
+            }
+            ctx.set_fonts(fonts);
+        }
     }
     let mut style = (*ctx.style()).clone();
     use egui::{FontFamily, TextStyle};
@@ -2064,6 +2094,42 @@ fn log_ui(ui: &mut Ui, log: &[(String, String)]) {
     });
     ui.separator();
     note(ui, &format!("overlay build {} · replies show in game chat", env!("MT_OVERLAY_BUILD")));
+}
+
+/// Live in-game chat with the backend's translation, newest first.
+#[cfg(feature = "admin")]
+fn chat_ui(ui: &mut Ui) {
+    chatfeed::ensure_started();
+    if !chatfeed::connected() {
+        note(ui, "Connecting to the live chat feed...");
+    }
+    let lines = chatfeed::lines();
+    if lines.is_empty() {
+        note(ui, "In-game public chat, translated by the backend, lands here.");
+        return;
+    }
+    // Bounded like the Command log: the panel keeps one height however many
+    // lines arrive, so it cannot grow off the screen under its column.
+    egui::ScrollArea::vertical().id_salt("chatlines").max_height(320.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for l in lines.iter().rev() {
+            let time = l.timestamp.get(11..16).unwrap_or("");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if !time.is_empty() {
+                    ui.label(RichText::new(time).monospace().size(12.0).color(DIM));
+                }
+                ui.label(RichText::new(&l.player_name).size(14.0).color(ACCENT).strong());
+                ui.label(RichText::new(&l.message).size(14.0).color(INK));
+            });
+            if let Some(translation) = l.translated_text.as_deref() {
+                if !translation.trim().is_empty() {
+                    ui.label(RichText::new(translation).size(13.0).color(DIM));
+                }
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------- shared panels
