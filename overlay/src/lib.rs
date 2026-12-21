@@ -14,6 +14,8 @@
 //! → bridge pipe server + DXGI hooks. Nothing here calls into UE directly.
 
 mod bridge;
+#[cfg(feature = "admin")]
+mod chatfeed;
 mod hook;
 mod host;
 mod input;
