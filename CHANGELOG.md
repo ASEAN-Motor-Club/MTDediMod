@@ -645,6 +645,15 @@ Re-release for test container deployment (no server-side code changes since rc5)
 
 ## Client
 
+### [client/v0.9.3] - 2026-12-20
+
+Admin overlay gains a live game-chat panel fed by the backend's chat SSE stream.
+
+#### Added
+- `overlay/src/chatfeed.rs`: background thread holds the backend SSE chat stream (`GET /api/v1/chat/stream/?target=en`), parses `data:` JSON lines into a bounded 200-line ring buffer and reconnects with 3→60 s backoff; the render frame only reads a snapshot.
+- `overlay/src/ui.rs`: admin-only **Live chat** panel (dock tile 💬) with fixed-height scrolling rows showing `HH:MM name message` and the translated line underneath, newest first. Exempt from the "waiting for the Lua mod" gate since it needs no bridge.
+- Overlay font fallbacks (`install_style`) for the Windows CJK/Thai faces (`msyh.ttc`, `YuGothM.ttc`, `malgun.ttf`, `leelawui.ttf`) so Chinese/Japanese/Thai chat renders instead of tofu boxes.
+
 ### [client/v0.9.1] - 2026-12-12
 
 Players panel fixes: the report no longer draws two scrollbars, its sections are
