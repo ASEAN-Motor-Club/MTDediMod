@@ -2110,26 +2110,67 @@ fn chat_ui(ui: &mut Ui) {
     }
     // Bounded like the Command log: the panel keeps one height however many
     // lines arrive, so it cannot grow off the screen under its column.
-    egui::ScrollArea::vertical().id_salt("chatlines").max_height(320.0).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 6.0;
-        for l in lines.iter().rev() {
-            let time = l.timestamp.get(11..16).unwrap_or("");
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if !time.is_empty() {
-                    ui.label(RichText::new(time).monospace().size(12.0).color(DIM));
-                }
-                ui.label(RichText::new(&l.player_name).size(14.0).color(ACCENT).strong());
-                ui.label(RichText::new(&l.message).size(14.0).color(INK));
-            });
-            if let Some(translation) = l.translated_text.as_deref() {
-                if !translation.trim().is_empty() {
-                    ui.label(RichText::new(translation).size(13.0).color(DIM));
-                }
+    // Reads top to bottom (oldest first) and sticks to the newest line, as
+    // in-game chat does.
+    egui::ScrollArea::vertical()
+        .id_salt("chatlines")
+        .max_height(320.0)
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for l in lines.iter() {
+                // One message block: timestamp/name/message row, then its
+                // translation tight underneath; blocks are separated by the
+                // scroll area's own spacing.
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    // One wrapped line: time · name · message, styled per span.
+                    // A LayoutJob keeps the row tight (a horizontal_wrapped
+                    // container adds ~17 px under its row) and still wraps long
+                    // messages at the panel width, as in-game chat does.
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = ui.available_width();
+                    let time = l.timestamp.get(11..16).unwrap_or("");
+                    if !time.is_empty() {
+                        job.append(
+                            time,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::monospace(12.0),
+                                color: DIM,
+                                ..Default::default()
+                            },
+                        );
+                        job.append(" ", 0.0, egui::TextFormat::default());
+                    }
+                    job.append(
+                        &l.player_name,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(14.0),
+                            color: ACCENT,
+                            ..Default::default()
+                        },
+                    );
+                    job.append(" ", 0.0, egui::TextFormat::default());
+                    job.append(
+                        &l.message,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(14.0),
+                            color: INK,
+                            ..Default::default()
+                        },
+                    );
+                    ui.label(job);
+                    if let Some(translation) = l.translated_text.as_deref() {
+                        if !translation.trim().is_empty() {
+                            ui.label(RichText::new(translation).size(13.0).color(DIM));
+                        }
+                    }
+                });
             }
-        }
-    });
+        });
 }
 
 // ---------------------------------------------------------------- shared panels
