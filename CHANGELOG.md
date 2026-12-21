@@ -645,6 +645,13 @@ Re-release for test container deployment (no server-side code changes since rc5)
 
 ## Client
 
+### [client/v0.9.4] - 2026-12-21
+
+Live chat panel follow-up: reads like in-game chat, and the translation sits tight under its line.
+
+#### Changed
+- `overlay/src/ui.rs`: the chat list now runs oldest-first top to bottom and sticks to the newest line. Each `HH:MM name message` row is one `LayoutJob` label instead of a `horizontal_wrapped` row, so the translated line sits directly under its message (18 px gap, was 38 px).
+
 ### [client/v0.9.3] - 2026-12-20
 
 Admin overlay gains a live game-chat panel fed by the backend's chat SSE stream.
