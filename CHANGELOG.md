@@ -650,7 +650,7 @@ Re-release for test container deployment (no server-side code changes since rc5)
 Overlay panels can be resized.
 
 #### Added
-- Every overlay panel has a bottom-right corner grip: drag it to resize the window. Width and height follow the drag (content wraps/scrolls to the new size; chat, command log, players and teleport lists grow with the window), sizes persist in `mt_overlay_size.json` and Reset layout clears them.
+- Every overlay panel has a bottom-right corner grip: drag it to resize the window. Width and height follow the drag (content wraps/scrolls to the new size; chat, command log, players and teleport lists grow with the window), sizes persist in `mt_overlay_size.json` and Reset layout clears them. The minimum is locked at 300×140 (or the panel's default size when smaller) so the default rows stay readable.
 
 ### [client/v0.9.4] - 2026-12-21
 
