@@ -645,6 +645,13 @@ Re-release for test container deployment (no server-side code changes since rc5)
 
 ## Client
 
+### [client/v0.9.5] - 2026-12-21
+
+Overlay panels can be resized.
+
+#### Added
+- Every overlay panel has a bottom-right corner grip: drag it to resize the window. Width and height follow the drag (content wraps/scrolls to the new size; chat, command log, players and teleport lists grow with the window), sizes persist in `mt_overlay_size.json` and Reset layout clears them.
+
 ### [client/v0.9.4] - 2026-12-21
 
 Live chat panel follow-up: reads like in-game chat, and the translation sits tight under its line.

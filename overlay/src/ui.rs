@@ -7,9 +7,10 @@
 //! to amc-backend through `ServerSendChat`, so their replies land in game
 //! chat. Each line sent is also kept in the Command log panel.
 //!
-//! Panels are dragged by their background or title bar; positions are saved
-//! by `layout` and restored next session. A pinned panel stays on screen,
-//! faded and click-through, after the overlay is closed.
+//! Panels are dragged by their background or title bar and resized by the
+//! corner grip; positions and sizes are saved by `layout` and restored next
+//! session. A pinned panel stays on screen, faded and click-through, after the
+//! overlay is closed.
 
 // The player build has only Teleport and Emotes; the admin-only widgets stay
 // compiled for it but unused.
@@ -236,6 +237,8 @@ pub struct Panels {
     open: HashMap<P, bool>,
     pinned: HashSet<P>,
     dragging: HashSet<P>,
+    /// Size a corner drag is currently asking for, before release saves it.
+    resizing: HashMap<P, egui::Vec2>,
     /// Frames each panel has been shown (capped): egui keeps a guessed size
     /// on a window's first frame, so clamp to the screen only after that.
     frames: HashMap<P, u8>,
@@ -494,6 +497,13 @@ impl Panels {
     ) {
         let def = def(p);
         let id = window_id(p);
+        let stored_size = layout::size(def.key);
+        let user_size = self
+            .resizing
+            .get(&p)
+            .copied()
+            .or(stored_size)
+            .map(|s| clamp_panel_size(&def, s, screen));
         let pos = match layout::get(def.key) {
             Some(saved) => saved,
             None => self.default_pos(ctx, p, screen),
@@ -540,18 +550,30 @@ impl Panels {
         #[cfg(feature = "admin")]
         let mut admin = std::mem::take(&mut self.admin);
         let log = &self.log;
+        let w = user_size.map(|s| s.x).unwrap_or(def.width);
+        let mut grip_drag: Option<egui::Vec2> = None;
+        let mut grip_release = false;
+        let mut grip_size: Option<egui::Vec2> = None;
         let shown = window.show(ctx, |ui| {
             if !interactive {
                 ui.multiply_opacity(0.82);
             }
-            ui.set_width(def.width);
+            ui.set_width(w);
             ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-            header(ui, &def, interactive, can_pin, pinned, &mut pin, &mut close);
+            let header_top = ui.cursor().top();
+            header(ui, &def, w, interactive, can_pin, pinned, &mut pin, &mut close);
+            let header_h = ui.cursor().top() - header_top;
             egui::Frame::none()
                 .inner_margin(Margin { left: 14.0, right: 14.0, top: 12.0, bottom: 14.0 })
                 .show(ui, |ui| {
-                    ui.set_width(def.width - 28.0);
+                    ui.set_width(w - 28.0);
                     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    // A user-resized panel fills the height the user dragged it
+                    // to; content-sized panels keep their natural height.
+                    let body_h = user_size.map(|s| (s.y - header_h - 26.0).max(40.0));
+                    if let Some(h) = body_h {
+                        ui.set_min_height(h);
+                    }
                     #[cfg(feature = "admin")]
                     let needs_game = !matches!(p, P::Log | P::Chat);
                     #[cfg(not(feature = "admin"))]
@@ -562,9 +584,13 @@ impl Panels {
                     }
                     egui::ScrollArea::vertical()
                         .id_salt(("body", def.key))
-                        .max_height(body_max)
+                        .max_height(body_h.unwrap_or(body_max))
                         .show(ui, |ui| {
-                            ui.set_width(def.width - 28.0);
+                            ui.set_width(ui.available_width());
+                            let extra =
+                                user_size.map(|s| (s.y - def.est_h).max(0.0)).unwrap_or(0.0);
+                            #[cfg(not(feature = "admin"))]
+                            let _ = extra;
                             match p {
                                 #[cfg(feature = "admin")]
                                 P::Impulse => impulse_ui(ui, state, work),
@@ -577,17 +603,66 @@ impl Panels {
                                 #[cfg(feature = "admin")]
                                 P::Vehicles => vehicles_ui(ui, &mut admin, work),
                                 #[cfg(feature = "admin")]
-                                P::Players => players_ui(ui, &mut admin, state, work),
-                                P::Teleport => teleport_ui(ui, &mut tp, work),
+                                P::Players => players_ui(ui, &mut admin, state, work, extra),
+                                P::Teleport => teleport_ui(ui, &mut tp, work, body_h),
                                 P::Emotes => emotes_ui(ui, work),
                                 #[cfg(feature = "admin")]
-                                P::Log => log_ui(ui, log),
+                                P::Log => log_ui(ui, log, body_h.unwrap_or(150.0)),
                                 #[cfg(feature = "admin")]
-                                P::Chat => chat_ui(ui),
+                                P::Chat => chat_ui(ui, body_h.unwrap_or(320.0)),
                             }
                         });
                 });
+            if interactive {
+                // Corner grip: drag to resize, saved on release.
+                let content = ui.min_rect();
+                let grip = Rect::from_min_size(content.max - vec2(18.0, 18.0), vec2(18.0, 18.0));
+                let resp = ui.interact(grip, id.with("resize_grip"), Sense::drag());
+                let colour = if resp.dragged() {
+                    ACCENT
+                } else if resp.hovered() {
+                    INK
+                } else {
+                    DIM
+                };
+                let painter = ui.painter();
+                for k in 0..3 {
+                    let off = 4.0 + k as f32 * 4.0;
+                    painter.line_segment(
+                        [
+                            egui::pos2(content.right() - off, content.bottom() - 2.0),
+                            egui::pos2(content.right() - 2.0, content.bottom() - off),
+                        ],
+                        Stroke::new(1.5_f32, colour),
+                    );
+                }
+                if resp.hovered() || resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                }
+                grip_size = Some(vec2(w, content.height()));
+                if resp.dragged() {
+                    grip_drag = Some(resp.drag_delta());
+                } else if resp.drag_stopped() {
+                    grip_release = true;
+                }
+            }
         });
+        if let Some(delta) = grip_drag {
+            let base = self
+                .resizing
+                .get(&p)
+                .copied()
+                .or(stored_size)
+                .or(grip_size)
+                .unwrap_or_else(|| vec2(def.width, def.est_h));
+            self.resizing
+                .insert(p, clamp_panel_size(&def, base + delta, screen));
+        }
+        if grip_release {
+            if let Some(size) = self.resizing.remove(&p) {
+                layout::set_size(def.key, size);
+            }
+        }
         let _ = (state, log);
         self.tp = tp;
         #[cfg(feature = "admin")]
@@ -700,6 +775,15 @@ fn column_pos(p: P, screen: Rect, placed: &HashMap<P, Rect>) -> Pos2 {
         .map(|r| r.bottom() + 12.0)
         .unwrap_or(screen.top() + 92.0);
     egui::pos2(x, y)
+}
+
+/// Keep a user-picked panel size sane: at least a usable width/height and
+/// inside the screen, so a corner dragged past the edge cannot lose the panel.
+fn clamp_panel_size(def: &Def, s: egui::Vec2, screen: Rect) -> egui::Vec2 {
+    let min_w = 180.0_f32.min(def.width);
+    let max_w = (screen.width() - 28.0).max(def.width);
+    let max_h = (screen.height() - 60.0).max(120.0);
+    vec2(s.x.clamp(min_w, max_w), s.y.clamp(120.0, max_h))
 }
 
 // ---------------------------------------------------------------- look
@@ -866,6 +950,7 @@ fn toast(ctx: &egui::Context, line: &str) {
 fn header(
     ui: &mut Ui,
     def: &Def,
+    width: f32,
     interactive: bool,
     can_pin: bool,
     pinned: bool,
@@ -877,7 +962,7 @@ fn header(
         .rounding(Rounding { nw: 10.0, ne: 10.0, sw: 0.0, se: 0.0 })
         .inner_margin(Margin { left: 14.0, right: 8.0, top: 6.0, bottom: 6.0 })
         .show(ui, |ui| {
-            ui.set_width(def.width - 22.0);
+            ui.set_width(width - 22.0);
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
                 ui.label(RichText::new(def.icon).size(16.0).color(ACCENT));
@@ -1607,7 +1692,7 @@ fn vehicles_ui(ui: &mut Ui, a: &mut Admin, work: &mut Work) {
 }
 
 #[cfg(feature = "admin")]
-fn players_ui(ui: &mut Ui, a: &mut Admin, state: &GameState, work: &mut Work) {
+fn players_ui(ui: &mut Ui, a: &mut Admin, state: &GameState, work: &mut Work, extra: f32) {
     if report::players_idle() {
         report::ensure_players(&state.api_url);
     }
@@ -1615,6 +1700,9 @@ fn players_ui(ui: &mut Ui, a: &mut Admin, state: &GameState, work: &mut Work) {
     let self_guid = state.self_guid.clone();
     let me = players.iter().find(|p| p.guid == self_guid).map(|p| p.name.clone());
     let kinds = ["parts", "mods"];
+    // A user-resized Players panel gives both columns the extra height.
+    let list_h = LIST_H + extra;
+    let tab_h = TAB_H + extra;
 
     ui.horizontal_top(|ui| {
         // player list
@@ -1630,7 +1718,7 @@ fn players_ui(ui: &mut Ui, a: &mut Admin, state: &GameState, work: &mut Work) {
                 note(ui, n);
             }
             let needle = a.filter.to_lowercase();
-            egui::ScrollArea::vertical().id_salt("players").max_height(LIST_H).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("players").max_height(list_h).show(ui, |ui| {
                 ui.set_width(180.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let mut rows: Vec<(String, String)> = Vec::new();
@@ -1673,20 +1761,20 @@ fn players_ui(ui: &mut Ui, a: &mut Admin, state: &GameState, work: &mut Work) {
             // second handle 24 px to the right of its own.
             if a.tab == 0 {
                 let top = ui.cursor().top();
-                report_tab(ui, a, kinds);
+                report_tab(ui, a, kinds, tab_h);
                 // Hold the tab at the height Moderate's viewport is, which is
                 // also the player list's cap. A panel
                 // keeps the place it was given in its first frames, so one that
                 // grows when a report lands is drawn over the panel below it.
                 let used = ui.cursor().top() - top;
-                if used < TAB_H {
-                    ui.add_space(TAB_H - used);
+                if used < tab_h {
+                    ui.add_space(tab_h - used);
                 }
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("player_tab")
-                    .max_height(TAB_H)
-                    .min_scrolled_height(TAB_H)
+                    .max_height(tab_h)
+                    .min_scrolled_height(tab_h)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         moderate_tab(ui, a, me.as_deref(), work);
@@ -1697,7 +1785,7 @@ fn players_ui(ui: &mut Ui, a: &mut Admin, state: &GameState, work: &mut Work) {
 }
 
 #[cfg(feature = "admin")]
-fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
+fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2], tab_h: f32) {
     // Summary | Parts | Mods | Power, one row. The document's first section is
     // the Summary whatever the mode is (amc/parts_report.py builds it before
     // the mode branch), so Summary needs no fetch; Parts and Mods are the two
@@ -1723,10 +1811,10 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
         .inner_margin(Margin::symmetric(12.0, 10.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // 280 + this card's 20 px of margins + the Summary/Parts/Mods row
-            // fills the TAB_H the tab region is held at (see players_ui), so a
-            // one-line state is as tall as a full page.
-            ui.set_min_height(280.0);
+            // The card fills the tab region (tab_h minus the selector row and
+            // its margins), so a one-line state is as tall as a full page.
+            let card_min = (tab_h - 60.0).max(120.0);
+            ui.set_min_height(card_min);
             let card_top = ui.cursor().top();
             ui.spacing_mut().item_spacing.y = 4.0;
             if a.sel.is_none() {
@@ -1749,7 +1837,7 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
                         note(ui, &doc.subtitle);
                     }
                     if a.view == 3 {
-                        power_view(ui, doc.curve.as_ref(), card_top + 280.0);
+                        power_view(ui, doc.curve.as_ref(), card_top + card_min);
                     } else {
                         let secs = &doc.sections;
                         // Summary = section 0; the part views = the sections after
@@ -1762,7 +1850,10 @@ fn report_tab(ui: &mut Ui, a: &mut Admin, kinds: [&str; 2]) {
                             &secs[..]
                         };
                         // The card's own scroller — the only one in this tab.
-                        egui::ScrollArea::vertical().id_salt("report").max_height(236.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("report")
+                            .max_height((card_min - 44.0).max(60.0))
+                            .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             for section in shown {
                                 if !section.heading.is_empty() {
@@ -2078,8 +2169,8 @@ fn moderate_tab(ui: &mut Ui, a: &mut Admin, me: Option<&str>, work: &mut Work) {
 }
 
 #[cfg(feature = "admin")]
-fn log_ui(ui: &mut Ui, log: &[(String, String)]) {
-    egui::ScrollArea::vertical().id_salt("log").max_height(150.0).show(ui, |ui| {
+fn log_ui(ui: &mut Ui, log: &[(String, String)], max_h: f32) {
+    egui::ScrollArea::vertical().id_salt("log").max_height(max_h).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 4.0;
         if log.is_empty() {
@@ -2096,9 +2187,9 @@ fn log_ui(ui: &mut Ui, log: &[(String, String)]) {
     note(ui, &format!("overlay build {} · replies show in game chat", env!("MT_OVERLAY_BUILD")));
 }
 
-/// Live in-game chat with the backend's translation, newest first.
+/// Live in-game chat with the backend's translation, oldest first.
 #[cfg(feature = "admin")]
-fn chat_ui(ui: &mut Ui) {
+fn chat_ui(ui: &mut Ui, max_h: f32) {
     chatfeed::ensure_started();
     if !chatfeed::connected() {
         note(ui, "Connecting to the live chat feed...");
@@ -2114,7 +2205,7 @@ fn chat_ui(ui: &mut Ui) {
     // in-game chat does.
     egui::ScrollArea::vertical()
         .id_salt("chatlines")
-        .max_height(320.0)
+        .max_height(max_h)
         .stick_to_bottom(true)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2175,7 +2266,7 @@ fn chat_ui(ui: &mut Ui) {
 
 // ---------------------------------------------------------------- shared panels
 
-fn teleport_ui(ui: &mut Ui, tp: &mut TeleportForm, work: &mut Work) {
+fn teleport_ui(ui: &mut Ui, tp: &mut TeleportForm, work: &mut Work, max_h: Option<f32>) {
     let (names, source_note) = teleports::current();
     field(ui, &mut tp.filter, &format!("Search {} locations", names.len()), f32::INFINITY);
     if let Some(n) = source_note {
@@ -2183,7 +2274,7 @@ fn teleport_ui(ui: &mut Ui, tp: &mut TeleportForm, work: &mut Work) {
     }
     let needle = tp.filter.to_lowercase();
     let half = (ui.available_width() - 8.0) / 2.0;
-    egui::ScrollArea::vertical().id_salt("teleports").max_height(300.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("teleports").max_height(max_h.unwrap_or(300.0)).show(ui, |ui| {
         let list: Vec<&String> = names.iter().filter(|n| n.to_lowercase().contains(&needle)).collect();
         for pair in list.chunks(2) {
             ui.horizontal(|ui| {
