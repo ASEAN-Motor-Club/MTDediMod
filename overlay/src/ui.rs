@@ -648,13 +648,14 @@ impl Panels {
             }
         });
         if let Some(delta) = grip_drag {
+            // Start from what is actually on screen (content minimums can hold a
+            // panel larger than the requested size), then accumulate the drag.
             let base = self
                 .resizing
                 .get(&p)
                 .copied()
-                .or(stored_size)
                 .or(grip_size)
-                .unwrap_or_else(|| vec2(def.width, def.est_h));
+                .unwrap_or_else(|| stored_size.unwrap_or(vec2(def.width, def.est_h)));
             self.resizing
                 .insert(p, clamp_panel_size(&def, base + delta, screen));
         }
@@ -678,6 +679,17 @@ impl Panels {
         let Some(shown) = shown else { return };
         if interactive {
             work.rects.push(shown.response.rect);
+        }
+        // Content minimums (fixed-width controls / wrapping notes) can hold a
+        // panel larger than the dragged size; store the real size so the next
+        // frame's width matches what is on screen (no unpainted header strip).
+        if let Some(us) = user_size {
+            if !self.resizing.contains_key(&p) {
+                let actual = shown.response.rect.size();
+                if (actual.x - us.x).abs() > 1.0 || (actual.y - us.y).abs() > 1.0 {
+                    layout::set_size(def.key, actual);
+                }
+            }
         }
         // Save only positions the user chose: when a drag of this panel ends.
         if shown.response.dragged() {
@@ -780,10 +792,14 @@ fn column_pos(p: P, screen: Rect, placed: &HashMap<P, Rect>) -> Pos2 {
 /// Keep a user-picked panel size sane: at least a usable width/height and
 /// inside the screen, so a corner dragged past the edge cannot lose the panel.
 fn clamp_panel_size(def: &Def, s: egui::Vec2, screen: Rect) -> egui::Vec2 {
-    let min_w = 180.0_f32.min(def.width);
+    // 240 px keeps the header title, a three-way segmented control and the
+    // report tabs legible; panels designed narrower (Emotes) keep their width.
+    let min_w = 240.0_f32.min(def.width);
     let max_w = (screen.width() - 28.0).max(def.width);
-    let max_h = (screen.height() - 60.0).max(120.0);
-    vec2(s.x.clamp(min_w, max_w), s.y.clamp(120.0, max_h))
+    // Floor stays below the shortest content-sized panel (RaceCam/props can be
+    // ~70-85 px), so grabbing the grip does not jump the size on the first frame.
+    let max_h = (screen.height() - 60.0).max(60.0);
+    vec2(s.x.clamp(min_w, max_w), s.y.clamp(60.0, max_h))
 }
 
 // ---------------------------------------------------------------- look
@@ -965,8 +981,29 @@ fn header(
             ui.set_width(width - 22.0);
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                // Reserve the pin/close width first, then give the title what is
+                // left and truncate it: a narrow panel must not draw the title
+                // over the buttons.
+                let buttons_w = if !interactive {
+                    0.0
+                } else if can_pin {
+                    2.0 * 32.0 + 2.0
+                } else {
+                    32.0
+                };
                 ui.label(RichText::new(def.icon).size(16.0).color(ACCENT));
-                ui.label(RichText::new(def.name).size(17.0).color(ACCENT));
+                let title_w = (ui.available_width() - buttons_w - 6.0).max(24.0);
+                ui.allocate_ui_with_layout(
+                    vec2(title_w, 32.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(def.name).size(17.0).color(ACCENT))
+                                .truncate(),
+                        );
+                    },
+                );
                 if !interactive {
                     return;
                 }
@@ -1084,14 +1121,33 @@ fn seg(ui: &mut Ui, options: &[&str], current: usize, full: bool) -> Option<usiz
 }
 
 /// A label in a fixed 76 px column, then a segmented control filling the row.
+/// When the row is too narrow for the option labels, the label sits above the
+/// control instead, so the options never draw over each other.
 fn option_row(ui: &mut Ui, label: &str, options: &[&str], current: usize) -> Option<usize> {
     let mut picked = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        let (rect, _) = ui.allocate_exact_size(vec2(76.0, 36.0), Sense::hover());
-        ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(13.0), DIM);
-        picked = seg(ui, options, current, true);
-    });
+    let font = FontId::proportional(14.0);
+    // Width the row needs for the full-width segment to keep every option's
+    // text inside its own segment: label 76 + gap 12, frame 6, gaps, and one
+    // option cell per label (widest text + 4 px breathing room).
+    let n = options.len() as f32;
+    let max_w = options
+        .iter()
+        .map(|o| ui.fonts(|f| f.layout_no_wrap((*o).to_string(), font.clone(), INK).size().x))
+        .fold(0.0_f32, f32::max);
+    let need = 76.0 + 12.0 + 6.0 + 2.0 * (n - 1.0) + n * (max_w + 4.0);
+    if ui.available_width() >= need {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let (rect, _) = ui.allocate_exact_size(vec2(76.0, 36.0), Sense::hover());
+            ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(13.0), DIM);
+            picked = seg(ui, options, current, true);
+        });
+    } else {
+        ui.vertical(|ui| {
+            ui.label(RichText::new(label).size(13.0).color(DIM));
+            picked = seg(ui, options, current, true);
+        });
+    }
     picked
 }
 
