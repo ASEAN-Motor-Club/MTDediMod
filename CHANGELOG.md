@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
+### [server/v0.44.14] - 2026-12-24
+
+#### Fixed
+- `BuildingDPGuid`: Re-derived the `ApplyBuildingStep` AOB for Motor Town 0.7.21 — the function was recompiled (shorter prologue, no `r13` push, `sub rsp, 0x80` frame), so the 0.7.20 61-byte pattern had 0 hits on the 0.7.21 server exe. New 31-byte anchor starts at the function entry (one hit on 0.7.21, zero on 0.7.20); the 0.7.20 pattern stays as a fallback so instances still on 0.7.20 keep installing.
+- `CompanyVehicleSpawner`: Re-derived the `SpawnVehicleInternal` AOB for 0.7.21 — recompiled (7-push prologue without `r13`, `lea rbp,[rsp-0x230]`, `sub rsp, 0x330` frame), 0 hits for the 0.7.20 pattern. New 50-byte anchor starts at the function entry (one hit on 0.7.21 at the 0.7.21 exe's primary `.pdata` record, zero on 0.7.20); 0.7.20 pattern kept as fallback.
+
 ### [server/v0.44.13] - 2026-12-10
 
 #### Added
