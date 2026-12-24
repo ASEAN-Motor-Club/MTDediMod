@@ -510,7 +510,25 @@ namespace CompanyVehicleSpawner
         }
         g_module_base = reinterpret_cast<uintptr_t>(base);
 
+        // SpawnVehicleInternal (company vehicle spawner native)
+        // 0.7.21 recompiled the function (7-push prologue, r13 not saved,
+        // 0x330 frame); 0.7.20 prologue kept as a fallback for instances on
+        // the old build.
         const uint8_t spawn_internal_pat[] = {
+            0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57,
+            0x48, 0x8d, 0xac, 0x24, 0xd0, 0xfd, 0xff, 0xff,
+            0x48, 0x81, 0xec, 0x30, 0x03, 0x00, 0x00,
+            0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x33, 0xc4,
+            0x48, 0x89, 0x85, 0x00, 0x02, 0x00, 0x00,
+            0x48, 0x8b, 0xb5, 0x98, 0x02, 0x00, 0x00
+        };
+        const char* spawn_internal_mask =
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            "????"
+            "xxxxxxxxxxxxxxxxx";
+
+        const uint8_t spawn_internal_pat_0720[] = {
             0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
             0x48, 0x8d, 0xac, 0x24, 0xe8, 0xfd, 0xff, 0xff,
             0x48, 0x81, 0xec, 0x18, 0x03, 0x00, 0x00,
@@ -518,7 +536,7 @@ namespace CompanyVehicleSpawner
             0x48, 0x33, 0xc4,
             0x48, 0x89, 0x85, 0xf0, 0x01, 0x00, 0x00
         };
-        const char* spawn_internal_mask = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxx";
+        const char* spawn_internal_mask_0720 = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxx";
 
         const uint8_t build_pat[] = {
             0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x53, 0x57, 0x41, 0x54, 0x41, 0x55, 0x48, 0x8d, 0x6c, 0x24,
@@ -594,6 +612,10 @@ namespace CompanyVehicleSpawner
         }
 
         auto spawn_internal_hits = scan_aob(text, text_size, spawn_internal_pat, spawn_internal_mask);
+        if (spawn_internal_hits.size() != 1)
+        {
+            spawn_internal_hits = scan_aob(text, text_size, spawn_internal_pat_0720, spawn_internal_mask_0720);
+        }
         if (spawn_internal_hits.size() != 1)
         {
             g_init_error = std::format("SpawnVehicleInternal AOB hits={} (expected 1)", spawn_internal_hits.size());
