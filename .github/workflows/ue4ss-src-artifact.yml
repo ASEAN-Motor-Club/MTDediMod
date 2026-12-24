@@ -22,9 +22,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Read locked UE4SS rev
+      - name: UE4SS rev (pinned for this dump; 97b7e501 = blueprint-inclusive usmap generator)
         id: rev
-        run: echo "rev=$(jq -r '.nodes.ue4ss.locked.rev' flake.lock)" >> "$GITHUB_OUTPUT"
+        run: echo "rev=97b7e501c19d8b2b7c662feee73aaa0dc1f0a4d1" >> "$GITHUB_OUTPUT"
 
       - name: Fetch UE4SS source with submodules
         uses: actions/checkout@v4
