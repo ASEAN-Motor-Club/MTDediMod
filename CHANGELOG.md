@@ -6,7 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Server and clien
 
 ## Server
 
-### [Unreleased]
+### [server/v0.44.15] - 2026-12-29
 
 #### Added
 - `Diagnostics/DealerSpawnProbe`: Dealer-spawn diagnostics for `VehicleManager.SpawnVehicleDealer` — calls `actor:SpawnVehicle()` explicitly and logs `#gs.Vehicles` before/after the call (`spawn key=… before=… after=… ok=…`), plus (for `Toyota_Fortuner` only) a class histogram of `gs.Vehicles` (`hist total=… nonvanilla=…`), every `ToyotaFortuner` actor with its world position, and the six nearest vehicles to the Slot17/Slot02 dealer points. Written during the 2026-12-29 Overseas Import Fortuner investigation: `POST /dealers/spawn` answers 201 as soon as the pad actor exists whether or not a vehicle appears, so the census is the only reliable "did it spawn" signal. Module header documents the findings, the lag caveat on `#gs.Vehicles` (a car shows in the NEXT call's `before`, not the same line's `after`) and how to read each output line; kept for future dealer-spawn debugging.
