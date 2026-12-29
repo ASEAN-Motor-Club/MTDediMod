@@ -4,6 +4,7 @@ local json = require("JsonParser")
 local cargo = require("CargoManager")
 local assetManager = require("AssetManager")
 local timer = require("Debugging/Timer")
+local dealerSpawnProbe = require("Diagnostics/DealerSpawnProbe")
 local vehicleSerialization = require("VehicleSerialization")
 
 local VehicleCustomizationToTable = vehicleSerialization.VehicleCustomizationToTable
@@ -1686,6 +1687,16 @@ local function SpawnVehicleDealer(location, rotation, vehicleClass, vehicleParam
         VehicleKey = FName(vehicleParam.VehicleKey or "")
       }
     end
+
+    -- Dealer-spawn diagnostics: call SpawnVehicle() explicitly and log a
+    -- vehicle census around it (a 201 from the HTTP handler only means the
+    -- pad actor exists — see Diagnostics/DealerSpawnProbe.lua for what the
+    -- probe showed during the 2026-12-29 Overseas Import Fortuner
+    -- investigation and how to read its output).
+    local probeBefore = dealerSpawnProbe.BeginProbe()
+    local probeOk, probeErr = pcall(function() actor:SpawnVehicle() end)
+    dealerSpawnProbe.EndProbe(actor, probeBefore, probeOk, probeErr)
+
     return true, assetTag
   end
   return false
