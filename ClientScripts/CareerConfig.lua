@@ -17,6 +17,10 @@ M.DEFAULTS = {
     moneyPercentPerLevel = 0.05, -- +5% per level, same dial RLS ships
     multiplier = 1.0,            -- global payout multiplier
   },
+  api = {
+    enabled = false, -- backend bridge stays off until a real endpoint exists
+    baseUrl = "",
+  },
   logbookMax = 200,
 }
 

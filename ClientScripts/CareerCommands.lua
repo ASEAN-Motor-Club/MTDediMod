@@ -3,6 +3,7 @@
 
 local CareerCore = require("CareerCore")
 local CareerProbe = require("CareerProbe")
+local CareerApi = require("CareerApi")
 
 local Commands = {}
 
@@ -35,6 +36,15 @@ Commands["/career_phone"] = function(PC, args)
   local toggled, err = pcall(phone.Toggle)
   if not toggled then
     notify(PC, "career phone error: " .. tostring(err))
+  end
+end
+
+Commands["/career_api"] = function(PC, args)
+  local data, err = CareerApi.Get(CareerCore.Config(), args[1] or "")
+  if data then
+    notify(PC, "career api ok")
+  else
+    notify(PC, "career api: " .. tostring(err))
   end
 end
 
