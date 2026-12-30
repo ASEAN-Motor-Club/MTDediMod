@@ -215,7 +215,7 @@ function M.IsVisible()
 end
 
 -- ── Keybind ────────────────────────────────────────────────────────────────
-pcall(function()
+local keybindOk, keybindErr = pcall(function()
   RegisterKeyBind(Key.P, { ModifierKey.CONTROL, ModifierKey.SHIFT }, function()
     ExecuteInGameThread(function()
       local ok, err = pcall(M.Toggle)
@@ -223,5 +223,8 @@ pcall(function()
     end)
   end)
 end)
+if not keybindOk then
+  LogOutput("WARN", "[CareerPhone] keybind unavailable: %s", tostring(keybindErr))
+end
 
 return M
