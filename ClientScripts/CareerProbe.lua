@@ -9,6 +9,61 @@ local CareerCore = require("CareerCore")
 
 local M = {}
 
+local MAX_DEPTH = 4
+
+--- Convert an arbitrary probe value into something json.stringify can encode.
+--- userdata/functions become a short descriptor string; tables are copied with a
+--- depth cap so cycles cannot hang.
+---@param value any
+---@param depth integer?
+---@return any
+function M.Sanitize(value, depth)
+  depth = depth or 0
+  local valueType = type(value)
+  if valueType == "string" or valueType == "boolean" then return value end
+  if valueType == "number" then
+    if value ~= value or value == math.huge or value == -math.huge then
+      return tostring(value)
+    end
+    return value
+  end
+  if valueType == "nil" then return nil end
+  if valueType == "table" then
+    if depth >= MAX_DEPTH then return "<table>" end
+    local out = {}
+    local count, isSequence = 0, true
+    for key in pairs(value) do
+      count = count + 1
+      if type(key) ~= "number" or key < 1 or math.floor(key) ~= key or key > #value then
+        isSequence = false
+      end
+    end
+    for key, item in pairs(value) do
+      local clean = M.Sanitize(item, depth + 1)
+      if clean ~= nil then
+        if isSequence and count == #value then
+          out[#out + 1] = clean
+        else
+          out[tostring(key)] = clean
+        end
+      end
+    end
+    return out
+  end
+  local ok, text = pcall(tostring, value)
+  if ok and type(text) == "string" and #text > 0 and #text <= 200 then
+    return "<" .. valueType .. ": " .. text .. ">"
+  end
+  return "<" .. valueType .. ">"
+end
+
+local function describeValue(value)
+  if type(value) == "table" then return string.format("<table %d>", #value) end
+  local ok, text = pcall(tostring, value)
+  if ok then return tostring(text) end
+  return "<" .. type(value) .. ">"
+end
+
 local function safe(fn)
   local ok, value, extra = pcall(fn)
   if ok then return value, nil end
@@ -131,25 +186,41 @@ function M.Run(PC)
   end
 
   local path = CareerCore.ModDir() .. "/career_probe.json"
+  local safeReport = M.Sanitize(report)
+  local okEncode, encoded = pcall(json.stringify, safeReport)
+  if not okEncode or type(encoded) ~= "string" then
+    local msg = tostring(encoded)
+    LogOutput("WARN", "career_probe: encode failed: %s", msg)
+    local okFallback, fallback = pcall(json.stringify, {
+      at = report.at,
+      encodeError = msg,
+      notes = M.Sanitize(report.notes),
+    })
+    encoded = okFallback and type(fallback) == "string" and fallback or "{}"
+  end
+
   local file, openErr = io.open(path, "wb")
   if file then
-    file:write(json.stringify(report))
-    file:close()
+    local okWrite, writeErr = pcall(function()
+      file:write(encoded)
+      file:close()
+    end)
+    if okWrite then
+      LogOutput("INFO", "career_probe: wrote %d bytes to %s", #encoded, path)
+    else
+      pcall(function() file:close() end)
+      LogOutput("WARN", "career_probe: write failed: %s", tostring(writeErr))
+    end
   else
     LogOutput("WARN", "career_probe: cannot write %s (%s)", path, tostring(openErr))
   end
 
   for key, value in pairs(report.fields) do
-    if type(value) == "table" then
-      LogOutput("INFO", "career_probe: %s = <table %d>", key, #value)
-    else
-      LogOutput("INFO", "career_probe: %s = %s", key, tostring(value))
-    end
+    LogOutput("INFO", "career_probe: %s = %s", key, describeValue(value))
   end
   for _, note in ipairs(report.notes) do
     LogOutput("INFO", "career_probe: note %s", note)
   end
-  LogOutput("INFO", "career_probe: wrote %s", path)
   return report, path
 end
 
