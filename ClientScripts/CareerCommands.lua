@@ -26,6 +26,18 @@ Commands["/career_probe"] = function(PC, args)
   end
 end
 
+Commands["/career_phone"] = function(PC, args)
+  local ok, phone = pcall(require, "CareerPhone")
+  if not ok or type(phone) ~= "table" then
+    notify(PC, "career phone unavailable: " .. tostring(phone))
+    return
+  end
+  local toggled, err = pcall(phone.Toggle)
+  if not toggled then
+    notify(PC, "career phone error: " .. tostring(err))
+  end
+end
+
 Commands["/career_reset"] = function(PC, args)
   CareerCore.Reset()
   notify(PC, "career profile reset")

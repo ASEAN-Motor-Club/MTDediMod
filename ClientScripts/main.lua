@@ -12,6 +12,7 @@ LogOutput = logging.logOutput
 
 local config = require("ModConfig")
 require("CareerCore")
+require("CareerPhone")
 
 -- Install the callback trace before any module registers a hook: the client has
 -- crashed on disconnect inside UE4SS' ProcessEvent shim, and the trace names the
