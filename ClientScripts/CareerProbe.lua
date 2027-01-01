@@ -185,7 +185,9 @@ function M.Run(PC)
     return nil, err
   end
 
-  local path = CareerCore.ModDir() .. "/career_probe.json"
+  local modDir = tostring(CareerCore.ModDir())
+  local path = modDir .. "/career_probe.json"
+  LogOutput("INFO", "career_probe: modDir=%s", modDir)
   local safeReport = M.Sanitize(report)
   local okEncode, encoded = pcall(json.stringify, safeReport)
   if not okEncode or type(encoded) ~= "string" then
@@ -198,6 +200,9 @@ function M.Run(PC)
     })
     encoded = okFallback and type(fallback) == "string" and fallback or "{}"
   end
+  -- Log the report itself so the findings are recoverable from UE4SS.log even if
+  -- the file write fails on a given machine.
+  LogOutput("INFO", "career_probe: json %s", tostring(encoded):gsub("[\r\n]+", " "):sub(1, 4000))
 
   local file, openErr = io.open(path, "wb")
   if file then
