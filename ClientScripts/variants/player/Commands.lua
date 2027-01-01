@@ -30,6 +30,12 @@ end
 
 Commands["/sv"] = Commands["/save_vehicle"]
 
+-- Client-side career core commands (/career, /career_probe, /career_reset, /career_xp).
+local careerCommands = require("CareerCommands")
+for commandName, handler in pairs(careerCommands) do
+  Commands[commandName] = handler
+end
+
 local function HandleCommand(PC, message)
   if string.sub(message, 1, 1) == "/" then
     local parts = SplitString(message, " ")
